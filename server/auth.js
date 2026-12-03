@@ -1,10 +1,12 @@
-// Login gate. Users come from AUTH_USERS ("email:salt:hash,..." with scrypt hashes, made by tools/auth-hash.js);
+// Login gate. Users come from AUTH_USERS ("user:salt:hash[:expires],..." with scrypt hashes, made by tools/auth-hash.js;
+// expires is an epoch-millisecond time after which the account stops working, sessions included);
 // sessions are HMAC-signed cookies keyed by AUTH_SECRET. Without both, nobody can sign in.
 const crypto = require('crypto');
 
 const COOKIE = 'vd_s';
 const DAYS = 30;
-const users = new Map((process.env.AUTH_USERS || '').split(',').map(s => s.trim().split(':')).filter(a => a.length === 3).map(([e, s, h]) => [e.toLowerCase(), { salt: s, hash: h }]));
+const users = new Map((process.env.AUTH_USERS || '').split(',').map(s => s.trim().split(':')).filter(a => a.length === 3 || a.length === 4).map(([e, s, h, x]) => [e.toLowerCase(), { salt: s, hash: h, expires: x ? Number(x) : Infinity }]));
+const active = u => u && Date.now() < u.expires;
 const SECRET = process.env.AUTH_SECRET || '';
 
 const sign = v => crypto.createHmac('sha256', SECRET).update(v).digest('base64url');
@@ -17,12 +19,12 @@ function sessionUser(req) {
   const [body, sig] = c.slice(COOKIE.length + 1).split('.');
   if (!body || !sig || !eq(sig, sign(body))) return null;
   const [email, exp] = Buffer.from(body, 'base64url').toString().split('|');
-  return users.has(email) && Number(exp) > Date.now() ? email : null;
+  return active(users.get(email)) && Number(exp) > Date.now() ? email : null;
 }
 
 function check(email, password) {
   const u = users.get(String(email || '').trim().toLowerCase());
-  if (!u || !SECRET) { crypto.scryptSync(String(password || ''), 'x', 64); return false; }
+  if (!active(u) || !SECRET) { crypto.scryptSync(String(password || ''), 'x', 64); return false; }
   return eq(crypto.scryptSync(String(password || ''), Buffer.from(u.salt, 'hex'), 64).toString('hex'), u.hash);
 }
 
@@ -59,7 +61,7 @@ button:hover{background:#17573f}.err{color:#BF3A30;font-size:14px;margin:0 0 16p
 </style></head><body>
 <form method="post" action="/login"><h1>VoteDash</h1>${error ? `<p class="err">${esc(error)}</p>` : ''}
 <input type="hidden" name="next" value="${esc(next)}">
-<label for="e">Email</label><input id="e" name="email" type="email" autocomplete="username" required autofocus>
+<label for="e">Email or username</label><input id="e" name="email" type="text" autocapitalize="none" spellcheck="false" autocomplete="username" required autofocus>
 <label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
 <button type="submit">Sign in</button></form></body></html>`;
 }
@@ -75,7 +77,7 @@ function gate(req, res, url, p) {
       const f = new URLSearchParams(data), next = safeNext(f.get('next'));
       if (limited(req)) { res.writeHead(429, noStore); return res.end(page(next, 'Too many attempts. Try again in 15 minutes.')); }
       const email = String(f.get('email') || '').trim().toLowerCase();
-      if (!check(email, f.get('password'))) { failed(req); res.writeHead(401, noStore); return res.end(page(next, 'Email or password is incorrect.')); }
+      if (!check(email, f.get('password'))) { failed(req); res.writeHead(401, noStore); return res.end(page(next, 'Email, username or password is incorrect.')); }
       fails.delete(ipOf(req));
       res.writeHead(303, { Location: next, 'Set-Cookie': cookieFor(req, email), 'Cache-Control': 'no-store' }); res.end();
     });
