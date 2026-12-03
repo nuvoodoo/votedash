@@ -8,6 +8,18 @@ const { esc, date, ord, PARTY, layout, SITE, personLink } = H;
 const { S, memberTitle, chamberName } = ST;
 
 const base = st => `/state/${st.toLowerCase()}`;
+// the State section's second nav row: all states, then the current state's own sections (only those it has)
+function sub(st, on) {
+  const links = [['/states', 'All States', on === 'all'], ['/find', 'Your Legislators', false]];
+  if (!st) return links;
+  const g = S.byState[st], b = base(st);
+  links.push([b, D.STATES[st], on === 'hub']);
+  if (g && g.exec.length) links.push([b + '#officials', st === 'DC' ? 'Elected Officials' : 'Statewide Officials', false]);
+  if (g && g.leg.length) links.push([b + '#legislature', st === 'DC' ? 'Council' : 'Legislature', false]);
+  if (g && g.committees.length) links.push([b + '/committees', 'Committees', on === 'committees']);
+  if ((D.states[st] || []).length) links.push([b + '#congress', 'In Congress', false]);
+  return links;
+}
 const shref = p => `${base(p.state)}/${p.slug}`;
 const partyWord = p => !p.partyName ? '' : p.party === 'O' || p.party === 'L' ? p.partyName : PARTY[p.party] || p.partyName;
 const schip = p => !p.partyName ? '' : `<span class="pc p${p.party}" title="${esc(p.partyName || '')}">${p.party === 'O' ? esc((p.partyName || '?')[0]) : p.party}</span>`;
@@ -65,14 +77,12 @@ function hub(st, delegationHtml = '') {
   const gov = exec.find(p => p.role === 'governor');
   const legWord = st === 'DC' ? 'Council' : chambers.length === 1 ? 'Legislature' : 'Legislature';
   const offWord = st === 'DC' ? 'Elected officials' : 'Statewide officials';
-  const nav = [['officials', offWord, exec.length], ['legislature', st === 'DC' ? 'Council' : 'Legislature', chambers.length], ['committees', 'Committees', g && g.committees.length], ['congress', 'In Congress', cong.length]].filter(x => x[2]);
   const roster = ch => `<div class="tbl"><table class="mtable st-roster"><thead><tr><th>District</th><th>Member</th><th>Party</th></tr></thead><tbody>${
     [...ch.members].sort((a, b) => String(a.district).localeCompare(String(b.district), 'en', { numeric: true })).map(p => `<tr><td>${esc(p.district || '')}</td><td><a href="${shref(p)}">${esc(p.name)}</a></td><td>${schip(p)} ${esc(partyWord(p))}</td></tr>`).join('')}${
     ch.vacancies.map(v => `<tr><td>${esc(v.district)}</td><td class="muted">Vacant${v.until ? `, filled by ${date(v.until)}` : ''}</td><td></td></tr>`).join('')}</tbody></table></div>`;
   const body = `<div class="wrap st-hub">
   <h1>${esc(name)}</h1>
   <p class="lede">${gov ? `${esc(officeTitle(gov))} ${esc(gov.name)}, ` : ''}${chambers.map(ch => `the ${ch.seats}-seat ${esc(ch.name)}`).join(' and ')}${cong.length ? `${chambers.length ? ', and ' : ''}${cong.length} members of Congress` : ''}.</p>
-  ${nav.length > 1 ? `<nav class="subnav st-nav" aria-label="${esc(name)}">${nav.map(([id, l]) => `<a href="#${id}">${l}</a>`).join('')}</nav>` : ''}
   ${exec.length ? `<section id="officials" class="sec"><h2>${offWord}</h2><ul class="cards">${exec.map(p => `<li>${stateLink(p)}</li>`).join('')}</ul></section>` : ''}
   ${chambers.length ? `<section id="legislature" class="sec"><h2>${st === 'DC' ? 'Council of the District of Columbia' : esc(name) + ' ' + (LEGISLATURE[st] || legWord)}</h2>
     <div class="ch-grid st-ch${chambers.length === 1 ? ' one' : ''}">${chambers.map(ch => `<figure><figcaption><a href="#${ch.role}">${esc(ch.name)}</a> <span>${esc(tally(ch))}</span></figcaption>${chamberChart(ch)}</figure>`).join('')}</div>
@@ -82,7 +92,7 @@ function hub(st, delegationHtml = '') {
   ${delegationHtml ? `<section id="congress" class="sec"><h2>In Congress</h2>${delegationHtml}</section>` : ''}
   </div>`;
   const nLeg = chambers.reduce((a, ch) => a + ch.members.length, 0);
-  return layout({ title: `${name}: governor, legislature and members of Congress`, desc: `${name}'s ${gov ? officeTitle(gov).toLowerCase() : 'government'}${exec.length > 1 ? ` and ${exec.length - 1} other statewide officials` : ''}${nLeg ? `, ${nLeg} state legislators` : ''}${cong.length ? ` and ${cong.length} members of Congress` : ''}, with districts, parties, committees and contact details.`, path: base(st), body, active: '/states',
+  return layout({ title: `${name}: governor, legislature and members of Congress`, desc: `${name}'s ${gov ? officeTitle(gov).toLowerCase() : 'government'}${exec.length > 1 ? ` and ${exec.length - 1} other statewide officials` : ''}${nLeg ? `, ${nLeg} state legislators` : ''}${cong.length ? ` and ${cong.length} members of Congress` : ''}, with districts, parties, committees and contact details.`, path: base(st), body, active: '/states', sub: sub(st, 'hub'),
     jsonld: { '@context': 'https://schema.org', '@type': 'CollectionPage', name: `${name} government`, url: SITE + base(st) } });
 }
 const officeTitle = ST.officeTitle;
@@ -145,7 +155,7 @@ function person(st, slug) {
     { '@type': 'ProfilePage', url: SITE + shref(p), name: t, mainEntity: { '@id': SITE + shref(p) + '#person' } },
     { '@type': 'Person', '@id': SITE + shref(p) + '#person', name: p.name, jobTitle: role, url: SITE + shref(p), affiliation: p.partyName ? { '@type': 'PoliticalParty', name: p.partyName } : undefined, sameAs: [p.url, p.wiki, p.ballotpedia].filter(Boolean) },
     { '@type': 'BreadcrumbList', itemListElement: [[D.STATES[st], base(st)], [p.name, shref(p)]].map(([n, u], i) => ({ '@type': 'ListItem', position: i + 1, name: n, item: SITE + u })) }] };
-  return layout({ title: t, desc, path: shref(p), body, active: '/states', jsonld });
+  return layout({ title: t, desc, path: shref(p), body, active: '/states', sub: sub(st), jsonld });
 }
 
 // ---------------- committees ----------------
@@ -155,7 +165,7 @@ function committeeList(st) {
   const subs = id => Object.values(S.committees).filter(c => c.parent === id);
   const body = `<div class="wrap"><p class="crumb"><a href="${base(st)}">${esc(D.STATES[st])}</a></p><h1>${esc(D.STATES[st])} legislative committees</h1>
   ${Object.entries(groups).map(([k, l]) => `<h2>${esc(k === 'Joint' ? 'Joint committees' : k + ' committees')}</h2><ul class="names cols3">${l.map(c => `<li><a href="${base(st)}/committee/${c.id}">${esc(c.name)}</a>${c.members.length ? ` <small>${c.members.length} members${subs(c.id).length ? `, ${subs(c.id).length} subcommittees` : ''}</small>` : ''}</li>`).join('')}</ul>`).join('')}</div>`;
-  return layout({ title: `${D.STATES[st]} legislative committees`, desc: `All ${g.committees.length} committees of the ${D.STATES[st]} legislature, with chairs and members.`, path: `${base(st)}/committees`, body, active: '/states' });
+  return layout({ title: `${D.STATES[st]} legislative committees`, desc: `All ${g.committees.length} committees of the ${D.STATES[st]} legislature, with chairs and members.`, path: `${base(st)}/committees`, body, active: '/states', sub: sub(st, 'committees') });
 }
 function committee(st, id) {
   const c = S.committees[id]; if (!c || c.state !== st) return null;
@@ -168,7 +178,7 @@ function committee(st, id) {
   ${lead.length ? `<h2>Leadership</h2><ul class="cards">${lead.map(m => `<li>${stateLink(m.p, ', ' + esc(m.r.replace(/\b\w/g, x => x.toUpperCase())))}</li>`).join('')}</ul>` : ''}
   ${rest.length ? `<h2>Members</h2><ul class="cards">${rest.map(m => `<li>${stateLink(m.p)}</li>`).join('')}</ul>` : ''}
   ${subs.length ? `<h2>Subcommittees</h2><ul class="names cols3">${subs.map(x => `<li><a href="${base(st)}/committee/${x.id}">${esc(x.name)}</a></li>`).join('')}</ul>` : ''}</div>`;
-  return layout({ title: `${c.name}, ${D.STATES[st]} legislature`, desc: `Members and leadership of the ${c.name} committee of the ${D.STATES[st]} legislature.`, path: `${base(st)}/committee/${id}`, body, active: '/states' });
+  return layout({ title: `${c.name}, ${D.STATES[st]} legislature`, desc: `Members and leadership of the ${c.name} committee of the ${D.STATES[st]} legislature.`, path: `${base(st)}/committee/${id}`, body, active: '/states', sub: sub(st, 'committees') });
 }
 
 // ---------------- states index ----------------
@@ -183,7 +193,7 @@ function states() {
   <div class="tbl"><table class="mtable"><thead><tr><th>State</th><th>Governor</th><th class="n">Legislators</th><th class="n">Democrats</th><th class="n">Republicans</th></tr></thead><tbody>
   ${rows.map(r => `<tr><td><a href="${base(r.st)}">${esc(D.STATES[r.st])}</a></td><td>${r.gov ? `${schip(r.gov)} <a href="${shref(r.gov)}">${esc(r.gov.name)}</a>` : ''}</td><td class="n">${r.n || ''}</td><td class="n">${r.n ? r.c.D : ''}</td><td class="n">${r.n ? r.c.R : ''}</td></tr>`).join('')}
   </tbody></table></div></div>`;
-  return layout({ title: 'State governments: governors and legislatures', desc: 'Governors, statewide officials and state legislators for all 50 states, D.C. and Puerto Rico.', path: '/states', body, active: '/states' });
+  return layout({ title: 'State governments: governors and legislatures', desc: 'Governors, statewide officials and state legislators for all 50 states, D.C. and Puerto Rico.', path: '/states', body, active: '/states', sub: sub(null, 'all') });
 }
 
 // ---------------- find: state legislators for a ZIP or address ----------------
