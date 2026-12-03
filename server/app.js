@@ -10,6 +10,7 @@ const P = require('./congress/pages');
 const LV = require('./congress/live');
 const CV = require('./congress/civics');
 const BM = require('./congress/billmap');
+const AUTH = require('./auth');
 
 const PORT = process.env.PORT || 8080;
 // when this server process started: a deploy or restart, reported in /api/data-status
@@ -19,7 +20,7 @@ const ARCHIVE = path.join(__dirname, '../archive');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.webp': 'image/webp', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.xml': 'application/xml', '.txt': 'text/plain; charset=utf-8', '.woff2': 'font/woff2', '.geojson': 'application/json' };
 
 function send(req, res, status, body, type = 'text/html; charset=utf-8', cache = 'public, max-age=60') {
-  const h = { 'Content-Type': type, 'Cache-Control': cache, 'X-Content-Type-Options': 'nosniff' };
+  const h = { 'Content-Type': type, 'Cache-Control': cache.replace('public', 'private'),'X-Content-Type-Options': 'nosniff' };
   if (body.length > 1024 && /gzip/.test(req.headers['accept-encoding'] || '') && !/image\/(webp|png|jpeg)/.test(type)) { body = zlib.gzipSync(body); h['Content-Encoding'] = 'gzip'; h.Vary = 'Accept-Encoding'; }
   res.writeHead(status, h); res.end(req.method === 'HEAD' ? undefined : body);
 }
@@ -52,6 +53,7 @@ const server = http.createServer((req, res) => {
     if (p === '/readyz') return draining ? send(req, res, 503, Buffer.from('draining'), 'text/plain', 'no-store') : send(req, res, 200, Buffer.from('ok'), 'text/plain', 'no-store');
     if (p === '/api/data-status') { let last = null; try { last = JSON.parse(fs.readFileSync(path.join(process.env.CONGRESS_HOME || '/nonexistent', 'last-run.json'), 'utf8')); } catch {} return send(req, res, 200, Buffer.from(JSON.stringify({ dataDir: D.dataDir === path.join(__dirname, 'congress/data') ? 'bundled' : 'disk', built: D.meta.built, started: STARTED, running: nightlyRunning, last, live: { updated: LV.L.updated, sources: LV.L.sources } })), 'application/json', 'no-store'); }
     if (p === '/api/rebuild' && req.method === 'POST') { if (!process.env.REBUILD_TOKEN || req.headers.authorization !== 'Bearer ' + process.env.REBUILD_TOKEN) return send(req, res, 403, Buffer.from('forbidden'), 'text/plain', 'no-store'); runNightly(); return send(req, res, 202, Buffer.from('started'), 'text/plain', 'no-store'); }
+    if (AUTH.gate(req, res, url, p)) return;
     if (p === '/2026') { res.writeHead(301, { Location: '/2026/' }); return res.end(); }
     // the dashboard's South Bay board became its LA County board
     if (/^\/(2026\/)?board\/southbay\/?$/.test(p)) return moved(res, '/2026/board/lacounty/');
