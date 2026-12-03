@@ -73,6 +73,11 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
     fs.rmSync(path.join(RAW, 'billstatus', t), { recursive: true, force: true });
     unzip(zp, path.join(RAW, 'billstatus', t));
   }
+  // state officeholders: the Open States people repo (CC0) and the Census ZIP-to-state-district files
+  await download('https://codeload.github.com/openstates/people/zip/refs/heads/main', path.join(RAW, 'zip', 'openstates-people.zip'));
+  fs.rmSync(path.join(RAW, 'openstates', 'people-main'), { recursive: true, force: true });
+  unzip(path.join(RAW, 'zip', 'openstates-people.zip'), path.join(RAW, 'openstates'));
+  for (const c of ['sldu', 'sldl']) await download(`https://www2.census.gov/geo/docs/maps-data/data/rel2020/cd-sld/tab20_${c}202420_zcta520_natl.txt`, path.join(RAW, `tab20_${c}202420_zcta520_natl.txt`), { ifMissing: true });
   steps.push(['download', Math.round((Date.now() - t0) / 1000)]);
 
   run('fetch-official-votes.js');
@@ -81,6 +86,8 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
   run('build.js');
   run('bills-bulk.js');
   run('industries.js');
+  run('../state/people.js');
+  run('../state/zips.js');
   // caucus rosters come from many house.gov and caucus sites; one refusing must not cost the night
   try { run('caucuses.js', ['--refresh']); } catch (e) { log('caucuses step failed, keeping current caucuses:', e.message); steps.push(['caucuses.js', 'kept previous']); }
   // A full Congressional Record fetch (empty cache) can outlast the step timeout. The cache is
@@ -93,7 +100,8 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
     ['roll calls', count(NEXT, 'rollcalls.json', j => j.rollcalls.length), count(LIVE, 'rollcalls.json', j => j.rollcalls.length), 1],
     ['bills', count(NEXT, 'bills.json', j => Object.keys(j.bills).length), count(LIVE, 'bills.json', j => Object.keys(j.bills).length), 0.98],
     ['PACs', count(NEXT, 'funders.json', j => Object.keys(j).length), count(LIVE, 'funders.json', j => Object.keys(j).length), 0.9],
-    ['speakers', count(NEXT, 'speeches.json', j => Object.keys(j.byMember).length), count(LIVE, 'speeches.json', j => Object.keys(j.byMember).length), 0.95]
+    ['speakers', count(NEXT, 'speeches.json', j => Object.keys(j.byMember).length), count(LIVE, 'speeches.json', j => Object.keys(j.byMember).length), 0.95],
+    ['state officials', count(NEXT, 'state.json', j => j.people.length), count(LIVE, 'state.json', j => j.people.length), 0.95]
   ];
   const bad = checks.filter(([, n, o, f]) => !(n > 0 && n >= Math.floor(o * f)));
   if (bad.length) throw new Error('validation failed: ' + bad.map(([k, n, o]) => `${k} ${n} vs ${o}`).join(', '));

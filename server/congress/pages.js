@@ -2,6 +2,7 @@
 const D = require('./data');
 const H = require('./html');
 const { esc, money, pct, date, age, ord, PARTY, seatLabel, title, short, href, portrait, chip, personLink, seatChart, partyFill, layout, SITE } = H;
+const SP = require('./statepages');
 
 const VOTE_WORD = { Y: 'Yea', N: 'Nay', P: 'Present', X: 'Not voting' };
 // a vote between named candidates (Election of the Speaker) shows each member's candidate and each candidate's total
@@ -595,16 +596,15 @@ function members(q) {
   return layout({ title: 'Members of Congress', desc: 'Every senator and representative with voting record, party loyalty, attendance and fundraising.', path: '/members', body, active: '/members' });
 }
 
-function stateP(st) {
-  const ms = (D.states[st] || []); if (!ms.length) return null;
+// a state's congressional delegation, shown on its state page (statepages.hub)
+function delegation(st) {
+  const ms = (D.states[st] || []); if (!ms.length) return '';
   const cur = ms.filter(p => p.status !== 'elect');
   const sen = cur.filter(p => p.chamber === 'S'), rep = cur.filter(p => p.chamber === 'H').sort((a, b) => a.district - b.district);
   const inc = [...ms.filter(p => p.status === 'elect'), ...D.people.filter(p => p.elect && p.elect.state === st)];
-  const body = `<div class="wrap"><h1>${esc(D.STATES[st])} in Congress</h1>
-  <h2>Senators</h2><ul class="cards">${sen.map(p => `<li>${personLink(p, statusTag(p))}</li>`).join('')}</ul>
-  <h2>Representatives</h2><ul class="cards">${rep.map(p => `<li>${personLink(p, statusTag(p))}</li>`).join('')}</ul>
-  ${inc.length ? `<h2>Members-elect</h2><ul class="faces">${inc.map(p => `<li>${electCard(p)}</li>`).join('')}</ul>` : ''}</div>`;
-  return layout({ title: `${D.STATES[st]} congressional delegation`, desc: `${D.STATES[st]}'s ${sen.length} senators and ${rep.length} representatives${inc.length ? ` plus ${inc.length} members-elect` : ''}: votes, money, elections and records for each.`, path: `/state/${st.toLowerCase()}`, body, active: '/members' });
+  return `${sen.length ? `<h3>Senators</h3><ul class="cards">${sen.map(p => `<li>${personLink(p, statusTag(p))}</li>`).join('')}</ul>` : ''}
+  ${rep.length ? `<h3>${rep.some(p => p.delegate) ? 'Delegate' : 'Representatives'}</h3><ul class="cards">${rep.map(p => `<li>${personLink(p, statusTag(p))}</li>`).join('')}</ul>` : ''}
+  ${inc.length ? `<h3>Members-elect</h3><ul class="faces">${inc.map(p => `<li>${electCard(p)}</li>`).join('')}</ul>` : ''}`;
 }
 const statusTag = p => p.status === 'leaving' ? ', leaving' : p.elect ? `, ${p.elect.chamber === 'S' ? 'senator' : 'rep.'}-elect` : '';
 
@@ -968,24 +968,29 @@ function search(q) {
   if (/^\d{5}(-\d{4})?$/.test(qq)) return { redirect: '/find?q=' + qq.slice(0, 5) };
   const st = Object.entries(D.STATES).find(([k, v]) => D.norm(v) === D.norm(qq) || k.toLowerCase() === qq.toLowerCase());
   const res = searchRun(qq);
-  const ppl = res.filter(r => r.t === 'person'), fs = res.filter(r => r.t === 'funder'), bs = res.filter(r => r.t === 'bill');
+  const ppl = res.filter(r => r.t === 'person'), fs = res.filter(r => r.t === 'funder'), bs = res.filter(r => r.t === 'bill'), sts = SP.searchState(qq, 40);
   const body = `<div class="wrap narrow"><h1>${qq ? `Results for “${esc(qq)}”` : 'Search'}</h1>
   <form class="bigsearch" action="/search" role="search"><label for="sq" class="vh">Search</label><input id="sq" name="q" type="search" value="${esc(qq)}" autocomplete="off" data-suggest><button type="submit">Search</button></form>
-  ${st ? `<p class="hit"><a class="btn" href="/state/${st[0].toLowerCase()}">${esc(st[1])} delegation</a></p>` : ''}
-  ${ppl.length ? `<h2>Members</h2><ul class="cards">${ppl.map(r => `<li>${personLink(r.p, statusTag(r.p))}</li>`).join('')}</ul>` : ''}
+  ${st ? `<p class="hit"><a class="btn" href="/state/${st[0].toLowerCase()}">${esc(st[1])}: governor, legislature and Congress</a></p>` : ''}
+  ${ppl.length ? `<h2>Members of Congress</h2><ul class="cards">${ppl.map(r => `<li>${personLink(r.p, statusTag(r.p))}</li>`).join('')}</ul>` : ''}
+  ${sts.length ? `<h2>State officials</h2><ul class="cards">${sts.map(r => `<li>${SP.stateLink(r.p)}</li>`).join('')}</ul>` : ''}
   ${fs.length ? `<h2>PACs and groups</h2><ol class="rank sm">${fs.map(r => `<li><a href="/f/${r.f.slug}">${leanDot(r.f.id)}<b>${esc(nice(r.f.name))}</b><small>${esc(r.f.kind)}${r.f.org ? ', ' + esc(nice(r.f.org)) : ''}</small></a><b class="amt">${money(r.f.total || r.f.ie)}</b></li>`).join('')}</ol>` : ''}
   ${bs.length ? `<h2>Bills</h2><ul class="blist">${bs.map(r => `<li><a href="/bill/${r.k}"><span class="bl">${billLabel(r.k)}</span><b>${esc(r.b.short || r.b.title)}</b></a></li>`).join('')}</ul>` : ''}
-  ${qq && !res.length && !st ? `<p>Nothing matches “${esc(qq)}”. Try a last name, a state, a company or a bill number such as H.R. 1.</p>` : ''}</div>`;
+  ${qq && !res.length && !sts.length && !st ? `<p>Nothing matches “${esc(qq)}”. Try a last name, a state, a company or a bill number such as H.R. 1.</p>` : ''}</div>`;
   return layout({ title: qq ? `Search: ${qq}` : 'Search', path: '/search', body, noindex: true });
 }
 function suggest(q) {
   if (/^\d{5}$/.test(q.trim()) && F.ZIPS[q.trim()]) { const z = F.ZIPS[q.trim()]; return [{ t: 'ZIP code', l: `Your representatives for ${q.trim()}`, s: D.STATES[z.d[0][0]], u: '/find?q=' + q.trim() }]; }
   const st = Object.entries(D.STATES).find(([k, v]) => D.states[k] && (D.norm(v) === D.norm(q) || (q.length === 2 && k === q.toUpperCase()) || (q.length > 2 && D.norm(v).startsWith(D.norm(q)))));
-  const head = st ? [{ t: 'State', l: `${st[1]} delegation`, s: `${D.states[st[0]].filter(p => p.status !== 'elect').length} members`, u: `/state/${st[0].toLowerCase()}` }] : [];
+  const head = st ? [{ t: 'State', l: st[1], s: 'Governor, legislature and Congress', u: `/state/${st[0].toLowerCase()}` }] : [];
   head.push(...require('./civics').suggest(q));
-  return head.concat(searchRun(q, 8 - head.length).map(r => r.t === 'person' ? { t: 'Member', l: `${title(r.p)} ${r.p.name}`, s: short(r.p), u: href(r.p), img: H.hasPortrait(r.p) ? `/portraits/s/${r.p.id}.webp` : null }
+  // state officials keep up to three of the slots; Congress, PACs and bills fill the rest
+  const sto = SP.searchState(q, 8 - head.length);
+  const fed = searchRun(q, 8 - head.length - Math.min(3, sto.length));
+  const stp = sto.slice(0, 8 - head.length - fed.length).map(r => ({ t: 'State official', l: `${SP.memberTitle(r.p)} ${r.p.name}`, s: D.STATES[r.p.state], u: SP.shref(r.p) }));
+  return head.concat(fed.map(r => r.t === 'person' ? { t: 'Member', l: `${title(r.p)} ${r.p.name}`, s: short(r.p), u: href(r.p), img: H.hasPortrait(r.p) ? `/portraits/s/${r.p.id}.webp` : null }
     : r.t === 'funder' ? { t: r.f.kind, l: nice(r.f.name), s: money(r.f.total || r.f.ie), u: `/f/${r.f.slug}` }
-      : { t: 'Bill', l: r.b.short || r.b.title, s: billLabel(r.k), u: `/bill/${r.k}` }));
+      : { t: 'Bill', l: r.b.short || r.b.title, s: billLabel(r.k), u: `/bill/${r.k}` })).concat(stp);
 }
 
 // ---------------- schedule ----------------
@@ -1504,9 +1509,11 @@ async function find(q) {
     <div class="reps">${nowH.map(({ p, x }) => repCard(p, null, r.split ? `${pct(x.share)} of this ZIP code's land area is in this district.` : '')).join('')}${sen.map(p => repCard(p)).join('')}</div>
     ${changes ? `<h2>From January 3, 2027</h2><p class="sub">The 120th Congress, elected November 3, 2026${r.next && r.next[1] !== (r.now[0] || {}).d ? `. Your House district becomes the ${esc(seatLabel({ chamber: 'H', state: r.next[0], district: r.next[1] }))} District under the new map` : ''}.</p>
     <div class="reps">${nh ? repCard(nh, 'next') : ''}${sen27.map(p => repCard(p, 'next')).join('')}</div>` : ''}`;
+    const STATE = require('./state');
+    res += SP.findSection(r, r.kind === 'zip' ? STATE.forZip(r.zip, r.state) : r.pt ? await STATE.atPoint(r.pt[0], r.pt[1], r.state) : null);
   }
   const body = `<div class="wrap"><h1>Find your representatives</h1>
-  <p class="lede">Enter a ZIP code or street address to see your House member and senators, how to reach them, and who takes those seats in January.</p>
+  <p class="lede">Enter a ZIP code or street address to see your House member, senators and state legislators, how to reach them, and who takes the congressional seats in January.</p>
   <form class="bigsearch" action="/find" role="search"><label for="fq" class="vh">ZIP code or street address</label><input id="fq" name="q" type="search" value="${esc(raw)}" placeholder="ZIP code or street address" autocomplete="postal-code"><button type="submit">Find</button></form>
   ${res}</div>`;
   return layout({ title: 'Find your representatives', desc: 'Look up your U.S. representative and senators by ZIP code or address, with contact details, websites and social accounts.', path: '/find', body, active: '/find', noindex: !!raw });
@@ -1617,6 +1624,7 @@ function sitemaps() {
     members: D.people.flatMap(p => [href(p), ...tabsOf(p).map(id => `${href(p)}/${id}`), ...(p.status !== 'elect' ? [`${href(p)}/network`] : [])]),
     votes: [...D.rollcalls, ...(D.quorums || [])].map(r => `/vote/${r.k}`),
     bills: D.bills ? Object.keys(D.bills.bills).map(k => `/bill/${k}`) : [],
+    states: SP.sitemapPaths(),
     money: [...[...D.funders.values()].filter(f => f.total + f.ie >= 25000).map(f => `/f/${f.slug}`), ...[...D.industryTotals.keys()].map(i => `/industry/${i}`), ...(D.bills ? Object.keys(D.bills.issues).map(a => `/issue/${slugIssue(a)}`) : [])],
   };
   const urlset = l => `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${l.map(x => `<url><loc>${SITE}${x.replace(/&/g, '&amp;')}</loc><lastmod>${lm}</lastmod></url>`).join('')}</urlset>`;
@@ -1929,4 +1937,4 @@ ${tabNav}
   return layout({ title: tab ? `${TAB[1]}: the 2026 midterms` : 'The 2026 midterms: winners, losers, ballot measures and money', desc: lede, path: href2(tab), body, active: base });
 }
 
-module.exports = { STAGE_HELP, funderRecipients, sitemapFile, llms, postMortem, compare, trackerStage, caucusPage, leadership, leaderElection, tracker, committees, committee, find, contactLinks, schedule, home, member, network, graph, members, stateP, incoming, votes, vote, bill, moneyP, funder, industry, issues, issue, search, suggest, about, bibliography, notFound, sitemap };
+module.exports = { STAGE_HELP, funderRecipients, sitemapFile, llms, postMortem, compare, trackerStage, caucusPage, leadership, leaderElection, tracker, committees, committee, find, contactLinks, schedule, home, member, network, graph, members, delegation, incoming, votes, vote, bill, moneyP, funder, industry, issues, issue, search, suggest, about, bibliography, notFound, sitemap };

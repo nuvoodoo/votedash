@@ -10,6 +10,8 @@ const P = require('./congress/pages');
 const LV = require('./congress/live');
 const CV = require('./congress/civics');
 const BM = require('./congress/billmap');
+const SP = require('./congress/statepages');
+const STD = require('./congress/state');
 const AUTH = require('./auth');
 
 const PORT = process.env.PORT || 8080;
@@ -107,7 +109,12 @@ const server = http.createServer((req, res) => {
       if (b && b.redirect) { res.writeHead(302, { Location: b.redirect }); return res.end(); }
       return b ? html(req, res, b) : html(req, res, P.notFound(), 404);
     }
-    if ((m = p.match(/^\/state\/([a-z]{2})$/))) { const b = P.stateP(m[1].toUpperCase()); return b ? html(req, res, b) : html(req, res, P.notFound(), 404); }
+    if (p === '/states') return html(req, res, SP.states());
+    if ((m = p.match(/^\/state\/([a-z]{2})(?:\/(committees|committee\/[\w-]+|[a-z0-9-]+))?\/?$/))) {
+      const st = m[1].toUpperCase(), rest = m[2] || '';
+      const b = !rest ? SP.hub(st, P.delegation(st)) : rest === 'committees' ? SP.committeeList(st) : rest.startsWith('committee/') ? SP.committee(st, rest.slice(10)) : SP.person(st, rest);
+      return b ? html(req, res, b) : html(req, res, P.notFound(), 404);
+    }
     if ((m = p.match(/^\/vote\/([HS]\d+|HQ\d{4}-\d+)$/))) { const rc = D.rcByK.get(m[1]); return rc ? html(req, res, P.vote(rc)) : html(req, res, P.notFound(), 404); }
     if ((m = p.match(/^\/bill\/([a-z]+\d+)$/))) { const b = P.bill(m[1]); return b ? html(req, res, b) : html(req, res, P.notFound(), 404); }
     if ((m = p.match(/^\/f\/([\w-]+)(\/recipients)?$/)) && !D.fundersBySlug.get(m[1])) { const f = movedFunder(m[1]); return f ? moved(res, `/f/${f.slug}${m[2] || ''}${url.search}`) : html(req, res, P.notFound(), 404); }
@@ -130,7 +137,7 @@ function runNightly() {
   const child = fork(path.join(__dirname, '../tools/congress/nightly.js'), [], { env: { ...process.env, CONGRESS_HOME: process.env.CONGRESS_HOME }, execArgv: ['--max-old-space-size=900'] });
   child.on('exit', code => {
     nightlyRunning = false; lastNightly = new Date().toISOString();
-    if (code === 0) { try { D.reload(); LV.refresh(); console.log('nightly: reloaded data from', D.dataDir); } catch (e) { console.error('nightly reload failed', e); } }
+    if (code === 0) { try { D.reload(); STD.reload(); LV.refresh(); console.log('nightly: reloaded data from', D.dataDir); } catch (e) { console.error('nightly reload failed', e); } }
     else console.error('nightly: failed with code', code);
   });
 }

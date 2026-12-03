@@ -986,3 +986,16 @@ dl.facts.sm{margin:0 0 8px}dl.facts.sm dd{font-size:24px}
   .hw-funnel li{grid-template-columns:118px minmax(0,1fr) 58px}
   .hw-bars a,.hw-bars li>span{grid-template-columns:minmax(0,1fr) 70px 52px}
 }
+
+/* state government pages */
+.pc.pO{background:var(--muted)}.fO,.ch-key .fO{fill:var(--muted);background:var(--muted)}svg.seats circle.fv{fill:none;stroke:var(--muted);stroke-dasharray:2 2}.ch-key .fv{background:transparent;border:1px dashed var(--muted)}
+.st-hub .st-nav{position:static;display:flex;gap:2px;margin:8px 0 8px;border-left:0;border-right:0}
+.ch-grid.st-ch{grid-template-columns:1fr 1fr;gap:40px}.ch-grid.st-ch.one{grid-template-columns:minmax(0,640px)}@media (max-width:760px){.ch-grid.st-ch{grid-template-columns:1fr}}
+.st-roster td:first-child,.st-roster th:first-child{white-space:nowrap;width:1%;color:var(--muted)}
+.st-roster td.muted{color:var(--muted)}
+ul.names.cols3{columns:3 260px;column-gap:28px}ul.names.cols3 li{break-inside:avoid;padding:3px 0}ul.names small{color:var(--muted)}
+.st-ph{grid-template-columns:minmax(0,1fr) 340px}
+@media (max-width:1040px){.st-ph{grid-template-columns:1fr}}
+.st-offices{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px 28px}.st-offices h3{font:600 15px var(--sans);margin:0 0 4px}.st-offices p{margin:0 0 4px}
+.st-cms li,.st-terms li{padding:6px 0;border-bottom:1px solid var(--rule)}.st-cms small,.st-terms small{color:var(--muted);display:block;font-size:13px}
+.st-cms .tag{font:600 12px var(--sans);color:var(--treasury);text-transform:uppercase;letter-spacing:.04em;margin-left:6px}
