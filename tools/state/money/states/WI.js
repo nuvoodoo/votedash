@@ -27,6 +27,10 @@ const FIRST_CYCLE_END = 2016;            // cycles 2015–16 onward
 const TX_FROM = '2014-01-01';            // transaction slices start here (covers late-dated items on 2015+ reports)
 const CAP = 99999;                       // Sunshine public download row limit
 const BAL = new Set(['CF-2', 'CF-TERM', 'CF-2A', 'EB2A']);
+// Transaction categories that do not move the bank balance. Derived from the agency's own arithmetic: with exactly this
+// set, receipts − disbursements per report equals Sunshine's calculatedEndBalance − calculatedStartBalance on 1,754 of
+// 1,772 reports filed in the current system. (Sunshine counts "Contribution to Committee (In-Kind)" as cash out.)
+const NONCASH = new Set(['In-Kind', 'Non-Monetary', 'Recount In-kind', 'Recall In-kind', 'Loan Forgiven', 'Incurred Obligation', 'Incurred Obligation Forgiven', 'Incurred Independent Expenditure Forgiven', 'Contribution to Committee (Non-Monetary)']);
 const ROSTER_OFFICE = { upper: 'State Senate', lower: 'State Assembly', Governor: 'Governor', 'Lieutenant Governor': 'Lieutenant Governor', 'Attorney General': 'Attorney General', 'Secretary of State': 'Secretary of State', 'State Treasurer': 'State Treasurer', 'State Superintendent of Public Instruction': 'Superintendent of Public Instruction' };
 
 const RAWD = path.join(L.RAW, ST);
@@ -125,9 +129,11 @@ async function main() {
     const sub = [...r.reportSubmissions].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
     if (!sub || !BAL.has(sub.reportType.code)) continue;
     const per = period.get(r.id); if (!per || !per.end || !per.start) { noPeriod++; continue; }
-    const cy = cycleOf(per.end); if (cy.e < FIRST_CYCLE_END || cy.e > 2100) continue;
+    // termination reports carry an open-ended template period (to 12/31/2099): they end when filed
+    const filed = sub.createdAt.slice(0, 10), end = per.end > filed ? filed : per.end;
+    const cy = cycleOf(end); if (cy.e < FIRST_CYCLE_END) continue;
     const ac = r.committee.assignedCommitteeId;
-    const o = { id: r.id, name: r.name, ac, start: per.start, end: per.end, cycle: cy.label, sub, noAct: sub.reportType.isNoActivity, inc: 0, out: 0, calcInc: 0 };
+    const o = { id: r.id, name: r.name, ac, start: per.start, end, cycle: cy.label, sub, noAct: sub.reportType.isNoActivity, inc: 0, out: 0 };
     rep.set(r.id, o); if (!byCmte.has(ac)) byCmte.set(ac, []); byCmte.get(ac).push(o);
   }
   for (const a of byCmte.values()) a.sort((x, y) => x.end.localeCompare(y.end) || x.start.localeCompare(y.start) || x.id - y.id);
@@ -137,7 +143,8 @@ async function main() {
   const acc = (ac, cycle) => { const k = ac + '|' + cycle; let e = fc.get(k); if (!e) fc.set(k, e = { ac, cycle, raised: 0, spent: 0, donors: new Map(), payees: new Map(), kinds: {} }); return e; };
 
   const { files, notes } = await slices();
-  let txRows = 0, used = 0, unmatched = 0, otherReg = 0;
+  let txRows = 0, used = 0, unmatched = 0, otherReg = 0; const why = {};
+  const anyRep = new Map(reports.map(r => { const s = [...r.reportSubmissions].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]; const p = period.get(r.id); return [r.id, { code: s ? s.reportType.code : 'none', y: p && p.end ? Number(p.end.slice(0, 4)) : 0 }]; }));
   const seen = new Set();
   for (const f of files) {
     let T = null;
@@ -147,14 +154,19 @@ async function main() {
       const id = r[T.ID]; if (seen.has(id)) continue; seen.add(id);
       const ac = r[T['Registrant ID']]; if (!byCmte.has(ac)) { otherReg++; continue; }
       const ids = [...String(r[T.Reports]).matchAll(/\(ID: (\d+)\)/g)].map(m => rep.get(Number(m[1]))).filter(x => x && x.ac === ac && !x.noAct);
-      if (!ids.length) { unmatched++; continue; }
+      if (!ids.length) {
+        unmatched++;
+        const tags = [...String(r[T.Reports]).matchAll(/\(ID: (\d+)\)/g)].map(m => anyRep.get(Number(m[1]))).filter(Boolean);
+        const k = !tags.length ? 'no report in Sunshine reports list' : tags.some(x => x.y < 2015) ? 'reports ending before 2015' : tags.map(x => x.code).sort().join('+');
+        why[k] = (why[k] || 0) + 1; continue;
+      }
       const R = ids.reduce((m, x) => (x.end < m.end || (x.end === m.end && x.start < m.start) ? x : m));
       used++;
       const a = cents(r[T.Amount]); const type = r[T['Transaction Type']]; const cat = r[T['Transaction Category']];
-      const cash = !/In-Kind|Non-Monetary/i.test(cat);
+      const cash = !NONCASH.has(cat);
+      if (cash) { if (type === 'Contribution') R.inc += a; else R.out += a; }
       const e = acc(ac, R.cycle);
       if (type === 'Contribution') {
-        if (cash) R.inc += a;
         e.raised += a;
         const et = r[T['Contributor Entity Type']];
         e.kinds[et] = (e.kinds[et] || 0) + a;
@@ -166,7 +178,8 @@ async function main() {
         d.c += a; d.n++; const oc = r[T['Contributor Occupation']].trim(); if (oc) d.occ.set(oc, (d.occ.get(oc) || 0) + 1);
       } else if (type === 'Disbursement') {
         if (!cash) continue;
-        R.out += a; e.spent += a;
+        e.spent += a;
+        if (cat === 'Unitemized') continue;   // lump line: counted in spent, not listed
         const nm = r[T['Payee Name']].trim(); const k = fold(nm);
         let p = e.payees.get(k); if (!p) e.payees.set(k, p = { name: nm, c: 0, n: 0, pur: new Map() });
         p.c += a; p.n++; const pu = (r[T['Transaction Purpose']] || r[T['Transaction Category']]).trim(); if (pu) p.pur.set(pu, (p.pur.get(pu) || 0) + a);
@@ -201,19 +214,24 @@ async function main() {
     const p = link.get(ac);
     const who = p ? p.id : cand;
     // checks across the committee's whole report history
-    let prev = null;
-    for (const r of reps) {
-      if (r.noAct) continue;
+    // no-activity reports state 0/0 placeholders, not balances: they take no part in the balance checks or cash
+    const stating = reps.filter(r => !r.noAct);
+    // Report templates overlap (Fall Pre-Primary 7/1–7/27 and September Report 7/1–9/23 both start July 1) but filers
+    // report sequentially: each report's beginning balance continues the immediately preceding report (verified on the
+    // data: 560 of 604 overlapping current-system reports, against 10 of 585 for the report ending before July 1).
+    stating.forEach((r, i) => {
       const tag = `${r.cycle} · ${c.entity.name.trim()} (${ac}) report ${r.id} ${r.name} (${r.start}–${r.end})`;
       checks.push({ who, what: `${tag}: stated beginning balance + cash receipts − cash disbursements = stated ending balance`, ours: money(cents(r.sub.startBalance) + r.inc - r.out), official: money(cents(r.sub.endBalance)) });
+      const prev = stating[i - 1];
       if (prev) checks.push({ who, what: `${tag}: beginning balance = ending balance of report ${prev.id} ${prev.name} (${prev.end})`, ours: money(cents(prev.sub.endBalance)), official: money(cents(r.sub.startBalance)) });
-      prev = r;
-    }
+    });
     const cycles = [...new Set(reps.map(r => r.cycle))];
     for (const cy of cycles) {
       const rs = reps.filter(r => r.cycle === cy);
       const e = fc.get(ac + '|' + cy) || { raised: 0, spent: 0, donors: new Map(), payees: new Map(), kinds: {} };
-      const lastBal = [...rs].reverse().find(r => r.sub.endBalance != null);
+      // cash on hand: the last stated ending balance as of the cycle's last report (carried from an earlier report when
+      // the committee filed only no-activity reports since)
+      const lastBal = stating.filter(r => r.end <= rs[rs.length - 1].end).pop();
       const ev = eventFor(c, Number(cy.slice(0, 4)) + 1);
       const office = ev ? ev.office.name : null;
       const dm = ev && ev.district ? /District No\. 0*(\d+)$/.exec(ev.district.name) : null;
@@ -230,7 +248,7 @@ async function main() {
         src: { url: `${SITE}/browse-data/registrant/${c.entity.id}`, label: `Wisconsin Ethics Commission Sunshine, ${c.entity.name.trim()} (registrant ${ac})` } });
     }
   }
-  notes.push(`${txRows} State Candidate transaction rows dated ${TX_FROM} on; ${used} counted on a balance-bearing report; ${unmatched} listed only on 72-hour/no-activity or pre-2015 reports; ${otherReg} for registrants with no report in range`);
+  notes.push(`${txRows} State Candidate transaction rows dated ${TX_FROM} on; ${used} counted on a balance-bearing report; ${unmatched} not on any balance-bearing 2015+ report of their committee (${Object.entries(why).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}: ${v}`).join(', ')}); ${otherReg} for registrants with no report in range`);
   if (noPeriod) notes.push(`${noPeriod} reports missing from the Reports CSV period list (skipped)`);
   if (rosterLeft.length) notes.push('officeholders with no committee tied to their current office/district: ' + rosterLeft.join('; '));
   console.log(notes.join('\n'));

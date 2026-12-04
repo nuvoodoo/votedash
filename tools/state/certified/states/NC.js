@@ -28,7 +28,7 @@
 // party code, e.g. "(DEM)", is that party's primary. `runoff` on the elections the site titles SECOND PRIMARY / 2NDPRIMARY.
 // `sp` when the contest name says UNEXPIRED. `mag` = the file's "Vote For". District attorneys are coded judicial: the
 // results site files them under office group JUD (enr/*/data/contest.txt "ogl"). Ballot questions = contests whose only
-// choices are Yes/No or For/Against. A county-run contest (type C) that the file lists in more than one county under one
+// choices are Yes/No or For/Against (or In Favor Of/Against). A county-run contest (type C) that the file lists in more than one county under one
 // contest group id is one contest when the id carries a county prefix (>= 1000) or the name is a municipality's; otherwise
 // each county's contest is its own. Named write-in candidates ship as candidates; "Write-In (Miscellaneous)" is the write-in
 // total.
@@ -73,9 +73,9 @@ const NO_PCT = new Set(['2024_05_14']); // precinct results withheld; read from 
 const EXEC = /^NC (GOVERNOR|LIEUTENANT GOVERNOR|ATTORNEY GENERAL|SECRETARY OF STATE|AUDITOR|TREASURER|SUPERINTENDENT OF PUBLIC INSTRUCTION|COMMISSIONER OF (AGRICULTURE|INSURANCE|LABOR))$/;
 const PARTY = { DEM: 'DEMOCRATIC', REP: 'REPUBLICAN', LIB: 'LIBERTARIAN', GRE: 'GREEN', CST: 'CONSTITUTION', UNA: 'UNAFFILIATED' };
 const sp = s => String(s).replace(/\s+/g, ' ').trim();
-const canon = s => sp(s).toUpperCase().replace(/\b0+(\d)/g, '$1');      // "DISTRICT 001" = "DISTRICT 1"
+const canon = s => sp(s).toUpperCase().replace(/\b0+(\d)/g, '$1').replace(/\bBD\b/g, 'BOARD'); // "DISTRICT 001" = "DISTRICT 1", "BD" = "BOARD"
 const isWritein = c => /^write-?in \(misc/i.test(sp(c));
-const isQuestion = chs => chs.length > 0 && chs.every(c => isWritein(c) || /^(YES|NO|FOR|AGAINST)$/i.test(sp(c)));
+const isQuestion = chs => chs.length > 0 && chs.every(c => isWritein(c) || /^(YES|NO|FOR|AGAINST|IN FAVOR OF)$/i.test(sp(c)));
 function classify(raw, choices) {
   let name = sp(raw), primary = null, m;
   if ((m = name.match(/^(.*?)\s*\((DEM|REP|LIB|GRE|CST|UNA)\)$/))) { name = m[1]; primary = PARTY[m[2]]; }
@@ -95,18 +95,20 @@ function classify(raw, choices) {
 
 // rows of a State Board abstract PDF (by contest or by county): [{ county, contest, choice, party, nums[] }]
 function abstract(f, parties) {
-  const out = []; let county = null, contest = null, last = null, start = 0;
+  const out = []; let county = null, contest = null, last = null, start = 0, fresh = false, pending = null;
   const t = execFileSync('pdftotext', ['-table', f, '-'], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true });
   let cols = null;
   for (const l of t.split(/\r?\n/)) {
-    if (/^\s*(County\s+)?Contest\s+Choice\s+Party\s+(Total|Votes)/.test(l)) { cols = { ct: l.indexOf('Contest'), ch: l.indexOf('Choice') }; county = null; continue; }
+    if (/^\s*(County\s+)?Contest\s+Choice\s+Party\s+(Total|Votes)/.test(l)) { cols = { ct: l.indexOf('Contest'), ch: l.indexOf('Choice') }; county = null; fresh = true; continue; }
     if (!cols || !l.trim() || /Results\s+by\s+(Contest|County)|Page\s+\d+\s+of\b|^\s*Total\s+Election\s+Early/.test(l) || /^NORTH CAROLINA STATE BOARD OF ELECTIONS$/.test(sp(l))) continue;
     // a parenthesis with lower-case text in the contest column is a remark ("(Recount ongoing as of 12/9)"), not the name
     const c0 = sp(l.slice(0, cols.ct)), c1 = sp(l.slice(cols.ct, cols.ch).replace(/\([^)]*[a-z][^)]*\)/g, '')), rest = l.slice(cols.ch).trim();
     if (c0) county = c0;
     // wrapped contest name: its continuation comes after the first choice row, so rename the rows read so far
-    if (c1 && !rest) { contest = sp(contest + ' ' + c1); for (let i = start; i < out.length; i++) out[i].contest = contest; continue; }
-    if (c1) { contest = c1; start = out.length; }
+    // (right under a page header it is the first line of the next contest's name instead)
+    if (c1 && !rest) { if (fresh) { pending = c1; continue; } contest = sp(contest + ' ' + c1); for (let i = start; i < out.length; i++) out[i].contest = contest; continue; }
+    if (c1) { contest = pending ? sp(pending + ' ' + c1) : c1; start = out.length; }
+    pending = null; fresh = false;
     const m = rest.match(/^(.*?)((?:\s+[\d,]+)*)$/);
     let name = m[1].trim(), party = '';
     const nums = m[2].trim() ? m[2].trim().split(/\s+/).map(num) : [];
@@ -133,7 +135,7 @@ function pctRows(ds) {
   return { url, rows: out };
 }
 const erName = s => sp(s).replace(/\s*\(VOTE FOR \d+\)$/, '').replace(/\s+-\s+(DEM|REP|LIB|GRE|CST|UNA)$/, ' ($1)');
-const erGet = (ymd, f) => JSON.parse(text(get(st, `${ER}${ymd}/data/${f}`, `enr/${ymd}/${f}`)).replace(/^﻿/, '').trim() || '[]'); // an election with no multi-county contest has an empty statewide file
+const erGet = (ymd, f) => JSON.parse(text(get(st, `${ER}${ymd}/data/${f}`, `enr/${ymd}/${f}`)).replace(/^ï»¿/, '').trim() || '[]'); // an election with no multi-county contest has an empty statewide file
 // the results site's own rows (2024-05-14): county contests from results_{cid}.txt, multi-county contests from results_0.txt
 function erRows(ymd, counties) {
   const out = [];
@@ -184,7 +186,7 @@ for (const ds of DATES) {
   }
 
   // the certified abstracts of a general election: data by county, stated totals by contest
-  const absData = new Map(), blank = new Set(), stated = new Map(), absNums = new Map();
+  const absData = new Map(), blank = new Set(), stated = new Map(), absNums = new Map(), supLocal = new Map();
   let csrc = null;
   if (G) {
     el = null;
@@ -195,7 +197,9 @@ for (const ds of DATES) {
       if (!el) el = (execFileSync('pdftotext', ['-l', '1', f, '-'], { encoding: 'utf8', windowsHide: true }).match(/([A-Z][a-z]+ \d\d, \d{4}) General Election/) || [])[1] + ' General Election';
       const sup = new Map();
       for (const r of abstract(f, parties)) {
-        if (r.county || !sNames.has(canon(r.contest))) continue;
+        // county contests in a supplemental canvass (recounts): the superseding figure for that contest
+        if (r.county) { if (r.total != null) { const k = sp(r.county).toUpperCase() + '|' + canon(r.contest); (supLocal.get(k) || supLocal.set(k, { label, url: BM + p, m: new Map() }).get(k)).m.set(r.choice, { party: r.party, votes: r.total }); } continue; }
+        if (!sNames.has(canon(r.contest))) continue;
         const k = canon(r.contest);
         (sup.get(k) || sup.set(k, new Map()).get(k)).set(r.choice, r.total);
         if (r.total != null) (absNums.get(k) || absNums.set(k, new Map()).get(k)).set(r.choice, { party: r.party, nums: r.nums });
@@ -224,6 +228,7 @@ for (const ds of DATES) {
     }
   }
 
+  zsrc.label = `${el} - ${NO_PCT.has(ds) ? 'State Board election results site' : 'precinct results file (results_pct)'}`;
   // statewide results file of the results site: stated totals for multi-county contests, by contest group id
   // (by contest name; a party's primaries share one group id there)
   const erTot = new Map();
@@ -251,10 +256,26 @@ for (const ds of DATES) {
       }
       continue;
     }
+    const loc = c.type === 'C' && c.counties.size === 1 && supLocal.get([...c.counties][0] + '|' + ck);
+    if (loc) {
+      // a county contest recounted in a supplemental canvass: its figures supersede the precinct file's
+      const src = { url: loc.url, label: loc.label };
+      for (const [ch, e] of loc.m) b.add({ ...base, name: ch, party: e.party || (c.ch.get(ch) || {}).party, votes: e.votes, writein: isWritein(ch), src });
+      tally.abs++;
+      for (const ch of new Set([...c.ch.keys(), ...loc.m.keys()])) {
+        const p = c.ch.get(ch), s = loc.m.get(ch);
+        if (!p || !s || p.votes !== s.votes) notes.push({ y, text: `${jur}, ${c.name}, ${ch}: the ${loc.label} prints ${s ? fmt(s.votes) : 'no figure'}; the precinct results file sums to ${p ? fmt(p.votes) : 'no figure'}. The figure shown is the supplemental canvass's.` });
+      }
+      continue;
+    }
     const isUnoff = status === 'unofficial';
     for (const [ch, e] of c.ch) b.add({ ...base, status: isUnoff ? 'unofficial' : 'official', name: ch, party: e.party, votes: e.votes, writein: isWritein(ch), src: zsrc });
     NO_PCT.has(ds) ? tally.er++ : tally.pct++;
-    if (G && c.type === 'S') notes.push({ y, text: `${c.name}: the certified ${G.county ? 'contest abstract' : 'amended canvass'} prints no figures for this contest; the figures shown are the sum of the precincts (results file)` });
+    if (G && c.type === 'S') {
+      const o = stated.get(ck);
+      if (!o) notes.push({ y, text: `${c.name}: the certified ${G.county ? 'contest abstract' : 'amended canvass'} prints no figures for this contest; the figures shown are the sum of the precincts (results file)` });
+      else for (const ch of new Set([...c.ch.keys(), ...o.keys()])) checks.push({ what: `${y} ${c.name} ${ch}: sum of precincts (results file) vs certified contest total`, ours: c.ch.has(ch) ? c.ch.get(ch).votes : null, official: o.has(ch) ? (o.get(ch) ?? 0) : null });
+    }
     const o = erTot.get(ck);
     if (o && (c.type === 'S' || k.startsWith('M|'))) for (const ch of new Set([...c.ch.keys(), ...o.keys()]))
       checks.push({ what: `${y} ${el} ${c.name} ${ch}: sum of precincts (results file) vs results site statewide total`, ours: c.ch.has(ch) ? c.ch.get(ch).votes : null, official: o.has(ch) ? o.get(ch) : null });

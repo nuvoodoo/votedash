@@ -1,107 +1,231 @@
 ﻿'use strict';
-// Maryland: State Board of Elections. Votes from the official election-data CSVs (2018: the per-county files, because the
-// 2018 legislative-district file holds election-day votes only; 2022/2026: the legislative-district breakdown, all vote
-// types). Checks: every candidate's total and the contest total on the official results pages for each office/district.
+// Maryland: State Board of Elections. Every general and primary 2016-2026 (MD holds state elections only in even years;
+// odd-year elections in MD are municipal or special and are handled below). Votes come from the official election-data
+// CSVs, one per county (candidate files with every contest on the county's ballot: federal, state, judicial, county, municipal,
+// party offices; question files with every state and local ballot question). A contest that spans counties is summed over
+// the county files. Checks: every row and every Totals row of every contest on the official HTML results pages (the
+// per-county pages and the statewide / district pages), plus the seat count ("Vote for N") and question choice wording,
+// which the CSVs do not carry.
 const fs = require('fs');
 const { get, csv, builder, write, num } = require('../lib');
 // files are UTF-8 or Windows-1252 (2018 county CSVs, 2022 results pages)
-const text = f => { const b = fs.readFileSync(f); let s; try { s = new TextDecoder('utf-8', { fatal: true }).decode(b); } catch { s = b.toString('latin1'); } return s.replace(/^\uFEFF/, ''); };
-const st = 'MD';
-const OFFICES = [ // [CSV office name, our office, o]
-  ['Governor / Lt. Governor', 'GOVERNOR', 'x'], ['Comptroller', 'COMPTROLLER', 'x'], ['Attorney General', 'ATTORNEY GENERAL', 'x'],
-  ['State Senator', 'STATE SENATOR', 'u'], ['House of Delegates', 'HOUSE OF DELEGATES', 'l'],
+const text = f => { const b = fs.readFileSync(f); let s; try { s = new TextDecoder('utf-8', { fatal: true }).decode(b); } catch { s = b.toString('latin1'); } return s.replace(/^﻿/, ''); };
+const st = 'MD', SBE = 'https://elections.maryland.gov/elections/';
+const E = [ // y, g: G general / P primary; res: results index; data: election-data folder; cand / q: file-name patterns (group 1 = county, group 2 = party)
+  { y: 2016, g: 'G', res: 'archive/2016/results/general/index.html', data: 'archive/2016/election_data/', cand: /^(.*?)_County_2016_General\.csv$/, q: /^(.*?)_Questions_County_2016\.csv$/ },
+  { y: 2016, g: 'P', res: 'archive/2016/results/primary/index.html', data: 'archive/2016/election_data/', cand: /^(.*?)_County_(Democratic|Republican|NonPartisan)_2016_Primary\.csv$/ },
+  { y: 2018, g: 'G', res: 'archive/2018/results/general/index.html', data: 'archive/2018/election_data/', cand: /^(.*?)_County_2018_General\.csv$/, q: /^(.*?)_Questions_County_2018\.csv$/ },
+  { y: 2018, g: 'P', res: 'archive/2018/results/primary/index.html', data: 'archive/2018/election_data/', cand: /^(.*?)_County_(Democratic|Republican|NonPartisan)_2018_Primary\.csv$/ },
+  { y: 2020, g: 'G', res: 'archive/2020/results/General/index.html', data: 'archive/2020/election_data/', cand: /^(.*?)_County_2020_General\.csv$/, q: /^(.*?)_Questions_County_2020\.csv$/ },
+  { y: 2020, g: 'P', res: 'archive/2020/results/primary/index.html', data: 'archive/2020/election_data/', cand: /^(.*?)_County_(Democratic|Republican|NonPartisan)_2020_Primary\.csv$/ },
+  { y: 2022, g: 'G', res: 'archive/2022/general_results/index.html', data: 'archive/2022/election_data/', cand: /^GG22_(\d\d)CountyResults\.csv$/, q: /^GG22_(\d\d)QuestionResults\.csv$/ },
+  { y: 2022, g: 'P', res: 'archive/2022/primary_results/index.html', data: 'archive/2022/election_data/', cand: /^GP22_(\d\d)(Democratic|Republican|Non-Partisan)Results\.csv$/ },
+  { y: 2024, g: 'G', res: 'archive/2024/General_Results/index.html', data: 'archive/2024/election_data/', cand: /^PG24_(\d\d)CountyResults\.csv$/, q: /^PG24_(\d\d)QuestionResults\.csv$/ },
+  { y: 2024, g: 'P', res: 'archive/2024/Primary_Results/index.html', data: 'archive/2024/election_data/', cand: /^PP24_(\d\d)(Democratic|Republican|Non-Partisan)Results\.csv$/ },
+  { y: 2026, g: 'G', res: '2026/general_results/index.html', data: '2026/election_data/', cand: /^GG26_(\d\d)CountyResults\.csv$/, q: /^GG26_(\d\d)QuestionResults\.csv$/ },
+  { y: 2026, g: 'P', res: '2026/primary_results/index.html', data: '2026/election_data/', cand: /^GP26_(\d\d)(Democratic|Republican|Non-Partisan)Results\.csv$/ },
 ];
-const Y = {
-  2018: { data: 'https://elections.maryland.gov/elections/archive/2018/election_data/', res: 'https://elections.maryland.gov/elections/archive/2018/results/general/',
-    pages: ['gen_results_2018_2_003-', 'gen_results_2018_2_005-', 'gen_results_2018_2_006-', 'gen_results_2018_2_015X', 'gen_results_2018_2_016X'] },
-  2022: { data: 'https://elections.maryland.gov/elections/archive/2022/election_data/', res: 'https://elections.maryland.gov/elections/archive/2022/general_results/',
-    file: 'GG22_LegislativeBreakDown.csv', pages: ['gen_results_2022_1', 'gen_results_2022_2', 'gen_results_2022_3', 'gen_results_2022_6', 'gen_results_2022_7'] },
-  2026: { data: 'https://elections.maryland.gov/elections/2026/election_data/', res: 'https://elections.maryland.gov/elections/2026/general_results/',
-    file: 'GG26_LegislativeBreakDown.csv', pages: ['gen_results_2026_1', 'gen_results_2026_2', 'gen_results_2026_3', 'gen_results_2026_5', 'gen_results_2026_6'] },
-};
-const b = builder(st), checks = [], sources = {};
-const sp = s => String(s || '').replace(/\s+/g, ' ').trim();
-const dist = d => sp(d).replace(/^0+(?=\d)/, '');                  // "01A" -> "1A"
-// matching key for a name on the results page and in the CSV: the page adds residence / write-in notes in parentheses
-// and nickname quotes the CSV leaves out; tickets "Wes Moore and Aruna Miller" -> the governor
-const nameKey = n => sp(String(n).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/\([^)]*\)/g, ' ').replace(/ AND .*$/, '').replace(/\uFFFD/g, '?').replace(/[^A-Z? ]+/g, ' '));
-// the 2022 pages print one name with a replacement character ("Pe\uFFFDa-Melnyk"): that character matches any one letter
-const lookup = (m, k) => m.has(k) ? m.get(k) : !k.includes('?') ? null : (([...m].find(([n]) => new RegExp('^' + k.replace(/[.*+()[\]\\^$]/g, '\\$&').replace(/\?/g, '[A-Z]') + '$').test(n)) || [])[1] ?? null);
-const html = s => sp(s.replace(/<[^>]+>/g, ' ').replace(/&nbsp;|&#160;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&ntilde;?/g, 'ñ').replace(/&#39;|&rsquo;/g, "'"));
 
-// official results page: contests in order, each { d, mag, rows: [[name, total]], total }
+const sp = s => String(s || '').replace(/\s+/g, ' ').trim();
+const dist = d => sp(d).replace(/^0+(?=\w)/, '') || null;          // "01A" -> "1A", "04" -> "4"
+const ent = s => s.replace(/&nbsp;|&#160;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&ntilde;?/g, 'ñ').replace(/&#39;|&rsquo;|&#8217;/g, "'").replace(/&#(\d+);/g, (m, n) => String.fromCharCode(+n));
+const html = s => sp(ent(s.replace(/<[^>]+>/g, ' ')));
+// matching key for a name on a results page and in the CSV: the page adds residence / write-in notes in parentheses and
+// nickname quotes; the 2022 pages print one name with a replacement character ("Pe�a-Melnyk"), which matches any letter
+const nameKey = n => sp(String(n).normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/\([^)]*\)/g, ' ').replace(/�/g, '?').replace(/[^A-Z? ]+/g, ' '));
+const SUFFIX = /^(JR|SR|II|III|IV|V)$/;
+const lastTok = k => { const t = k.split(' ').filter(x => x && !SUFFIX.test(x)); return t[t.length - 1] || ''; };
+const ckey = n => sp(String(n).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\bcounty\b/g, '').replace(/^saint\b/, 'st').replace(/[^a-z]/g, ''));
+const WI = /^other write-?ins?$/i;
+
+// ---- official results pages: { h1, contests: [{ title, d, mag, party, yesno, rows: [[name, total]], total }] }
 function resultsPage(f) {
-  const t = text(f), out = []; let cur = null, d = null, mag = null;
-  for (const m of t.matchAll(/<h([234])[^>]*>([\s\S]*?)<\/h\1>|<tr[^>]*>([\s\S]*?)<\/tr>/gi)) {
-    if (m[2] != null) {
-      const s = html(m[2]); const dm = s.match(/District\s+(\S+)/i), vm = s.match(/Vote for (?:up to )?(\d+)/i);
-      if (dm) d = dm[1]; if (vm) { mag = +vm[1]; cur = { d, mag, rows: [], total: null }; out.push(cur); }
-      continue;
+  const t = text(f), h1 = html((t.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1] || '');
+  const out = []; let lines = [], title = null, d = null;
+  for (const m of t.replace(/<script[\s\S]*?<\/script>/gi, '').matchAll(/<h([2-5])[^>]*>([\s\S]*?)<\/h\1>|<table([^>]*)>([\s\S]*?)<\/table>/gi)) {
+    if (m[2] != null) { for (const l of m[2].split(/<br\s*\/?>/i).map(html).filter(Boolean)) lines.push(l); continue; }
+    if (/noBorders/i.test(m[3])) continue;
+    let mag = null, yesno = false, party = null, nd; const tl = [];
+    for (const l of lines) {
+      let mm;
+      if ((mm = l.match(/^(?:Congressional |Legislative |Councilmanic |Commissioner )?District\s+(.+)$/i))) nd = mm[1];
+      else if ((mm = l.match(/^(.*?)\s*(?:Candidates)?\s*-?\s*Vote for (?:up to )?(\d+)/i))) { mag = +mm[2]; if (mm[1]) party = mm[1]; }
+      else if (/Vote Yes or No/i.test(l)) yesno = true;
+      else if (/^\(.*precincts reported\)$|^County Break ?Down$|^View Question Text$|^\(For continuance in office\)$|^Results by County$/i.test(l)) continue;
+      else tl.push(l.replace(/\s*(County Break ?Down|View Question Text)\s*/gi, ' ').trim());
     }
-    const cells = [...m[3].matchAll(/<t([hd])[^>]*>([\s\S]*?)<\/t\1>/gi)].map(x => html(x[2]));
-    if (!cells.length || !cur || /^name$/i.test(cells[0])) continue;
-    const tot = num(cells[cells.length - 2]);
-    if (/^totals?$/i.test(cells[0])) cur.total = tot; else cur.rows.push([cells[0], tot]);
+    if (tl.length) { title = tl.join(' / '); d = null; }
+    if (nd !== undefined) d = nd;
+    lines = [];
+    const c = { title, d, mag, party, yesno, rows: [], total: null };
+    for (const r of m[4].matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)) {
+      const cells = [...r[1].matchAll(/<t([hd])[^>]*>([\s\S]*?)<\/t\1>/gi)].map(x => html(x[2]));
+      if (!cells.length || cells.some(x => /^(Total|Name)$/i.test(x))) continue;
+      const name = cells.find(x => x !== ''); if (name == null) continue;
+      const tot = num(cells[cells.length - 2]);
+      if (/^totals?$/i.test(name)) c.total = tot; else c.rows.push([name, tot]);
+    }
+    if (c.rows.length) out.push(c);
   }
-  return out;
+  return { h1, contests: out };
 }
 
-for (const [y, P] of Object.entries(Y)) {
-  const sum = new Map(); // contest key -> Map(name -> votes), every row we add, write-ins included
-  const add = (office, o, d, row) => {
-    const src = row.src, name = o === 'x' ? sp(row.name).replace(/ and .*$/i, '') : sp(row.name);
-    b.add({ y: +y, o, office, d: o === 'x' ? null : d, mag: row.mag, name, party: row.party, votes: row.votes, writein: row.writein, src });
-    const k = office + '|' + (o === 'x' ? '' : d); if (!sum.has(k)) sum.set(k, new Map());
-    const m = sum.get(k), nk = nameKey(name); m.set(nk, (m.get(nk) || 0) + num(row.votes));
-  };
-  // vote for N per contest, from the official results pages
-  const pages = P.pages.map((p, i) => ({ office: OFFICES[i], url: P.res + p + '.html' })).map(x => ({ ...x, contests: resultsPage(get(st, x.url, `${y}-${x.url.split('/').pop()}`)) }));
-  const magOf = (office, d) => { const pg = pages.find(x => x.office[1] === office); const c = pg.contests.find(c => office === pg.office[1] && (pg.office[2] === 'x' || c.d === d)); return c ? c.mag : 1; };
-  sources[y] = [];
-  if (+y === 2018) {
-    const idx = get(st, P.data + 'index.html', '2018-data-index.html');
-    const files = [...text(idx).matchAll(/href=['"]([^'"]+_County_2018_General\.csv)['"]/g)].map(m => m[1]);
-    if (files.length !== 24) throw new Error('2018: expected 24 county files, found ' + files.length);
-    for (const fn of files) {
-      const url = P.data + fn, src = { url, label: `2018 Gubernatorial General Election - ${fn.replace(/_County_2018_General\.csv/, '').replace(/_/g, ' ')} county results (CSV)` };
-      sources[y].push({ label: src.label, url });
-      const r = csv(text(get(st, url))), h = r[0].map(sp), I = n => { const i = h.indexOf(n); if (i < 0) throw new Error(fn + ' no column ' + n); return i; };
-      for (const x of r.slice(1)) {
-        const of = OFFICES.find(o => o[0] === sp(x[I('Office Name')])); if (!of) continue;
-        const d = dist(x[I('Office District')]);
-        add(of[1], of[2], d, { name: x[I('Candidate Name')], party: x[I('Party')], votes: x[I('Total Votes')], writein: sp(x[I('Write-In?')]) === 'Y', mag: magOf(of[1], d), src });
+// ---- county names: code -> name as printed (JurisdictionName in the 2022-2026 question files)
+const COUNTY = new Map();
+const dataFiles = e => { const base = SBE + e.data; const t = text(get(st, base + 'index.html', `${e.y}/index.html`)); return [...new Set([...t.matchAll(/href\s*=\s*['"]([^'"\/]+\.csv)['"]/gi)].map(m => m[1]))].map(fn => ({ fn, url: base + encodeURI(fn), f: () => get(st, base + encodeURI(fn), `${e.y}/${fn}`) })); };
+const table = f => { const r = csv(text(f)).filter(x => x.some(c => sp(c) !== '')); const h = r[0].map(sp); return { h, rows: r.slice(1), col: (x, ...ns) => { for (const n of ns) { const i = h.indexOf(n); if (i >= 0) return sp(x[i]); } return undefined; } }; };
+for (const e of E) if (e.y >= 2022 && e.q) for (const df of dataFiles(e).filter(x => e.q.test(x.fn))) { const t = table(df.f()); for (const x of t.rows) COUNTY.set(t.col(x, 'County'), t.col(x, 'JurisdictionName')); }
+const byKey = new Map([...COUNTY.values()].map(n => [ckey(n), n]));
+const countyOf = s => /^\d\d$/.test(s) ? COUNTY.get(s) : byKey.get(ckey(s.replace(/_/g, ' ')));
+if (COUNTY.size !== 24) throw new Error('expected 24 counties, found ' + COUNTY.size);
+
+// ---- office classification
+function classify(office) {
+  if (/^President( - Vice Pres)?$|^President and Vice President/i.test(office)) return { o: 'f', office: 'PRESIDENT' };
+  if (/^U\.?\s?S\.? Senator$/i.test(office)) return { o: 'f', office: 'U.S. SENATOR' };
+  if (/^(Rep in Congress|Representative in Congress|U\.?S\.? Congress)$/i.test(office)) return { o: 'f', office: 'U.S. REPRESENTATIVE' };
+  if (/^Governor/i.test(office)) return { o: 'x', office: 'GOVERNOR', state: true };
+  if (/^(Comptroller|Attorney General)$/i.test(office)) return { o: 'x', office, state: true };
+  if (/^State Senator$/i.test(office)) return { o: 'u', office: 'STATE SENATOR' };
+  if (/^House of Delegates$/i.test(office)) return { o: 'l', office: 'HOUSE OF DELEGATES' };
+  if (/Circuit Court|Orphans/i.test(office) && /Judge/i.test(office)) return { o: 'c', office, local: true };
+  if (/Judge|Appellate|Court of Appeals|Special Appeals|Supreme Court/i.test(office)) return { o: 'c', office };
+  if (/Delegates|Alternates/i.test(office)) return { o: 'k', office };           // national convention delegates (by congressional district)
+  return { o: 'k', office, local: true };
+}
+
+const b = builder(st), checks = [], sources = {}, notes = [];
+const seen = new Set(); const check = (what, ours, official) => { if (seen.has(what)) return; seen.add(what); checks.push({ what, ours, official }); };
+
+for (const e of E) {
+  const tag = `${e.y}${e.g}`, resBase = SBE + e.res.replace(/[^/]*$/, '');
+  // ---- results pages
+  const idx = text(get(st, SBE + e.res, `pages/${tag}/index.html`));
+  const links = [...new Set([...idx.matchAll(/href\s*=\s*['"]([^'"#?]+\.html)['"]/gi)].map(m => m[1]).filter(l => !/^(\/|http|\.\.)/.test(l) && /results/i.test(l) && !/detail|_p\d|results_p/i.test(l)))];
+  const pages = links.map(l => ({ url: resBase + l, ...resultsPage(get(st, resBase + l, `pages/${tag}/${l}`)) })).filter(p => /^Official /i.test(p.h1));
+  if (!pages.length) throw new Error(tag + ': no results pages');
+  const el = pages[0].h1.match(/^Official (.*? Election)/i)[1];          // "2016 Presidential General Election"
+  for (const p of pages) { const m = p.h1.match(/ results for (.+)$/i); p.county = m ? countyOf(m[1]) || null : null; p.what = m ? m[1] : p.h1; }
+  // running mates printed on the results pages ("Larry Hogan and Boyd K. Rutherford"), for files that list the governor only
+  const mates = new Map();
+  for (const p of pages) for (const c of p.contests) if (/Governor/i.test(c.title || '')) for (const [n] of c.rows) { const m = n.split(/ and /i); if (m.length === 2) mates.set(nameKey(m[0]), sp(m[1])); }
+
+  // ---- data files
+  sources[e.y] = sources[e.y] || [];
+  const files = dataFiles(e).filter(x => e.cand.test(x.fn) || (e.q && e.q.test(x.fn)));
+  const raw = [];  // { county, primary, office, d, name, party, wi, votes, against, q }
+  for (const df of files) {
+    const isQ = e.q && e.q.test(df.fn), mm = (isQ ? e.q : e.cand).exec(df.fn), county = countyOf(mm[1]);
+    if (!county) throw new Error('no county for ' + df.fn);
+    const primary = mm[2] ? (/non/i.test(mm[2]) ? 'nonpartisan' : mm[2]) : null;
+    sources[e.y].push({ label: `${el} - ${county}${primary ? ' ' + (primary === 'nonpartisan' ? 'Non-Partisan' : primary) : ''} ${isQ ? 'question' : 'candidate'} results (CSV)`, url: df.url });
+    const t = table(df.f());
+    for (const x of t.rows) {
+      if (isQ) {
+        const how = t.col(x, 'How it Runs?'), qn = t.col(x, 'Question Number', 'QuestionNumber').replace(/^0+(?=\d)/, '');
+        raw.push({ county, q: true, state: /^state$/i.test(how), d: 'Question ' + qn, how, votes: [t.col(x, 'Total Votes'), t.col(x, 'Total Votes Against'), t.col(x, 'Total 3rd option')].map(v => v === undefined || v === '' ? null : num(v)) });
+      } else {
+        const against = t.col(x, 'Total Votes Against');
+        raw.push({ county, primary, office: t.col(x, 'Office Name'), d: dist(t.col(x, 'Office District')), name: t.col(x, 'Candidate Name'), party: t.col(x, 'Party'), wi: t.col(x, 'Write-In?') === 'Y', votes: num(t.col(x, 'Total Votes')), against: against ? num(against) : null });
       }
     }
-  } else {
-    const url = P.data + P.file, src = { url, label: `${y} Gubernatorial General Election - results by legislative district (CSV)` };
-    sources[y].push({ label: src.label, url });
-    const r = csv(text(get(st, url))), h = r[0].map(sp), I = n => { const i = h.indexOf(n); if (i < 0) throw new Error(P.file + ' no column ' + n); return i; };
-    const ld = h.map((c, i) => /^Legislative District /.test(c) ? i : -1).filter(i => i >= 0);
-    for (const x of r.slice(1)) {
-      const of = OFFICES.find(o => o[0] === sp(x[I('Office Name')])); if (!of) continue;
-      if (sp(x[I('County')]) !== '00') throw new Error(`${y} ${of[1]}: county row ${x[I('County')]}`);
-      if (sp(x[I('Vote Type (FOR=1,AGAINST=2)')]) !== '1') throw new Error(`${y} ${of[1]}: vote type ${x[0]}`);
-      const d = dist(x[I('Office District')]);
-      const votes = ld.reduce((a, i) => a + (sp(x[i]) === '' ? 0 : num(x[i])), 0);
-      add(of[1], of[2], d, { name: x[I('Candidate Name')], party: x[I('Party')], votes, writein: sp(x[I('Write-In?')]) === 'Y', mag: magOf(of[1], d), src });
-    }
   }
-  // checks: every row and the Totals row of every contest on the official results pages
-  for (const pg of pages) {
-    const [, office, o] = pg.office;
-    sources[y].push({ label: `Official ${y} Gubernatorial General Election results for ${pg.office[0]}`, url: pg.url });
-    for (const c of pg.contests) {
-      const k = office + '|' + (o === 'x' ? '' : c.d), ours = sum.get(k);
-      if (!ours) { checks.push({ what: `${y} ${office} ${c.d || ''}: contest on results page missing from data`, ours: 0, official: c.total ?? 1 }); continue; }
-      for (const [n, v] of c.rows) checks.push({ what: `${y} ${office} ${c.d || ''} ${n}`, ours: lookup(ours, nameKey(n)), official: v });
-      const all = [...ours.values()].reduce((a, v) => a + v, 0);
-      if (c.total != null) checks.push({ what: `${y} ${office} ${c.d || ''} contest total`, ours: all, official: c.total });
-      else checks.push({ what: `${y} ${office} ${c.d || ''} all rows on the page`, ours: all, official: c.rows.reduce((a, r) => a + r[1], 0) });
-      if (ours.size !== c.rows.length) checks.push({ what: `${y} ${office} ${c.d || ''} number of candidate rows`, ours: ours.size, official: c.rows.length });
+  // statewide-executive office names that appear in a single county's files are that county's offices (Baltimore City Comptroller)
+  const spread = new Map();
+  for (const r of raw) if (!r.q) { const k = [r.primary, r.office, r.d].join('|'); if (!spread.has(k)) spread.set(k, new Set()); spread.get(k).add(r.county); }
+
+  // ---- contests
+  const C = new Map(); // key -> { meta, rows: Map(rowName -> { n, p, wi, by: Map(county -> votes) }), labels }
+  const put = (meta, rowName, party, wi, county, v) => {
+    const k = [meta.o, meta.office, meta.d, meta.jur, meta.primary, meta.q ? 'q' : ''].join('|');
+    let c = C.get(k); if (!c) C.set(k, c = { ...meta, rows: new Map() });
+    const rk = wi && WI.test(rowName) ? '#W' : rowName;
+    const e2 = c.rows.get(rk) || { n: rowName, p: party, wi: rk === '#W', by: new Map() }; c.rows.set(rk, e2);
+    e2.by.set(county, (e2.by.get(county) || 0) + v);
+  };
+  for (const r of raw) {
+    if (r.q) {
+      const meta = { o: 'b', office: 'BALLOT QUESTION', d: r.d, jur: r.state ? null : r.county, primary: null, q: true };
+      r.votes.forEach((v, i) => { if (v != null) put(meta, '#' + i, '', false, r.county, v); });
+      continue;
     }
-    const listed = new Set(pg.contests.map(c => office + '|' + (o === 'x' ? '' : c.d)));
-    for (const k of sum.keys()) if (k.startsWith(office + '|') && !listed.has(k)) checks.push({ what: `${y} ${k}: contest in data missing from results page`, ours: 1, official: 0 });
+    const cl = classify(r.office);
+    const local = cl.local || (cl.state && spread.get([r.primary, r.office, r.d].join('|')).size === 1);
+    const meta = { o: cl.state && local ? 'k' : cl.o, office: cl.office, d: r.d, jur: local ? r.county : null, primary: r.primary };
+    if (r.against != null) { // retention: "Judge ... - Name", Yes / No
+      const m2 = { ...meta, office: `${cl.office} - ${sp(r.name)}`, yesno: true, judge: sp(r.name) };
+      put(m2, 'Yes', '', false, r.county, r.votes); put(m2, 'No', '', false, r.county, r.against); continue;
+    }
+    if (meta.office === 'GOVERNOR' && meta.o === 'x') {
+      const [gov, mate0] = sp(r.name).split(/ and /i), mate = mate0 || (WI.test(gov) ? null : mates.get(nameKey(gov)));
+      put(meta, gov, r.party, r.wi, r.county, r.votes);
+      if (mate || (r.wi && WI.test(gov))) put({ ...meta, office: 'LIEUTENANT GOVERNOR', lg: true }, mate || gov, r.party, r.wi, r.county, r.votes);
+      continue;
+    }
+    put(meta, sp(r.name), r.party, r.wi, r.county, r.votes);
+  }
+
+  // ---- match results-page contests to ours; checks
+  const tot = (row, county) => county ? (row.by.get(county) || 0) : [...row.by.values()].reduce((a, v) => a + v, 0);
+  const list = [...C.values()].filter(c => !c.lg);
+  const label = (c, county) => `${e.y} ${el}${c.primary ? ' (' + c.primary + ')' : ''}${county ? ' ' + county : ''}${c.jur && !county ? ' ' + c.jur : ''} ${c.office}${c.d ? ' ' + c.d : ''}`;
+  const unmatched = [];
+  for (const p of pages) for (const pc of p.contests) {
+    const inScope = c => !p.county || [...c.rows.values()].some(r => r.by.has(p.county));
+    const named = pc.rows.filter(([n]) => !WI.test(n));
+    let cands;
+    const qm = (pc.title || '').match(/Question\s+([A-Z0-9-]+)\b/);
+    if (qm && !pc.yesno && (/question/i.test(p.what) || named.every(([n]) => /^(for|against)\b/i.test(n)) || named.length === 3)) {
+      cands = list.filter(c => c.q && c.d === 'Question ' + qm[1] && inScope(c) && c.rows.size === pc.rows.length);
+      if (cands.length > 1) cands = cands.filter(c => p.county ? c.jur === p.county : !c.jur);
+      if (cands.length > 1 && p.county) cands = cands.filter(c => c.jur);
+    } else if (pc.yesno || (named.length === 2 && /^yes$/i.test(named[0][0]) && /^no$/i.test(named[1][0]))) {
+      const tk = nameKey(pc.title || '');
+      cands = list.filter(c => c.yesno && inScope(c) && tk.includes(nameKey(c.judge)));
+    } else {
+      cands = list.filter(c => !c.q && !c.yesno && inScope(c) && c.rows.size === pc.rows.length && pc.rows.every(([n]) => matchRow(c, n, p.county) !== null));
+      if (cands.length > 1 && pc.party) { const pp = /non/i.test(pc.party) ? 'nonpartisan' : pc.party; const f2 = cands.filter(c => c.primary && c.primary.toLowerCase() === pp.toLowerCase()); if (f2.length) cands = f2; }
+      if (cands.length > 1 && pc.d) { const f2 = cands.filter(c => c.d === dist(pc.d)); if (f2.length) cands = f2; }
+      if (cands.length > 1) { const f2 = cands.filter(c => nameKey(pc.title || '').includes(nameKey(c.office))); if (f2.length) cands = f2; }
+    }
+    if (cands.length !== 1) { unmatched.push({ p, pc, n: cands.length }); continue; }
+    const c = cands[0], where = p.county;
+    if (pc.mag && !c.mag) c.mag = pc.mag;
+    if (c.q && !c.labels) c.labels = pc.rows.map(r => r[0]), c.qtitle = pc.title;
+    let all = 0;
+    pc.rows.forEach(([n, v], i) => {
+      const row = c.q || c.yesno ? [...c.rows.values()][i] : matchRow(c, n, where);
+      check(`${label(c, where)} ${n}`, row ? tot(row, where) : null, v);
+    });
+    for (const r of c.rows.values()) all += tot(r, where);
+    if (pc.total != null) check(`${label(c, where)} contest total`, all, pc.total);
+  }
+  for (const u of unmatched) check(`${e.y} ${el} ${u.p.what}: ${u.pc.title || ''}${u.pc.d ? ' District ' + u.pc.d : ''}${u.pc.party ? ' (' + u.pc.party + ')' : ''} [${u.pc.rows.map(r => r[0]).slice(0, 3).join(', ')}] on the results page, ${u.n ? u.n + ' contests in the data fit' : 'not found in the data'}`, u.n, 1);
+
+  // ---- ship
+  for (const p of pages) sources[e.y].push({ label: `Official ${el} results for ${p.what}`, url: p.url });
+  for (const c of C.values()) {
+    const base = c.lg ? C.get(['x', 'GOVERNOR', c.d, c.jur, c.primary, ''].join('|')) : c;
+    const mag = base.mag || 1;
+    [...c.rows.values()].forEach((r, i) => {
+      const name = c.q ? (c.labels ? c.labels[i] : ['FOR', 'AGAINST', 'OPTION 3'][+r.n.slice(1)]) : r.n;
+      b.add({ y: e.y, el, o: c.o, office: c.office, d: c.d, jur: c.jur, primary: c.primary, mag, name, party: r.p, votes: tot(r), writein: r.wi, src: { url: SBE + e.data + 'index.html', label: `${el} - results by county (CSV)` } });
+    });
   }
 }
 
-write(st, { authority: 'Maryland State Board of Elections', sources, contests: b.contests(), checks });
+// a page row name against a contest's rows (exact key; "?" wildcard; running-mate / "Trump/ Pence" forms by the first name's
+// surname when that is unique in the contest); returns the row or null
+function matchRow(c, n, county) {
+  if (WI.test(n)) return c.rows.get('#W') || null;
+  const rows = [...c.rows.values()].filter(r => !r.wi || !WI.test(r.n));
+  const k = nameKey(n), first = nameKey(n.split(/ and |\//i)[0]);
+  for (const kk of [k, first]) {
+    const exact = rows.filter(r => nameKey(r.n) === kk); if (exact.length === 1) return exact[0];
+    if (kk.includes('?')) { const re = new RegExp('^' + kk.replace(/\?/g, '[A-Z]') + '$'); const w = rows.filter(r => re.test(nameKey(r.n))); if (w.length === 1) return w[0]; }
+  }
+  const lt = lastTok(first), byLast = rows.filter(r => lastTok(nameKey(r.n)) === lt);
+  return byLast.length === 1 && lt ? byLast[0] : null;
+}
+
+write(st, { authority: 'Maryland State Board of Elections', sources, contests: b.contests(), checks, notes });

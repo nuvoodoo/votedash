@@ -7,8 +7,13 @@
 //   and Data?blob={date}/RacesCandidates/ByParish_{parish code}.htm (parishes listed in {date}/ParishesInElection.htm).
 // - Votes: the official whole-election workbook for the date ("Download Entire Election" on the results site): sheet
 //   'Multi-Parish(Parish)' for multi-parish races (one row per parish), one sheet per parish for single-parish races (one row
-//   per precinct plus early voting). Our figure = the sum of those rows.
-// - Checks: the "Total Votes" row the workbook prints under each race, and the number of choices the race file lists.
+//   per precinct plus early voting). Our figure = the sum of those rows. Every race is also summed from the site's live
+//   per-race CSV (Data?blob={date}/csv/ByParish_{race}.csv); where the two official files disagree the CSV (current) figures
+//   ship and a note quotes both.
+// - Checks: the "Total Votes" row the workbook prints under each race, the number of choices the race file lists, and the
+//   seat count the workbook prints ("(N to be elected)").
+// - A date still ahead of the build (no precincts reported) has no results yet and is left out until it does; files of a
+//   date the site still marks unofficial are re-read each build day (status: 'unofficial').
 // - Election names (el): the Secretary of State's elections calendar for the year ("Type of Election" row), www.sos.la.gov
 //   /elections-voting/election-dates; status: ElectionDates.htm ResultsOfficial ("1" official, "0" unofficial).
 // - Rounds: LA's first round (open primary, municipal/gubernatorial/special primary) elects anyone with a majority; a race
@@ -16,7 +21,7 @@
 //   party elections (presidential preference primary, party committees, the 2026 party primaries) carry primary = party.
 // - sp: the race title says "Unexpired Term", or the calendar names the whole date a special election, or it is the second
 //   round of such a race.
-const { get, get: getRaw, text, xlsx, builder, write, num } = require('../lib');
+const { get, get: getRaw, text, csv, xlsx, builder, write, num } = require('../lib');
 const st = 'LA';
 const D = 'https://voterportal.sos.la.gov/ElectionResults/ElectionResults/Data?blob=';
 const XL = d => `https://s3-us-west-2.amazonaws.com/mediaresults.sos.la.gov/HumanReadableElectionResults/${d}/Election+Results+(${d.slice(4, 6)}-${d.slice(6)}-${d.slice(0, 4)}).xlsx`;
@@ -56,7 +61,8 @@ const J = f => JSON.parse(text(f));
 const arr = x => x == null ? [] : [].concat(x);
 const sp_ = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
 const ymd = d => d.slice(6) + d.slice(0, 2) + d.slice(3, 5);
-const nice = dt => `${dt.slice(4, 6)}/${dt.slice(6)}/${dt.slice(0, 4)}`;
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const nice = dt => `${MON[+dt.slice(4, 6) - 1]} ${+dt.slice(6)}, ${dt.slice(0, 4)}`;
 
 // parish codes 01..64 are the parishes in alphabetical order, as the site's own parish list prints them
 const PARISHES = J(get(st, D + '20181106/StatsCategories.htm', '20181106-StatsCategories.htm')).Dropdown.Category.find(c => c.CategoryName === 'Parish').Option;
@@ -111,6 +117,7 @@ function blocks(rows) {
 
 const datesAll = J(get(st, D + 'ElectionDates.htm', 'ElectionDates.htm')).Dates.Date.filter(x => +x.ElectionDate.slice(6) >= 2016);
 const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+const DIFF = [];
 const b = builder(st), pending = [], checks = [], notes = [], sources = {}, left = [];
 const seen = []; // { dt, key: title|parish, sp } for finding second rounds
 const days = (a, c) => (Date.UTC(+c.slice(0, 4), +c.slice(4, 6) - 1, +c.slice(6)) - Date.UTC(+a.slice(0, 4), +a.slice(4, 6) - 1, +a.slice(6))) / 864e5;
@@ -177,6 +184,22 @@ for (const e of [...datesAll].reverse()) {
     const cands = blk.names.map(c => { const m = c.match(/^(.*) \(([A-Z]+)\)$/); return m ? { name: m[1], party: PARTY[m[2]] || m[2] } : { name: c, party: '' }; });
     const sum = cands.map(() => 0);
     for (const x of blk.data) cands.forEach((c, k) => { const v = num(x[k + 1] === '' ? 0 : x[k + 1]); sum[k] += v; });
+    // the same race in the site's live per-race CSV (one row per parish)
+    const curl_ = `${D}${dt}/csv/ByParish_${r.ID}.csv`;
+    const crow = csv(text(get(st, curl_, `${dt}/csv/ByParish_${r.ID}.csv`))).filter(x => x.some(v => sp_(v)));
+    // choice labels differ slightly between the two files: party code, a comma, "ForRecall" vs "FOR the Recall"
+    const bareN = s => sp_(s).replace(/\s*\([^()]*\)$/, '').toUpperCase().replace(/\bTHE\b/g, '').replace(/[^A-Z0-9]/g, '');
+    const ch = crow[0].map(bareN), csum = blk.names.map(n => { const k = ch.indexOf(bareN(n)); return k < 2 ? null : crow.slice(1).reduce((a, x) => a + num(x[k] === '' ? 0 : x[k]), 0); });
+    if (csum.some((v, k) => v !== sum[k])) {
+      DIFF.push({ y, date, title, parish: r.parish ? sheetName : null, names: blk.names, wb: sum, csv: csum, url: curl_, xurl });
+      if (csum.some(v => v == null)) throw new Error(`${date} ${title}: a choice of the workbook is missing from ${curl_}`);
+      // two official files disagree: ship the site's current figures (the CSV is generated from the live results database;
+      // the workbook is an export last modified after the canvass) and quote both
+      const parts = blk.names.map((n, k) => sum[k] !== csum[k] ? `${n} ${csum[k].toLocaleString('en-US')} in the race's results CSV, ${sum[k].toLocaleString('en-US')} in the results workbook` : null).filter(Boolean);
+      notes.push({ y, text: `${date} ${title}${r.parish ? ' (' + sheetName + ' Parish)' : ''}: ${parts.join('; ')}. Shown: the CSV figures (${curl_}); workbook: ${xurl}` });
+      csum.forEach((v, k) => { sum[k] = v; });
+      src.url = curl_; src.label = `${title}, ${date}: results by parish (CSV)`; sources[y].push({ label: src.label, url: curl_ });
+    }
     cands.forEach((c, k) => pending.push({ meta, row: { y, el, status, o, office: shp.office, d, jur, runoff: !!prev, primary: party, mag, name: c.name, party: c.party, votes: sum[k], src } }));
     const what = `${y} ${date} ${title}${r.parish ? ' (' + sheetName + ')' : ''}`;
     blk.names.forEach((c, k) => checks.push({ what: `${what} ${c}`, ours: sum[k], official: num(blk.tot[k]) }));
@@ -195,5 +218,6 @@ for (const e of [...datesAll].reverse()) {
 for (const { meta, row } of pending) b.add({ ...row, sp: meta.sp });
 for (const y of Object.keys(sources)) sources[y] = sources[y].filter((s, i, a) => a.findIndex(t => t.url === s.url) === i);
 for (const l of left) console.error('left out: ' + l);
+if (process.env.LA_DIFF) require('fs').writeFileSync(process.env.LA_DIFF, JSON.stringify(DIFF, null, 1));
 
 write(st, { authority: 'Louisiana Secretary of State, Elections Division', sources, contests: b.contests(), checks, notes });

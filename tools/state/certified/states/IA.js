@@ -43,14 +43,17 @@ function contestOf(t) {
 const PARTY16 = /^(.*?),\s*(Party for Socialism and Liberation|New Independent Party Iowa|Legal Marijuana Now|Nominated by Petition|Iowa Green Party|(?:[A-Z][a-z]+ )*(?:Party|Independent))(?:\s|$)/;
 function rawHeads(rawLines, title, ncand) {
   const L = rawLines.map(sq).filter(Boolean);
-  const w = L.findIndex(l => /^Write-|^Yes( No)?\b|^Under Votes/.test(l)); if (w < 0) return null;
-  const block = L.slice(0, w).filter(l => !/^(Page \d+ of \d+|\d+ of \d+|IOWA SECRETARY OF STATE)$/.test(l) && !/CANVASS/.test(l) && l !== title && !ROW.test(l));
+  const TAIL = /(?:^|\s)(?:Write-|Yes( No)?\b|Under Votes)/;
+  const w = L.findIndex(l => TAIL.test(l) && !ROW.test(l)); if (w < 0) return null;
+  const pre = L[w].slice(0, L[w].search(TAIL)).trim(); // a last candidate printed on the tail line ("Daniel Clark Write-in Under Votes ...")
+  const block = [...L.slice(0, w), ...(pre ? [pre] : [])].filter(l => !/^(Page \d+ of \d+|\d+ of \d+|IOWA SECRETARY OF STATE|General Election - \d{4})$/.test(l) && !/CANVASS/.test(l) && l !== title && !ROW.test(l));
   if (!block.length) return null;
   const out = [];
   if (block.some(l => /^[A-Z]{2,5}$/.test(l))) { // 2018+: name lines, then a party-code line
     let cur = [];
     for (const l of block) { if (/^[A-Z]{2,5}$/.test(l)) { out.push({ name: sq(cur.join(' ')).replace(/,$/, ''), party: l }); cur = []; } else cur.push(l); }
-    if (cur.length) return null;
+    // a last candidate with no party line (none printed on the page): name only, when it is the one cell left
+    if (cur.length === 1 && pre && cur[0] === pre) out.push({ name: pre, party: '' }); else if (cur.length) return null;
   } else { // 2016: "Name, Party words"
     let s = sq(block.join(' '));
     while (s) { const m = s.match(PARTY16); if (!m) return null; out.push({ name: sq(m[1]), party: m[2] }); s = s.slice(m[0].length).trim(); }
@@ -60,21 +63,20 @@ function rawHeads(rawLines, title, ncand) {
 
 const ROW = /^(.*?)\s*(Election Day|Election|Absentee|Total)\s+((?:[\d,]+\s+)*[\d,]+)\s*$/;
 const pdfText = (f, mode) => execFileSync('pdftotext', [mode, '-enc', 'UTF-8', f, '-'], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true }).split('\f');
-const unknown = new Set();
-for (const [y, files] of Object.entries(FILES)) {
-  sources[y] = [];
-  const found = new Map();
-  for (const [file, path, what] of files) {
-    const url = BASE + path, src = { url, label: `Iowa Secretary of State, ${y} General Election ${what}` };
-    sources[y].push({ label: src.label, url });
+const unknown = new Set(), countyNames = new Set(), statewideQ = {};
+// one canvass-style PDF: contest pages with Election Day / Absentee / Total rows per county (or precinct) and a TOTAL
+function readCanvass(y, file, src, contestOf, found) {
     const tab = pdfText(local(ST, file), '-table'), raw = pdfText(local(ST, file), '-raw');
     let prev = null;
     tab.forEach((page, pi) => {
-      const lines = page.split(/\r?\n/).map(l => l.replace(/\s+$/, ''));
-      const ci = lines.findIndex(l => /CANVASS/.test(l)); if (ci < 0) return;
-      let ti = ci + 1; while (ti < lines.length && !lines[ti].trim()) ti++;
-      let title = sq(lines[ti] || '');
-      let k = contestOf(title);
+      // the page footer can share a line with a data row: "Absentee 1,554 ... 3,239   Page 208 of 335"
+      const lines = page.split(/\r?\n/).map(l => l.replace(/\s+$/, '').replace(/(\d)\s+Page\s+\d+\s+of\s+\d+$/, '$1'));
+      const ci = lines.findIndex(l => /CANVASS/.test(l));
+      // the title is the next line after the CANVASS line (and after a "General Election - 2020" line in county files)
+      let ti = ci + 1; while (ci >= 0 && ti < lines.length && (!lines[ti].trim() || /^\s*General Election\s*-\s*\d{4}\s*$/.test(lines[ti]))) ti++;
+      let title = ci < 0 ? '' : sq(lines[ti] || '');
+      let k = ci < 0 ? undefined : contestOf(title);
+      if (ci < 0 && !(prev && lines.some(l => ROW.test(l)))) return;
       // a continuation page that prints no title (only the header cells): the previous page's contest
       if (k === undefined && prev && lines.some(l => ROW.test(l))) { title = prev.title; k = prev.k; ti = ci; }
       if (k === undefined) { unknown.add(`${y} p${pi + 1}: ${title}`); prev = null; return; }
@@ -86,22 +88,28 @@ for (const [y, files] of Object.entries(FILES)) {
       // -table header cells (nearest column), used for the tail labels and for Yes/No pages
       const th = cols.map(() => []);
       for (const l of lines.slice(ti + 1, di)) for (const w of l.matchAll(/\S+(?: \S+)*/g)) {
+        if (/^(Election|Day)$/.test(w[0])) continue; // the row label "Election Day" wrapped above the first data row
         let best = 0; cols.forEach((c, j) => { if (Math.abs(c - w.index) < Math.abs(cols[best] - w.index)) best = j; });
         th[best].push(w[0]);
       }
       const H = th.map(h => sq(h.join(' ')).replace(/- /g, '-'));
       const n = H.length, rawLines = raw[pi].split(/\r?\n/);
-      const tailOk = H[n - 3] === 'Under Votes' && H[n - 2] === 'Over Votes' && H[n - 1] === 'Total';
+      const tailOk = /^Under ?Votes$/i.test(H[n - 3]) && /^Over ?Votes$/i.test(H[n - 2]) && H[n - 1] === 'Total';
       const hasWi = /Write-?in$/i.test(H[n - 4]) || rawLines.some(l => /^\s*Write-/.test(l));
       const ncand = n - 3 - (hasWi ? 1 : 0);
       let heads;
-      if (k.o === 'b' || k.o === 'c') { if (!tailOk) throw new Error(`${y} ${title}: header tail ${JSON.stringify(H)}`); heads = H.slice(0, ncand).map(h => ({ name: h, party: '' })); }
+      if (k.o === 'b' || k.o === 'c') {
+        if (!tailOk) throw new Error(`${y} ${title}: header tail ${JSON.stringify(H)}`);
+        // a title that wraps onto a second line lands in the first header cell: "amendment or amendments to same? Yes"
+        const wrap = H[0].match(/^(.+?)\s+(Yes)$/);
+        if (wrap) { H[0] = wrap[2]; if (k.o === 'b' && !found.has(title)) k = { ...k, d: k.d + ' ' + wrap[1] }; }
+        heads = H.slice(0, ncand).map(h => ({ name: h, party: '' }));
+      }
       else {
         // header cells: the -raw cell sequence; else the -table cells when they read "Name, Party"
         heads = rawHeads(rawLines, title, ncand);
-        if (!heads && tailOk && H.slice(0, ncand).every(h => /^.+?, .+$/.test(h))) heads = H.slice(0, ncand).map(h => { const i = h.search(/, (?!(?:Jr|Sr|II|III|IV)\b)/); return { name: h.slice(0, i), party: h.slice(i + 2) }; });
-        // no party in the header (the page prints it in a footnote instead)
-        if (!heads && tailOk && H.slice(0, ncand).every(h => !/,/.test(h))) heads = H.slice(0, ncand).map(h => ({ name: h, party: '' }));
+        // a cell with no ", Party" has no party printed in the header (some pages give it in a footnote instead)
+        if (!heads && tailOk) heads = H.slice(0, ncand).map(h => { const i = h.search(/, (?!(?:Jr|Sr|II|III|IV)\b)/); return i < 0 ? { name: h, party: '' } : { name: h.slice(0, i), party: h.slice(i + 2) }; });
         if (!heads) throw new Error(`${y} ${title}: header cells not split (${JSON.stringify(H)})`);
       }
       let c = found.get(title);
@@ -110,7 +118,7 @@ for (const [y, files] of Object.entries(FILES)) {
       c.pages.push(pi + 1);
       for (const l of lines.slice(di)) {
         const m = l.match(ROW);
-        if (!m) { if (/^\s*Day\s*$/.test(l) || !l.trim() || /^\s*\d+ of \d+$|Page \d+ of \d+/.test(l)) continue; c.note = (c.note || '') + sq(l) + ' '; continue; }
+        if (!m) { if (/^\s*Day\s*$/.test(l) || !l.trim() || /^\s*(Page\s+)?\d+\s+of\s+\d+$/.test(l)) continue; c.note = (c.note || '') + sq(l) + ' '; continue; }
         const vals = m[3].trim().split(/\s+/).map(num);
         if (vals.length !== n) throw new Error(`${y} ${title}: ${vals.length} values in ${l}`);
         const label = sq(m[1]), type = m[2] === 'Election' ? 'Election Day' : m[2];
@@ -122,22 +130,23 @@ for (const [y, files] of Object.entries(FILES)) {
         c.last = type;
       }
     });
-  }
-  for (const c of found.values()) {
+}
+// checks and contests for one parsed contest; unit = what the row groups are (county / precinct); jur for local contests
+function finish(y, c, unit = 'county', jur = null) {
     const { k, title, heads, groups, grand, src, n, hasWi } = c;
-    const tag = `${y} ${title}`;
+    const tag = `${y} ${jur ? jur + ' County ' : ''}${title}`;
     if (!grand) throw new Error(tag + ': no TOTAL row');
     const sums = Array(n).fill(0);
     for (const g of groups) {
-      if (!g.ab || !g.tot) throw new Error(`${tag} ${g.label}: incomplete county rows`);
+      if (!g.ab || !g.tot) throw new Error(`${tag} ${g.label}: incomplete ${unit} rows`);
       g.tot.forEach((v, j) => { sums[j] += v; });
       checks.push({ what: `${tag} ${g.label}: Election Day + Absentee = stated Total (all columns, p.${c.pages.join(',')})`, ours: g.ed.reduce((a, v, j) => a + v + g.ab[j], 0), official: g.tot.reduce((a, v) => a + v, 0) });
     }
     const labels = [...heads.map(h => h.name), ...(hasWi ? ['Write-in'] : []), 'Under Votes', 'Over Votes', 'Total'];
-    labels.forEach((h, j) => checks.push({ what: `${tag} ${h}: county sum = stated TOTAL`, ours: sums[j], official: grand[j] }));
+    labels.forEach((h, j) => checks.push({ what: `${tag} ${h}: ${unit} sum = stated TOTAL`, ours: sums[j], official: grand[j] }));
     checks.push({ what: `${tag}: choices + write-in + under + over = stated TOTAL Total`, ours: grand.slice(0, n - 1).reduce((a, v) => a + v, 0), official: grand[n - 1] });
-    if (c.note) notes.push({ y: +y, text: `${title}: the canvass prints "${c.note.trim()}"` });
-    const el = `${y} General Election`;
+    if (c.note) notes.push({ y: +y, text: `${jur ? jur + ' County, ' : ''}${title}: the canvass prints "${c.note.trim()}"` });
+    const el = `${y} General Election`, J = jur ? { jur, sp: c.sp, mag: c.mag } : {};
     heads.forEach((h, j) => {
       const votes = sums[j];
       // party from the page's own footnote: "<name> was the winner of the Republican Primary and ran as a Republican ..."
@@ -146,12 +155,144 @@ for (const [y, files] of Object.entries(FILES)) {
         const [top, mate] = h.name.split(/\s*\/\s*|\s+and\s+/);
         b.add({ y: +y, el, o: k.o, office: k.office, d: k.d, name: top, party: h.party, votes, src });
         if (k.ticket === 'gov' && mate) b.add({ y: +y, el, o: 'x', office: 'LIEUTENANT GOVERNOR', d: null, name: mate, party: h.party, votes, src });
-      } else b.add({ y: +y, el, o: k.o, office: k.office, d: k.d, name: h.name, party: h.party, votes, src });
+      } else b.add({ y: +y, el, o: k.o, office: k.office, d: k.d, ...J, name: h.name, party: h.party, votes, src });
     });
-    if (hasWi) b.add({ y: +y, el, o: k.o, office: k.office, d: k.d, name: 'Write-in', votes: sums[n - 4], writein: true, src });
+    if (hasWi) b.add({ y: +y, el, o: k.o, office: k.office, d: k.d, ...J, name: 'Write-in', votes: sums[n - 4], writein: true, src });
     if (k.ticket === 'gov' && hasWi) b.add({ y: +y, el, o: 'x', office: 'LIEUTENANT GOVERNOR', d: null, name: 'Write-in', votes: sums[n - 4], writein: true, src });
+}
+for (const [y, files] of Object.entries(FILES)) {
+  sources[y] = [];
+  const found = new Map();
+  for (const [file, path, what] of files) {
+    const url = BASE + path, src = { url, label: `Iowa Secretary of State, ${y} General Election ${what}` };
+    sources[y].push({ label: src.label, url });
+    readCanvass(y, file, src, contestOf, found);
+  }
+  for (const c of found.values()) {
+    for (const g of c.groups) countyNames.add(g.label);
+    if (c.k.o === 'b') (statewideQ[y] = statewideQ[y] || []).push(String(c.k.d).toLowerCase().replace(/[^a-z0-9]/g, ''));
+    finish(y, c);
   }
 }
 if (unknown.size) console.log('unclassified titles:', [...unknown].join(' | '));
+
+// ---------- county and township contests: the Precinct Results by County workbooks (2018, 2020, 2022) ----------
+// One sheet per contest: "Title ( N)" (N = the number to vote for, used as mag), a row of choice names, then per precinct
+// Election Day / Absentee / Total Votes for each choice, and a "Total:" row. Contests the state canvass already covers
+// (federal, legislature, statewide, judicial retention, statewide questions) are left to the canvass; every other contest
+// ships with jur = the county. The 2016 workbooks hold only the canvass contests. Choices carry no party in these files.
+// County names are spelled as the canvass prints them (matched to the file name with spaces/punctuation removed).
+const STATEWIDE = /^(President|United States|US |State Senator|State Rep|Governor|Secretary of State|Auditor of State|Treasurer of State|Secretary of Agriculture|Attorney General|Supreme Court|Court of Appeals|District \w+ .*Judge|District Court|Constitutional Amendment|Straight Party)/i;
+const COUNTY = new Map([...countyNames].map(n => [n.toLowerCase().replace(/[^a-z]/g, ''), n]));
+const PCT = { 2018: ['xls', 'https://sos.iowa.gov/precinct-results-county-2018-general'], 2020: ['xlsx', 'https://sos.iowa.gov/precinct-results-county-2020-general'], 2022: ['xls', 'https://sos.iowa.gov/precinct-results-county-2022-general'] };
+const fs = require('fs'), path = require('path');
+const { RAW, xlsx, text, csv, unzip } = require('../lib');
+for (const [y, [ext, landing]] of Object.entries(PCT)) {
+  const label = `Iowa Secretary of State, ${y} General Election Precinct Results by County (Excel, one file per county)`;
+  sources[y].push({ label, url: landing });
+  const qs = statewideQ[y] || [];
+  for (const f of fs.readdirSync(path.join(RAW, ST)).filter(f => new RegExp(`^vd_IA_${y}_precinct_[a-z]+\\.${ext}$`).test(f))) {
+    const slug = f.match(/_precinct_([a-z]+)\./)[1], jur = COUNTY.get(slug);
+    if (!jur) throw new Error(`${y} ${f}: county not in the canvass`);
+    const src = { url: landing, label: `${label}: ${jur} County` };
+    for (const [sn, s] of Object.entries(xlsx(local(ST, f)))) {
+      if (!/^\d+$/.test(sn) || !s[0] || !s[0][0]) continue;
+      const tm = sq(s[0][0]).match(/^(.*?)\s*\(\s*(\d+)\s*\)$/); if (!tm) throw new Error(`${y} ${jur} sheet ${sn}: title ${s[0][0]}`);
+      const title = tm[1], mag = +tm[2];
+      if (STATEWIDE.test(title)) continue;
+      const qn = title.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (/^(Question|Public Question)\b/i.test(title) && qs.some(q => q.startsWith(qn.slice(0, 40)) || qn.startsWith(q.slice(0, 40)))) continue; // a statewide question
+      const names = [], cols = [];
+      s[1].forEach((v, j) => { if (sq(v)) { names.push(sq(v)); cols.push(j); } });
+      const hdr = s[2].map(sq);
+      cols.forEach(j => { if (hdr[j] !== 'Election Day' || hdr[j + 1] !== 'Absentee' || hdr[j + 2] !== 'Total Votes') throw new Error(`${y} ${jur} ${title}: header ${hdr.join('|')}`); });
+      const totalCol = hdr.lastIndexOf('Total');
+      const ti = s.findIndex(r => sq(r[0]) === 'Total:'); if (ti < 0) throw new Error(`${y} ${jur} ${title}: no Total: row`);
+      const sums = cols.map(() => 0);
+      for (const r of s.slice(3, ti)) cols.forEach((j, i) => { const v = num(r[j + 2]); if (!Number.isInteger(v)) throw new Error(`${y} ${jur} ${title}: cell ${r[j + 2]}`); sums[i] += v; });
+      const T = s[ti], tag = `${y} ${jur} County ${title}`;
+      // the file prints negative vote counts for some choices; lib.builder takes no negative votes, so those choices ship
+      // with 0 and the printed figure is quoted in the notes
+      names.forEach((n, i) => { if (sums[i] < 0) notes.push({ y: +y, text: `${jur} County, ${title}: the ${y} precinct results file prints ${sums[i]} votes for ${n} (shown here as 0).` }); });
+      names.forEach((n, i) => {
+        checks.push({ what: `${tag} ${n}: precinct sum = stated Total:`, ours: sums[i], official: num(T[cols[i] + 2]) });
+        checks.push({ what: `${tag} ${n}: Election Day + Absentee = Total Votes (Total: row)`, ours: num(T[cols[i]]) + num(T[cols[i] + 1]), official: num(T[cols[i] + 2]) });
+      });
+      if (totalCol > 0) checks.push({ what: `${tag}: choices = stated Total (Total: row)`, ours: cols.reduce((a, j) => a + num(T[j + 2]), 0), official: num(T[totalCol]) });
+      const isQ = /^(Public Measure|Question|Public Question|Measure)\b/i.test(title) || names.every(n => /^(Yes|No)$/i.test(n));
+      const dm = !isQ && title.match(/^(.*?),?\s+(?:District|Dist\.?)\s+(\w+)$/i);
+      // sp: the contest's own name says it fills a vacancy ("... - To Fill Vacancy", "Trustee Vacancy")
+      const k = isQ ? { o: 'b', office: 'PUBLIC MEASURE', d: title } : { o: 'k', office: dm ? dm[1] : title, d: dm ? dm[2] : null };
+      names.forEach((n, i) => b.add({ y: +y, el: `${y} General Election`, ...k, jur, sp: !isQ && /Vacanc/i.test(title), mag: isQ ? 1 : mag, name: n, votes: Math.max(0, sums[i]), writein: /^Write-?in$/i.test(n), src }));
+    }
+  }
+}
+
+// Scott County's 2020 file is a PDF canvass (same page layout as the state canvass, with precinct rows). Its county and
+// township contests ship; the rest are in the state canvass. It does not print the number to elect.
+{
+  const y = 2020, url = PCT[2020][1], found = new Map();
+  const src = { url, label: `Iowa Secretary of State, 2020 General Election Precinct Results by County: Scott County (PDF)` };
+  readCanvass(y, 'vd_IA_2020_precinct_scott.pdf', src, t => STATEWIDE.test(t) || /^Question \d/.test(t) || /Secretary of State's office/i.test(t) ? null : { o: 'k', office: t, d: null }, found);
+  for (const c of found.values()) { c.sp = /Vacanc/i.test(c.title) || undefined; finish(y, c, 'precinct', 'Scott'); }
+  notes.push({ y, text: 'Scott County\'s 2020 precinct results file does not print the number of seats for its county and township contests.' });
+}
+if (unknown.size) console.log('unclassified titles:', [...unknown].join(' | '));
+
+// ---------- 2026 General Election: the Secretary of State's results site (Clarity ENR) ----------
+// The official 2026 canvass (sos.iowa.gov) could not be fetched (HTTP 403 to automated clients; listed in need/IA.json), so
+// 2026 ships from the results site's own reports and is marked unofficial. Report version 387428 = current_ver.txt as read
+// on 2026-12-03. detail.txt: per contest "Title ( N)", choice names, then per county Election Day / Absentee / Total for
+// each choice and a contest Total, and a "Totals:" row. summary.csv: party name and total votes per choice.
+// Checks: county sum = the Totals: row; Election Day + Absentee = Total (Totals: row); choices = the Totals: Total;
+// county sum = summary.csv total votes.
+{
+  const y = 2026, V = 387428, base = `https://results.enr.clarityelections.com/IA/127077/${V}/reports/`;
+  const det = text(unzip(local(ST, `vd_IA_2026_${V}_detailtxt.zip`))[0]).split(/\r?\n/);
+  const sum = csv(text(unzip(local(ST, `vd_IA_2026_${V}_summary.zip`))[0]));
+  sources[y] = [{ label: 'Iowa Secretary of State, 2026 General Election results (Election Night Reporting), detail.txt', url: base + 'detailtxt.zip' }, { label: 'Iowa Secretary of State, 2026 General Election results (Election Night Reporting), summary.csv', url: base + 'summary.zip' }];
+  const src = { url: base + 'summary.zip', label: 'Iowa Secretary of State, 2026 General Election results (Election Night Reporting)' };
+  const S = new Map(); // "title|choice" -> { party, votes }
+  for (const r of sum.slice(1)) if (r.length > 4) S.set(sq(r[1]).replace(/\s*\(Vote For \d+\)$/, '') + '|' + sq(r[2]), { party: r[3], votes: num(r[4]) });
+  const unk26 = [];
+  for (let i = 0; i < det.length; i++) {
+    const tm = det[i].trim().match(/^(.*?)\s*\(\s*(\d+)\s*\)$/); if (!tm) continue;
+    const title = sq(tm[1]), mag = +tm[2];
+    const names = det[i + 1].trim().split(/\s{2,}/).map(sq), hdr = det[i + 2].trim().split(/\s{2,}/).map(sq);
+    if (hdr[0] !== 'County' || hdr.length !== 3 + names.length * 3) throw new Error(`2026 ${title}: header ${hdr.join('|')}`);
+    const n = names.length, sums = Array(n).fill(0);
+    let j = i + 3, T = null;
+    for (; j < det.length && det[j].trim(); j++) {
+      const lab = sq(det[j].slice(0, 30)), v = det[j].slice(30).trim().split(/\s+/).map(num);
+      if (v.length !== 2 + n * 3 || v.some(x => !Number.isInteger(x))) throw new Error(`2026 ${title}: row ${det[j]}`);
+      if (lab === 'Totals:') { T = v; break; }
+      names.forEach((_, c) => { sums[c] += v[1 + c * 3 + 2]; });
+    }
+    if (!T) throw new Error(`2026 ${title}: no Totals: row`);
+    i = j;
+    const tag = `2026 ${title}`;
+    names.forEach((nm, c) => {
+      checks.push({ what: `${tag} ${nm}: county sum = Totals: row`, ours: sums[c], official: T[1 + c * 3 + 2] });
+      checks.push({ what: `${tag} ${nm}: Election Day + Absentee = Total (Totals: row)`, ours: T[1 + c * 3] + T[2 + c * 3], official: T[1 + c * 3 + 2] });
+      const s = S.get(title + '|' + nm); if (!s) throw new Error(`${tag} ${nm}: not in summary.csv`);
+      checks.push({ what: `${tag} ${nm}: county sum = summary.csv total votes`, ours: sums[c], official: s.votes });
+    });
+    checks.push({ what: `${tag}: choices = Totals: Total`, ours: names.reduce((a, _, c) => a + T[1 + c * 3 + 2], 0), official: T[T.length - 1] });
+    const pm = title.match(/^(.+?) - (Public Measure \w+)$/); // city / school district / college measures
+    const k = pm ? { o: 'b', office: 'PUBLIC MEASURE', d: pm[2], jur: pm[1] } : contestOf(title.replace(/ - /, ' '));
+    if (k === undefined) { unk26.push(title); continue; }
+    if (!k) continue;
+    names.forEach((nm, c) => {
+      const party = (S.get(title + '|' + nm) || {}).party || '', wi = /^Write-?in$/i.test(nm);
+      if (k.ticket) {
+        const [top, mate] = nm.split(/\s*\/\s*|\s+and\s+/);
+        b.add({ y, el: '2026 General Election', status: 'unofficial', o: k.o, office: k.office, d: k.d, mag, name: wi ? nm : top, party, votes: sums[c], writein: wi, src });
+        if (k.ticket === 'gov') b.add({ y, el: '2026 General Election', status: 'unofficial', o: 'x', office: 'LIEUTENANT GOVERNOR', d: null, name: wi ? nm : mate, party, votes: sums[c], writein: wi, src });
+      } else b.add({ y, el: '2026 General Election', status: 'unofficial', o: k.o, office: k.office, d: k.d, jur: k.jur, mag: k.o === 'b' || k.o === 'c' ? 1 : mag, name: nm, party, votes: sums[c], writein: wi, src });
+    });
+  }
+  if (unk26.length) console.log('2026 unclassified:', unk26.join(' | '));
+  notes.push({ y, text: 'The 2026 figures come from the Secretary of State\'s election results site (report version 387428); the official 2026 canvass was not in hand, so 2026 contests are marked unofficial.' });
+}
 
 write(ST, { authority: 'Iowa Secretary of State', sources, contests: b.contests(), checks, notes });

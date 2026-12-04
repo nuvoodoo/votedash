@@ -285,7 +285,8 @@ function key26(t) {
     seen.set(t, k);
     const gov = k.office === 'GOVERNOR';
     for (const ch of c[2].matchAll(/<Choice ([^>]*)>([\s\S]*?)<\/Choice>/g)) {
-      const cd = cand(attr(ch[1], 'text') + (attr(ch[1], 'party') ? ` (${attr(ch[1], 'party')})` : ''));
+      // retention choices carry party="Y"/"N"; that is not a party
+      const cd = cand(attr(ch[1], 'text')); if (!/^(Yes|No)\b/i.test(cd.name) && attr(ch[1], 'party')) cd.party = attr(ch[1], 'party');
       const wi = cd.wi || /write/i.test(attr(ch[1], 'text'));
       let sum = 0;
       for (const v of ch[2].matchAll(/<County name="([^"]*)" votes="(\d+)"/g)) {
@@ -355,6 +356,74 @@ function key26(t) {
     b.add({ ...k, name: r[2], party, votes: r[4], writein: wi, src });
   }
   for (const [id, v] of wtot) { const [office, name] = id.split('|'); const ours = [...sums].filter(([s]) => s.split('|')[2] === name && key26(s.split('|')[0]).office === key26(office).office && key26(s.split('|')[0]).d === key26(office).d).reduce((a, [, n]) => a + n, 0); checks.push({ what: `2026 primary ${office} ${name} (write-in): results workbook vs write-in workbook Total Votes`, ours, official: v }); }
+}
+
+// ---- the scanned certified statewide abstracts (2025, 2026 primary, 2026 general), read from the page images into
+// RAW/CO/transcribed/*.csv: every printed figure is checked against the figures shipped ----
+{
+  const { csv, RAW } = require('../lib');
+  const C = b.contests();
+  const T = f => { const r = csv(text(path.join(RAW, ST, 'transcribed', f))).filter(x => x.length > 1); return r.slice(1).map(x => Object.fromEntries(r[0].map((h, i) => [h, x[i]]))); };
+  const bare = s => s.replace(/\((?:[A-Z]{2,4}|Write-In)\)/g, '').replace(/\s+/g, ' ').trim();
+  const ours = (c, printed) => {
+    const n = bare(printed);
+    if (/^(Yes|No)$/i.test(n)) return c.c.filter(e => e[0].startsWith(n.toUpperCase())).reduce((a, e) => a + e[2], 0);
+    let m = c.c.filter(e => norm(e[0]) === norm(n.split(' / ')[0]));
+    if (!m.length) m = c.c.filter(e => last(e[0]) === last(n));
+    return m.length === 1 ? m[0][2] : null;
+  };
+  const scan = (y, doc, label, rows, find) => {
+    const per = new Map();
+    for (const r of rows) { const id = r.contest + '|' + (r.ballot || ''); (per.get(id) || per.set(id, []).get(id)).push(r); }
+    for (const [id, rs] of per) {
+      const c = find(rs[0]);
+      const at = `${label} p. ${rs[0].page}`;
+      if (!c) throw new Error(`${y} scanned ${rs[0].contest}: no contest in the shipped files`);
+      const tot = rs.find(r => r.candidate === 'Total'), cs = rs.filter(r => r.candidate !== 'Total');
+      if (tot) checks.push({ what: `${y} ${rs[0].contest}${rs[0].ballot ? ` (${rs[0].ballot})` : ''}: candidates = printed Total (${at})`, ours: cs.reduce((a, r) => a + num(r.votes), 0), official: num(tot.votes) });
+      const wi = cs.filter(r => /\(Write-In\)/i.test(r.candidate));
+      if (wi.length) checks.push({ what: `${y} ${rs[0].contest}${rs[0].ballot ? ` (${rs[0].ballot})` : ''} write-ins: shipped vs ${at}`, ours: c.w || 0, official: wi.reduce((a, r) => a + num(r.votes), 0) });
+      for (const r of cs.filter(r => !wi.includes(r))) {
+        const v = ours(c, r.candidate);
+        if (v == null) throw new Error(`${y} scanned ${r.contest} ${r.candidate}: candidate not matched`);
+        checks.push({ what: `${y} ${r.contest}${r.ballot ? ` (${r.ballot})` : ''} ${r.candidate}: shipped vs ${at}`, ours: v, official: num(r.votes) });
+      }
+    }
+    notes.push({ y, text: `Read from the scanned ${doc} and checked against the results shown.` });
+  };
+  // 2026 general
+  const GEL = C.find(c => c.y === 2026 && !c.primary && c.office === 'UNITED STATES SENATOR').el;
+  const gen = C.filter(c => c.y === 2026 && c.el === GEL);
+  scan(2026, '2026 State General Election statewide abstract of votes cast (2026GeneralStateAbstractofResultsCast.pdf)', '2026 general abstract', T('2026GeneralStateAbstractofResultsCast.csv'), r => {
+    const t = r.contest; let m;
+    if (t === 'Governor/Lieutenant Governor') return gen.find(c => c.office === 'GOVERNOR');
+    if ((m = t.match(/^(?:Justice|Judge) (.+) of the Colorado (Supreme Court|Court of Appeals)$/))) return gen.find(c => c.office === m[2].toUpperCase() && norm(c.d).endsWith(last(m[1])));
+    if ((m = t.match(/^Judge (.+) of the (\d+\w\w Judicial District(?:\/\w+)?)$/))) return gen.find(c => c.office === 'DISTRICT COURT' && norm(c.d).startsWith(norm(m[2]) + ' ') && norm(c.d).endsWith(last(m[1])));
+    if ((m = t.match(/^Judge (.+) of the (.+?) (Associate County Court|County Court|County)$/))) return gen.find(c => c.office === (/Associate/.test(m[3]) ? 'ASSOCIATE COUNTY COURT' : 'COUNTY COURT') && c.jur === m[2] && norm(c.d).endsWith(last(m[1])));
+    if ((m = t.match(/^(Amendment|Proposition) (\w+) \(/))) return gen.find(c => c.o === 'b' && !c.jur && c.d === `${m[1]} ${m[2]}`);
+    if ((m = t.match(/^(.+ Ballot Issue \w+) \(/))) { const k = key26(m[1]); return gen.find(c => c.office === k.office && c.jur === k.jur && c.d === k.d); }
+    const k = key26(t); return gen.find(c => c.o === k.o && c.office === k.office && (c.d || null) === (k.d || null) && !c.jur === !k.jur);
+  });
+  // 2026 primary
+  const pri = C.filter(c => c.y === 2026 && c.el === '2026 State Primary Election');
+  scan(2026, '2026 State Primary Election statewide abstract of votes cast (2026PrimaryStateAbstractofResultsCast.pdf)', '2026 primary abstract', T('2026PrimaryStateAbstractofResultsCast.csv'), r => {
+    const k = key26(r.contest), p = r.ballot.split(' ')[0];
+    return pri.find(c => c.primary === p && c.office === k.office && (c.d || null) === (k.d || null));
+  });
+  // 2025 coordinated (county rows + Total row per measure)
+  const R25 = T('2025CoordinatedCertifiedResults.csv'), m25 = new Map();
+  for (const r of R25) (m25.get(r.contest) || m25.set(r.contest, []).get(r.contest)).push(r);
+  for (const [t, rs] of m25) {
+    const tot = rs.find(r => r.county === 'Total'), cs = rs.filter(r => r !== tot), at = `2025 coordinated abstract p. ${tot.page}`;
+    const c = C.find(c => c.y === 2025 && c.d === t);
+    if (!c) throw new Error('2025 scanned ' + t + ': no contest in the shipped files');
+    for (const [col, ch] of [['yes', 'YES'], ['no', 'NO']]) {
+      checks.push({ what: `2025 ${t} ${ch}: county rows = printed Total (${at})`, ours: cs.reduce((a, r) => a + num(r[col]), 0), official: num(tot[col]) });
+      checks.push({ what: `2025 ${t} ${ch}: shipped vs ${at}`, ours: c.c.find(e => e[0] === ch)[2], official: num(tot[col]) });
+    }
+    for (const r of rs) checks.push({ what: `2025 ${t} ${r.county}: Yes + No = printed Total (${at})`, ours: num(r.yes) + num(r.no), official: num(r.total) });
+  }
+  notes.push({ y: 2025, text: 'Read from the scanned 2025 Coordinated Election statewide abstract of votes cast (2025CoordinatedCertifiedResults.pdf) and checked against the results shown.' });
 }
 
 write(ST, { authority: 'Colorado Secretary of State, Elections Division', sources, contests: b.contests(), checks, notes });

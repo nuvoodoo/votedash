@@ -88,8 +88,19 @@ function crawlRows() {
   if (fs.existsSync(JAR)) fs.unlinkSync(JAR);
   const s = curl([SITE + 'SearchByNameAdv.aspx']);
   let r = post(SITE + 'SearchByNameAdv.aspx', s, { __EVENTTARGET: 'ctl00$ContentPlaceHolder1$SearchLinkButton', __EVENTARGUMENT: '', 'ctl00$ContentPlaceHolder1$NameTextBox': '', 'ctl00$ContentPlaceHolder1$OfficeTextBox': '', 'ctl00$ContentPlaceHolder1$YearTextBox': '' }, ['-L']);
-  const pages = +((/Page:[\s\S]{0,400}?of (\d+)/.exec(r) || [, '0'])[1]);
-  const rows = []; let page = 0;
+  const pages = +((/CurrentPageLabel">of (\d+)</.exec(r) || [, '0'])[1]);
+  if (!pages) throw new Error('page count not read on the results page');
+  // the agency's list of every e-filer ("Last, First" -> filer id, from the contributions search page). A search row's name
+  // ("First Last") that matches exactly one list entry takes that id; any other row is resolved by posting back its name
+  // link (the site redirects to ViewEFiler.aspx?FilerID=...). main() verifies each id against the filer's own reports.
+  const lf = L.get(ST, SITE + 'SearchEfilingContributors.aspx', 'filer-list.html');
+  const lh = fs.readFileSync(lf, 'latin1');
+  const names = [...lh.matchAll(/<li class="rcbItem">([^<]*)<\/li>/g)].map(m => ent(m[1]));
+  const lids = JSON.parse(/"itemData":(\[[^\]]*\])/.exec(lh)[1]).map(x => x.value);
+  if (names.length !== lids.length) throw new Error('filer list names/ids differ');
+  const byName = new Map();
+  names.forEach((n, i) => { const parts = n.split(', '); for (let k = 1; k < parts.length; k++) { const full = (parts.slice(k).join(', ') + ' ' + parts.slice(0, k).join(', ')).replace(/\s+/g, ' ').trim().toLowerCase(); const s = byName.get(full) || new Set(); s.add(lids[i]); byName.set(full, s); } });
+  const rows = []; let page = 0, posted = 0;
   for (;;) {
     page++;
     const re = /id="(ctl00_ContentPlaceHolder1_ResultsGridView_ctl\d+)_FullNameLinkButton"[^>]*>([^<]*)<\/a>\s*<\/td><td[^>]*>\s*<span[^>]*>([^<]*)<\/span>\s*<\/td><td[^>]*>([^<]*)<\/td><td[^>]*>([^<]*)<\/td>/g;
@@ -97,7 +108,10 @@ function crawlRows() {
     if (!got.length) throw new Error('no rows on results page ' + page);
     for (const m of got) {
       const row = { name: ent(m[2]), type: ent(m[3]), el: ent(m[4]), office: ent(m[5]), id: null };
-      if (row.type === 'Candidate' && classify(row.office).cls !== 'local') {
+      const hit = byName.get(row.name.toLowerCase());
+      if (row.type === 'Candidate' && classify(row.office).cls !== 'local' && hit && hit.size === 1) { row.id = [...hit][0]; row.idBy = 'list'; }
+      else if (row.type === 'Candidate' && classify(row.office).cls !== 'local') {
+        posted++;
         const target = m[1].replace(/_/g, '$') + '$FullNameLinkButton';
         const hdr = path.join(DIR, 'post-hdr.txt');
         post(SITE + 'SearchResultsAdv.aspx', r, { __EVENTTARGET: target, __EVENTARGUMENT: '' }, ['-D', hdr]);
@@ -107,7 +121,7 @@ function crawlRows() {
       }
       rows.push(row);
     }
-    if (page % 25 === 0) console.log('search page', page, 'of', pages, rows.length, 'rows');
+    if (page % 25 === 0) console.log('search page', page, 'of', pages, rows.length, 'rows,', posted, 'ids by postback');
     if (/NextLinkButton[^>]*disabled/.test(r) || !/NextLinkButton/.test(r)) break;
     r = post(SITE + 'SearchResultsAdv.aspx', r, { __EVENTTARGET: '', __EVENTARGUMENT: '', 'ctl00$ContentPlaceHolder1$ResultsGridView$ctl01$NextLinkButton': 'Next' });
   }
@@ -163,7 +177,7 @@ const isPdf = f => { const b = Buffer.alloc(5); const fd = fs.openSync(f, 'r'); 
 const LINES = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18'];
 function parseSummary(n) {
   let t;
-  try { t = execFileSync('pdftotext', ['-layout', '-l', '6', pdfFile(n), '-'], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); }
+  try { t = execFileSync('pdftotext', ['-layout', '-l', '12', pdfFile(n), '-'], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); }
   catch (e) { return { err: 'pdftotext failed' }; }
   const out = { };
   const rn = /Report Number:\s*(\d+)/.exec(t); if (!rn || rn[1] !== String(n)) return { err: 'report number on pdf ' + (rn && rn[1]) };
@@ -187,7 +201,7 @@ function parseSummary(n) {
 async function streamCsv(file, onRow) {
   const s = fs.createReadStream(file, { encoding: 'latin1', highWaterMark: 1 << 20 });
   let head = null, row = [], cur = '', q = 0, prev = '';
-  const end = () => { row.push(cur); cur = ''; if (!head) head = row.map(x => x.trim()); else if (row.length > 1 || row[0] !== '') onRow(Object.fromEntries(head.map((k, i) => [k, row[i] == null ? '' : row[i]]))); row = []; };
+  const end = () => { row.push(cur); cur = ''; if (!head) head = row.map(x => x.replace(/^ï»¿/, '').trim()); else if (row.length > 1 || row[0] !== '') onRow(Object.fromEntries(head.map((k, i) => [k, row[i] == null ? '' : row[i]]))); row = []; };
   // q: 0 outside quotes, 1 inside, 2 just saw a quote inside quotes (closing quote or the first of a doubled one)
   for await (const chunk of s) {
     for (let i = 0; i < chunk.length; i++) {
@@ -241,6 +255,15 @@ async function main() {
   let failed = await fetchMany(ids.map(id => ({ url: filerUrl(id), file: filerFile(id), check: f => /Electronically Filed Reports for/.test(fs.readFileSync(f, 'latin1')) })));
   if (failed.length) throw new Error('filer pages not downloaded: ' + failed.map(j => j.url).join(' '));
   const filers = ids.map(parseFiler);
+  // an id taken from the filer list by name is kept for an election only when that filer's own page lists a report
+  // for that election date
+  for (const F of filers) {
+    const els = new Set(F.reports.map(r => r.el));
+    for (const r of rows) if (r.id === F.id && r.idBy === 'list' && /^\d{4}-/.test(iso(r.el) || '') && !els.has(iso(r.el))) {
+      const m = fe.get(F.id); const e = m && m.get(iso(r.el));
+      if (e) { m.delete(iso(r.el)); notes.push(`Not included: search row "${r.name}" (${r.el}, ${r.office}) matched filer ${F.id} by name, but that filer's page has no report for ${r.el}`); }
+    }
+  }
 
   // reports in scope: Form 102, not superseded, election 2016 or later (or Annual with a period from 2016 on), state office
   const scope = [];
@@ -283,7 +306,6 @@ async function main() {
   for (const y of rangeFiles) {
     await streamCsv(L.local(ST, `Contributions_${y}.csv`), x => { if (want.has(x.ReportNumber)) add(x.ReportNumber, 'con', x); });
     await streamCsv(L.local(ST, `Expenditures_${y}.csv`), x => { if (want.has(x.ReportNumber)) add(x.ReportNumber, 'exp', x); });
-    await streamCsv(L.local(ST, `Loans_${y}.csv`), x => { if (want.has(x.ReportNumber)) add(x.ReportNumber, 'loan', x); });
     console.log('read itemized files', y);
   }
 

@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // North Dakota: Secretary of State (results certified by the State Canvassing Board). Every election the SoS results
 // landing page (https://www.sos.nd.gov/elections/election-results) lists for 2016-2026: the June primary and the November
 // general of each even year. It lists no special or odd-year statewide elections for these years; unexpired-term contests
@@ -52,7 +52,7 @@ const bad = f => { if (!fs.existsSync(f) || !fs.statSync(f).size) return true; i
 function prefetch(list) {
   for (let round = 0; round < 4; round++) {
     const todo = list.filter(([, name]) => bad(path.join(RAW, st, name)));
-    if (!todo.length) return;
+    if (!todo.length) return [];
     const cfg = path.join(RAW, st, '_curl.cfg');
     for (const [, name] of todo) fs.mkdirSync(path.dirname(path.join(RAW, st, name)), { recursive: true });
     fs.writeFileSync(cfg, todo.map(([url, name]) => `url = "${url}"\noutput = "${path.join(RAW, st, name).replace(/\\/g, '/')}"`).join('\n') + '\n');
@@ -60,7 +60,7 @@ function prefetch(list) {
     fs.unlinkSync(cfg);
   }
   const left = list.filter(([, name]) => bad(path.join(RAW, st, name)));
-  if (left.length) throw new Error('could not fetch: ' + left.map(([u]) => u).join(' '));
+  return left;
 }
 
 const EXEC = /^(Governor and Lt\. Governor|Governor and Lieutenant Governor|Secretary of State|Attorney General|State Auditor|State Treasurer|Insurance Commissioner|Agriculture Commissioner|Public Service Commissioner|Tax Commissioner|Superintendent of Public Instruction)$/i;
@@ -109,13 +109,19 @@ const header = (f, y, kind) => { const t = fs.readFileSync(f, 'utf8').replace(/<
 
 const b = builder(st), checks = [], sources = {}, notes = [];
 const addLabel = (y, url, label) => { (sources[y] = sources[y] || []); if (!sources[y].some(s => s.url === url)) sources[y].push({ url, label }); };
+const unavailable = [];   // pages the site answers only with its error page
 const tipsSeen = { local: new Set() };   // winner tooltips of MUN/SCH-like (city page) contests in primaries
 let counts = {};
+const keys = new Map();   // contest key -> label: two contests of one election must never merge
 
-function addContest({ y, el, status, k, mag, cand, total, src, what, primary, jurNote }) {
+function addContest({ y, el, status, k, mag, cand, total, src, what, primary, noCheck }) {
   const sum = cand.reduce((a, x) => a + x.votes, 0);
-  checks.push({ what: `${y} ${el}: ${what}: sum of choices (write-ins included) vs stated Total Votes`, ours: sum, official: total });
+  if (!noCheck) checks.push({ what: `${y} ${el}: ${what}: sum of choices (write-ins included) vs stated Total Votes`, ours: sum, official: total });
+  // local unexpired-term contests keep the term as printed in `d` (one city can elect a 2-year and a 4-year remainder)
+  if (k.o === 'k' && k.sp) { const t = (what.match(/Unexpired \d+-Year Term/i) || [])[0]; if (!t) throw new Error('no term in ' + what); k = { ...k, d: k.d ? `${k.d}, ${t}` : t }; }
   const base = { y, el, status, o: k.o, office: k.office, d: k.d, jur: k.jur || null, sp: !!k.sp, primary: primary || null, mag, src };
+  const ck = [y, el, k.o, String(k.office).toUpperCase(), k.d, k.jur || null, !!k.sp, primary || null].join('|');
+  if (keys.has(ck)) throw new Error(`two contests share one key: ${keys.get(ck)} / ${what} (${ck})`); keys.set(ck, what);
   for (const x of cand) {
     if (k.ticket) {
       const t = x.writein ? null : ticket(k, x.name);
@@ -123,7 +129,7 @@ function addContest({ y, el, status, k, mag, cand, total, src, what, primary, ju
       b.add({ ...base, office: 'LIEUTENANT GOVERNOR', name: x.writein ? 'Write-in' : t.lg, party: x.party, votes: x.votes, writein: x.writein });
     } else b.add({ ...base, name: x.writein ? 'Write-in' : x.name, party: x.party, votes: x.votes, writein: x.writein });
   }
-  const key = `${y} ${el}`; counts[key] = counts[key] || {}; counts[key][k.o] = (counts[key][k.o] || 0) + 1;
+  const key = el; counts[key] = counts[key] || {}; counts[key][k.o] = (counts[key][k.o] || 0) + 1;
 }
 
 // ---------- 2016-2024: results.sos.nd.gov ----------
@@ -139,8 +145,10 @@ for (const [y, kind, eid] of OLD) {
     ctylist: [`${SITE}ResultsList.aspx?text=All&type=CTYSPEC&map=CTY${q}`, `${pre}-countylist.html`, 'County'],
     citylist: [`${SITE}ResultsList.aspx?text=All&type=CIALL&map=CTY${q}`, `${pre}-citylist.html`, 'City'],
     alllist: [`${SITE}ResultsList.aspx?type=CTYALL${q}`, `${pre}-allcountylist.html`, 'All Contests in a County'],
+    schoolrace: [`${SITE}ResultsList.aspx?text=Race&type=SCALL&map=CTY${q}`, `${pre}-schoollist-race.html`, 'School'],
+    schoolbq: [`${SITE}ResultsList.aspx?text=BQ&type=SCALL&map=CTY${q}`, `${pre}-schoollist-bq.html`, 'School measures'],
   };
-  prefetch(Object.values(pages));
+  if (prefetch(Object.values(pages)).length) throw new Error(el + ': could not fetch the main pages');
   const counties = options(get(st, ...pages.ctylist.slice(0, 2))), cities = options(get(st, ...pages.citylist.slice(0, 2))), allc = options(get(st, ...pages.alllist.slice(0, 2)));
   if (counties.length !== 53 || allc.length !== 53) throw new Error(`${el}: expected 53 counties`);
   // county pages read as their two halves (contests, measures): the combined "All" page errors for some counties (2016 McHenry)
@@ -149,65 +157,115 @@ for (const [y, kind, eid] of OLD) {
     return [withEid(c.value.replace('text=All&', `text=${t}&`)), `${pre}/county-${(c.value.match(/cty=(\d+)/) || [])[1]}-${t.toLowerCase()}.html`, `County ${w}: ${c.name}`, c.name];
   }));
   const ipages = cities.map(c => [withEid(c.value), `${pre}/city-${c.name.replace(/[^A-Za-z0-9]+/g, '_')}.html`, `City: ${c.name}`, c.name]);
-  const apages = allc.map(c => [withEid(c.value), `${pre}/all-${(c.value.match(/cty=(\d+)/) || [])[1]}.html`]);
-  prefetch([...cpages, ...ipages, ...apages]);
+  const apages = allc.map(c => [withEid(c.value), `${pre}/all-${(c.value.match(/cty=(\d+)/) || [])[1]}.html`, c.name]);
+  // school districts (the menu's "School" pages: one list for contests, one for measures)
+  const schools = [['schoolrace', 'contests'], ['schoolbq', 'measures']].flatMap(([p, w]) => options(get(st, ...pages[p].slice(0, 2))).map(c => ({ ...c, w, t: p.slice(6) })));
+  const spages = schools.map(c => [withEid(c.value), `${pre}/school-${c.t}-${c.name.replace(/[^A-Za-z0-9]+/g, '_')}.html`, `School ${c.w}: ${c.name}`, c.name]);
+  prefetch([...cpages, ...ipages, ...apages, ...spages]);
   const label = what => `${el} Results (Official) - ${what}`;
   let status = null;
   const seen = new Map();   // race id -> contest name
   const cityNames = cities.map(c => c.name).sort((a, b) => b.length - a.length);
+  const countyRe = new RegExp(`^(.*?) (${counties.map(c => c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).sort((a, b) => b.length - a.length).join('|')})(?: - (.+))?$`);
+  const read = (url, name) => {   // a page's contest boxes, or null when the site answers only with its error page
+    const f = path.join(RAW, st, name);
+    if (!fs.existsSync(f)) { unavailable.push(`${el}: ${url} (the site returns its error page)`); return null; }
+    const s = header(f, y, kind); if (status && s !== status) throw new Error(`${el}: mixed official/unofficial pages`); status = s;
+    return boxes(f);
+  };
+  const primaryOf = (c, k) => {
+    if (!P || k.o === 'b') return null;
+    const tip = c.tips.join('|');
+    if (k.city) tipsSeen.local.add(/Nominated/.test(tip) ? 'Nominated' : /Elected/.test(tip) ? 'Elected' : 'none');
+    if (c.party && !/^nonpartisan$/i.test(c.party)) return c.party;   // partisan primaries print the party under the title
+    if (/Nominated/.test(tip)) return 'nonpartisan';
+    if (/Elected/.test(tip)) return null;
+    return k.city ? null : 'nonpartisan';   // no winner marked: city/park/school contests of these primaries are all decided there (see header)
+  };
+  const ship = (c, k, src) => {
+    seen.set(c.id, c.name);
+    addContest({ y, el, status, k, mag: c.mag, cand: c.cand, total: c.total, src, what: `${c.name}${c.party ? ' ' + c.party : ''}${k.jur && !c.name.includes(k.jur) ? ' (' + k.jur + ')' : ''}`, primary: primaryOf(c, k) });
+  };
   const run = (url, name, what, fn) => {
-    const f = get(st, url, name), s = header(f, y, kind);
-    if (status && s !== status) throw new Error(`${el}: mixed official/unofficial pages`); status = s;
+    const bx = read(url, name); if (!bx) return;
     addLabel(y, url, label(what));
-    for (const c of boxes(f)) {
+    for (const c of bx) {
       if (seen.has(c.id)) { if (seen.get(c.id) !== c.name) throw new Error(`${el}: race ${c.id} has two names`); continue; }
-      const k = fn(c); if (!k) continue;
-      seen.set(c.id, c.name);
-      let primary = null;
-      if (P && k.o !== 'b') {
-        const tip = c.tips.join('|');
-        if (c.party) primary = c.party;
-        else if (/Nominated/.test(tip)) primary = 'nonpartisan';
-        else if (/Elected/.test(tip)) primary = null;
-        else if (k.city) primary = null;   // no winner marked (e.g. no votes cast): the city/park contests of these primaries are all decided there (see header)
-        else primary = 'nonpartisan';
-        if (k.city) tipsSeen.local.add(/Nominated/.test(tip) ? 'Nominated' : /Elected/.test(tip) ? 'Elected' : 'none');
-      }
-      addContest({ y, el, status: s, k, mag: c.mag, cand: c.cand, total: c.total, src: { url, label: label(what) }, what: `${c.name}${c.party ? ' ' + c.party : ''}${k.jur && !c.name.includes(k.jur) ? ' (' + k.jur + ')' : ''}`, primary });
+      const k = fn(c); if (k) ship(c, k, { url, label: label(what) });
     }
   };
   const measure = (c, office, jur, title) => ({ o: 'b', office, d: title, jur, sp: false });
+  // a county contest: "<office> <County>[ - <district>]"
+  const countyContest = (c, county) => {
+    const isSp = UNEXP.test(c.name); let n = sp(c.name.replace(UNEXP, ' ')), d = null, m;
+    if ((m = n.match(countyRe)) && (!county || m[2] === county)) { n = m[1]; county = m[2]; d = m[3] || null; }
+    else if ((m = n.match(/^(.*?) - (District .+)$/))) { n = m[1]; d = m[2]; }
+    if (!county) return null;
+    return c.measure ? measure(c, 'MEASURE', county, n) : { o: 'k', office: n, d, jur: county, sp: isSp };
+  };
   run(...pages.sw, c => c.measure ? measure(c, 'STATEWIDE MEASURE', null, c.name) : classify(c.name));
   run(...pages.leg, c => classify(c.name));
   run(...pages.jd, c => classify(c.name));
+  // the counties whose "All Contests in a County" page shows each race
+  const allPages = apages.map(([url, name, county]) => ({ url, county, bx: read(url, name) || [] }));
+  const countiesOf = id => [...new Set(allPages.filter(p => p.bx.some(c => c.id === id)).map(p => p.county))].join(' / ');
+  // soil districts: "Supervisor, Soil Conservation District[ N Year Term] <district>"; where the site prints no district
+  // name (2016 titles such as "... Soil Conservation"), the district is given by the counties that vote on it
   run(...pages.cn, c => {
-    const m = sp(c.name.replace(UNEXP, ' ')).match(/^Supervisor, Soil Conservation District (.+)$/i); if (!m) throw new Error('unrecognised soil contest ' + c.name);
-    return { o: 'k', office: 'SUPERVISOR, SOIL CONSERVATION DISTRICT', d: null, jur: m[1], sp: UNEXP.test(c.name) };
+    let m = sp(c.name.replace(UNEXP, ' ')).match(/^Supervisor, Soil Conservation District (?:(\d+ Year Term) )?(.+)$/i); if (!m) throw new Error('unrecognised soil contest ' + c.name);
+    let jur = m[2];
+    if (/^Soil Conservation( District)?$/i.test(jur)) { jur = countiesOf(c.id); if (!jur) throw new Error('no county for soil contest ' + c.name); }
+    return { o: 'k', office: 'SUPERVISOR, SOIL CONSERVATION DISTRICT', d: m[1] || null, jur, sp: UNEXP.test(c.name) };
   });
-  for (const [url, name, what, county] of cpages) run(url, name, what, c => {
-    const isSp = UNEXP.test(c.name); let n = sp(c.name.replace(UNEXP, ' ')), d = null, m;
-    if ((m = n.match(new RegExp(`^(.*?) ${county.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?: - (.+))?$`)))) { n = m[1]; d = m[2] || null; }
-    else if ((m = n.match(/^(.*?) - (District .+)$/))) { n = m[1]; d = m[2]; }
-    return c.measure ? measure(c, 'MEASURE', county, n) : { o: 'k', office: n, d, jur: county, sp: isSp };
-  });
+  for (const [url, name, what, county] of cpages) run(url, name, what, c => countyContest(c, county));
   for (const [url, name, what] of ipages) run(url, name, what, c => {
     const isSp = UNEXP.test(c.name), n = sp(c.name.replace(UNEXP, ' '));
     const city = cityNames.find(x => n === x || n.endsWith(' ' + x)); if (!city) throw new Error(`${el}: city contest without a city: ${c.name}`);
     const office = n.slice(0, n.length - city.length).trim() || n;
     return c.measure ? { ...measure(c, 'MEASURE', city, office), city: true } : { o: 'k', office, d: null, jur: city, sp: isSp, city: true };
   });
-  // recounts: the recount page repeats close contests ("Demand Recount Not Requested"); a contest it shows that no other
-  // page has is printed as "<office> - RECOUNT <county>" and supersedes the canvass figures of that contest
-  {
-    const [url, name, what] = pages.recount, f = get(st, url, name); header(f, y, kind);
-    for (const c of boxes(f)) {
-      if (seen.has(c.id)) continue;
-      console.error(`DIAG ${el}: recount page contest not handled: ${c.name} ${c.id}`);
+  // Contests on no page above: school district contests (the site has no school page) and any contest of a county whose
+  // page the site cannot serve. Their contest-wide figures come from the Recounts page when it shows them; otherwise they
+  // are the sum of the "All Contests in a County" pages, each of which shows that county's share (checked per county).
+  // The Recounts page repeats close contests; where it also prints "<office> - RECOUNT <county>" (same race id), the
+  // recount's figures supersede the canvass (2024 General: Walsh County Commissioner).
+  const rc = read(pages.recount[0], pages.recount[1]) || [];
+  const rcById = new Map();
+  for (const c of rc) {
+    const prev = rcById.get(c.id);
+    if (!prev) { rcById.set(c.id, c); continue; }
+    const [orig, re] = / - RECOUNT\b/.test(c.name) ? [prev, c] : / - RECOUNT\b/.test(prev.name) ? [c, prev] : [null, null];
+    if (!orig) throw new Error(`${el}: recount page repeats ${c.name}`);
+    if (seen.has(c.id)) throw new Error(`${el}: recount of an already shipped contest ${c.name}`);
+    const fig = x => x.cand.map(v => `${v.name} ${v.votes}`).join(', ') + `; Total Votes ${x.total}`;
+    notes.push({ y, text: `${el}: the Recounts page of the official results site prints "${orig.name}" (${fig(orig)}) and "${re.name}" (${fig(re)}); the recount's figures are shipped.` });
+    rcById.set(c.id, { ...re, name: orig.name });
+  }
+  const shares = new Map();   // race id -> [{ county, box, url }]
+  for (const { url, county, bx } of allPages) for (const c of bx) if (!seen.has(c.id)) { if (!shares.has(c.id)) shares.set(c.id, []); shares.get(c.id).push({ county, c, url }); }
+  const leftover = new Set([...shares.keys(), ...[...rcById.keys()].filter(id => !seen.has(id))]);
+  for (const id of leftover) {
+    const sh = shares.get(id) || [], whole = rcById.get(id), c0 = whole || sh[0].c;
+    // a county office (title ends with its county), else a district contest named in full, in the counties that vote on it
+    const isSp = UNEXP.test(c0.name), n = sp(c0.name.replace(UNEXP, ' '));
+    let k = countyContest(c0, null);
+    if (!k) { const jur = [...new Set(sh.map(s => s.county))].join(' / '); if (!jur) throw new Error(`${el}: no county for ${c0.name}`); k = c0.measure ? measure(c0, 'MEASURE', jur, n) : { o: 'k', office: n, d: null, jur, sp: isSp }; }
+    k.city = !/^County\b/i.test(n);   // school / district contests, not county offices
+    for (const s of sh) checks.push({ what: `${y} ${el}: ${c0.name} (${s.county} County share): sum of choices (write-ins included) vs stated Total Votes`, ours: s.c.cand.reduce((a, x) => a + x.votes, 0), official: s.c.total });
+    if (whole) {
+      if (sh.length) for (const x of whole.cand) checks.push({ what: `${y} ${el}: ${c0.name} ${x.name}: sum of county pages vs Recounts page`, ours: sh.reduce((a, s) => a + ((s.c.cand.find(v => v.name === x.name) || {}).votes || 0), 0), official: x.votes });
+      ship(whole, k, { url: pages.recount[0], label: label('Recounts') });
+      addLabel(y, pages.recount[0], label('Recounts'));
+    } else {
+      const cand = new Map();
+      for (const s of sh) for (const x of s.c.cand) { const e = cand.get(x.name) || { ...x, votes: 0 }; e.votes += x.votes; cand.set(x.name, e); }
+      const merged = { ...c0, cand: [...cand.values()], total: sh.reduce((a, s) => a + s.c.total, 0), tips: sh.flatMap(s => s.c.tips) };
+      seen.set(id, c0.name);
+      addContest({ y, el, status, k, mag: c0.mag, cand: merged.cand, total: merged.total, src: { url: sh[0].url, label: label('All Contests in a County') }, what: c0.name, primary: primaryOf(merged, k), noCheck: true });
+      for (const s of sh) addLabel(y, s.url, label(`All Contests in a County: ${s.county}`));
     }
   }
-  // completeness: every contest in the "All Contests in a County" pages was read above
-  for (const [url, name] of apages) for (const c of boxes(get(st, url, name))) if (!seen.has(c.id)) console.error(`DIAG ${el}: ${name} has a contest not read: ${c.name} (${c.id}) ${c.total}`);
-  console.error(`  ${el}: ${seen.size} contests (${cpages.length} county, ${ipages.length} city pages)`);
+  console.error(`  ${el}: ${seen.size} contests (${cpages.length} county, ${ipages.length} city pages, ${leftover.size} from county-wide / recount pages)`);
 }
 
 // ---------- 2026: api.resultsnd.sos.nd.gov ----------
@@ -256,7 +314,10 @@ for (const [eid, kind] of [['348', 'General'], ['346', 'Primary']]) {
       if (P && k.o !== 'b' && !primary) primary = (t === 'MUN' || t === 'SCH') ? null : 'nonpartisan';
       const src = { url, label };
       // named write-ins: a breakdown of the "write-in" choice
-      const wiNamed = (c.writeInChoices || []).map(x => ({ name: sp(x.name), votes: x.totalVotes }));
+      // (the API repeats some names with different spacing or case: those entries are summed under one name)
+      const wiMap = new Map();
+      for (const x of c.writeInChoices || []) { const key = sp(x.name).toUpperCase(), e = wiMap.get(key) || { name: sp(x.name), votes: 0 }; e.votes += x.totalVotes; wiMap.set(key, e); }
+      let wiNamed = [...wiMap.values()];
       const cand = [];
       for (const ch of c.choices) {
         const cm = meta.choices[ch.choiceID], nm = choiceName(ch);
@@ -265,7 +326,11 @@ for (const [eid, kind] of [['348', 'General'], ['346', 'Primary']]) {
         const party = (parties[sp(ch.partyID)] || {}).partyName || sp(ch.partyID);
         if (wi && wiNamed.length) {
           const named = wiNamed.reduce((a, x) => a + x.votes, 0);
-          if (named > ch.totalVotes) throw new Error(`${el} ${cname}: named write-ins exceed the write-in total`);
+          if (named > ch.totalVotes) {   // a breakdown larger than the total it breaks down: ship the total, quote the breakdown
+            notes.push({ y, text: `${el}: ${cname}${k.jur && !cname.includes(k.jur) ? ' (' + k.jur + ')' : ''}: the results API lists named write-ins (${(c.writeInChoices || []).map(x => `${sp(x.name)} ${x.totalVotes}`).join(', ')}) totalling ${named}, more than the contest's write-in total of ${ch.totalVotes}; the write-in total is shipped.` });
+            cand.push({ name: nm, party, votes: ch.totalVotes, writein: true });
+            continue;
+          }
           for (const x of wiNamed) cand.push({ name: x.name, party: 'write-in', votes: x.votes, writein: false });
           cand.push({ name: 'Write-in', party, votes: ch.totalVotes - named, writein: true });
         } else cand.push({ name: nm, party, votes: ch.totalVotes, writein: wi });
@@ -282,4 +347,5 @@ if (unknown.size) throw new Error('unrecognised contests: ' + [...unknown].join(
 if ([...tipsSeen.local].some(t => t !== 'Elected' && t !== 'none')) throw new Error('2016-2024 primary city-page contests not all marked Elected: ' + [...tipsSeen.local]);
 
 for (const [k, v] of Object.entries(counts)) console.error('  ', k, JSON.stringify(v));
+for (const u of new Set(unavailable)) console.error('  unavailable:', u);
 write(st, { authority: 'North Dakota Secretary of State (State Canvassing Board)', sources, contests: b.contests(), checks, notes });

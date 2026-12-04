@@ -1,20 +1,20 @@
-﻿'use strict';
-// Alabama: Secretary of State, Elections Division â€” Fair Campaign Practices Act (FCPA) reporting system (fcpa.alabamavotes.gov).
+'use strict';
+// Alabama: Secretary of State, Elections Division — Fair Campaign Practices Act (FCPA) reporting system (fcpa.alabamavotes.gov).
 // Every principal campaign committee (active and dissolved) for a state office: Legislature, statewide executive offices,
 // Public Service Commission, State Board of Education, and the state courts (Supreme Court, Courts of Civil and Criminal
 // Appeals, Circuit and District Courts). One record per committee per election cycle from 2016 on. The FCPA system files
-// reports under "<election year> ELECTION CYCLE", a cycle being the election year and the year before it (2025â€“26 = the
-// 2026 election cycle), so cycles here are 2015â€“16, 2017â€“18, ... 2025â€“26.
+// reports under "<election year> ELECTION CYCLE", a cycle being the election year and the year before it (2025–26 = the
+// 2026 election cycle), so cycles here are 2015–16, 2017–18, ... 2025–26.
 // Totals: the committee's Annual Financial Summary page (agency totals per calendar year: beginning balance, cash
 // contributions, other receipts, expenditures, ending balance). The current year (2026) has no annual summary yet: cash on
 // hand = the ending balance stated on the committee's latest filed report (Summary Form 1 of the filed PDF); 2026 receipts
 // and expenditures = the SoS 2026 bulk transaction files.
 // Contributors and payees: the SoS annual bulk files (Cash Contributions, In-Kind Contributions, Expenditures).
 // Checks, all against figures the agency states:
-//   a. each year on the summary page: beginning + cash contributions + other receipts âˆ’ expenditures = ending balance;
+//   a. each year on the summary page: beginning + cash contributions + other receipts − expenditures = ending balance;
 //   b. each year's beginning balance = the previous year's ending balance;
 //   c. each year: the bulk file's cash contributions / other receipts / expenditures for the committee = the summary page's;
-//   d. 2026: last annual ending balance + 2026 bulk receipts âˆ’ 2026 bulk expenditures = latest filed report's ending balance.
+//   d. 2026: last annual ending balance + 2026 bulk receipts − 2026 bulk expenditures = latest filed report's ending balance.
 const fs = require('fs');
 const path = require('path');
 const { execFile, execFileSync } = require('child_process');
@@ -102,7 +102,7 @@ function nameMatch(r, c) {
 // ---------- filings + Summary Form 1 of a filed report ----------
 const filingsUrl = id => `${BASE}/page.request.do?page=com.acf.common.page.committeeelectronicfilingsresults&pageNumber=1&pageSize=1000&sortDirection=DESC&sortBy=dueDate&committeeId=${id}`;
 function filings(c) {
-  const j = JSON.parse(L.text(L.get(ST, filingsUrl(c.id), `filings-${c.id}.json`))); if (j.data.list.length !== j.data.totalRecords) throw new Error('filings truncated ' + c.id);
+  const j = JSON.parse(L.text(L.get(ST, filingsUrl(c.id), `filings-${c.id}.json`))); if (j.data.list.length >= 1000) throw new Error('filings truncated ' + c.id); // (totalRecords can count one more than the public list returns at any page size)
   // 'Pending Amendment' = a filed report whose amendment is still being drafted; the filed original stays the public record
   const list = j.data.list.filter(x => x.STATUS === 'Filed' || x.STATUS === 'Pending Amendment').map(x => { const filed = isoTime(x.FILEDDATE), due = iso(x.DUEDATE) + 'T23:59'; return { ...x, begin: iso(x.PERIODBEGIN), end: iso(x.PERIODEND), filed, pos: x.AMENDED === 'Yes' && due < filed ? due : filed }; });
   // one filing per report type + period: with an amendment among them the latest amendment stands; distinct originals all stand.
@@ -196,14 +196,14 @@ function endingBalance(id) {
     for (const E of CYCLES) {
       const ys = [E - 1, E].filter(y => Y[y] || (y === CUR && (latest.has(c.id) || tx[y])));
       if (!ys.length) continue;
-      const label = `${E - 1}â€“${String(E).slice(2)}`;
+      const label = `${E - 1}–${String(E).slice(2)}`;
       let raised = 0, spent = 0, cash = null, to = null; const lastY = Object.keys(Y).filter(y => +y < CUR).sort().pop();
       for (const y of ys) {
         const d = Y[y];
         if (d) {
           const b = r2(d.beginningBalance), ca = r2(d.cashContributions), o = r2(d.otherReceipts), e = r2(d.expenditures), en = r2(d.endingBalance);
           raised += ca + o; spent += e; cash = en; to = `${y}-12-31`;
-          checks.push({ who: key, what: `${label} cycle, ${y} Annual Financial Summary: beginning + cash contributions + other receipts âˆ’ expenditures = ending balance`, ours: b + ca + o - e, official: en });
+          checks.push({ who: key, what: `${label} cycle, ${y} Annual Financial Summary: beginning + cash contributions + other receipts − expenditures = ending balance`, ours: b + ca + o - e, official: en });
           const p = Y[y - 1]; if (p) checks.push({ who: key, what: `${label} cycle, ${y} Annual Financial Summary: beginning balance = ${y - 1} ending balance`, ours: b, official: r2(p.endingBalance) });
           const t = tx[y] || { cash: 0, other: 0, exp: 0 };
           checks.push({ who: key, what: `${label} cycle, ${y}: cash contributions in the SoS ${y} bulk file = Annual Financial Summary "Total Cash Contributions"`, ours: t.cash, official: ca });
@@ -216,7 +216,7 @@ function endingBalance(id) {
             const en = endingBalance(lf.ID); cash = en === undefined ? null : en; to = lf.end;
             const open = lastY ? r2(Y[lastY].endingBalance) : 0;
             if (en === undefined) checks.push({ who: key, what: `${label} cycle: latest filed report (filing ${lf.ID}) summary readable`, ours: 0, official: 1 });
-            else checks.push({ who: key, what: `${label} cycle: ${lastY ? lastY + ' ending balance' : 'opening balance 0'} + ${y} cash contributions + other receipts âˆ’ expenditures (SoS ${y} bulk files) = ending balance on the latest filed report (${lf.DESCRIPTION.replace(/^\d{4} /, '')} ${lf.begin}..${lf.end}, filing ${lf.ID})`, ours: open + t.cash + t.other - t.exp, official: en });
+            else checks.push({ who: key, what: `${label} cycle: ${lastY ? lastY + ' ending balance' : 'opening balance 0'} + ${y} cash contributions + other receipts − expenditures (SoS ${y} bulk files) = ending balance on the latest filed report (${lf.DESCRIPTION.replace(/^\d{4} /, '')} ${lf.begin}..${lf.end}, filing ${lf.ID})`, ours: open + t.cash + t.other - t.exp, official: en });
           } else to = `${y}-12-31`;
         }
       }
@@ -238,12 +238,12 @@ function endingBalance(id) {
   fs.writeFileSync(path.join(L.RAW, ST, 'unlinked-officeholders.json'), JSON.stringify(unlinked, null, 1));
   console.log('records', filers.length, 'linked records', filers.filter(f => f.id).length, 'contributor rows', contributorRows, 'officeholders not linked', unlinked.length);
   L.write(ST, {
-    authority: 'Alabama Secretary of State, Elections Division (Fair Campaign Practices Act reporting system)', cycle: '2015â€“16 through 2025â€“26',
+    authority: 'Alabama Secretary of State, Elections Division (Fair Campaign Practices Act reporting system)', cycle: '2015–16 through 2025–26',
     sources: [
       { label: 'Alabama FCPA Principal Campaign Committee search', url: `${BASE}/page.request.do?page=page.acfPublicPrincipalCampaignCommitteeSearch` },
       { label: 'Alabama FCPA committee Annual Financial Summary pages', url: `${BASE}/page.request.do?page=page.acfPublicSearchTheFcpaReportingSystemDatabase` },
       { label: 'Alabama FCPA filed reports (Summary Form 1 of the latest 2026 filing)', url: `${BASE}/page.request.do?page=page.acfPublicSearchTheFcpaReportingSystemDatabase` },
-      { label: 'Alabama FCPA Data Download: Cash Contributions, In-Kind Contributions, Other Receipts, Expenditures, 2015â€“2026', url: `${BASE}/page.request.do?page=page.acfPublicDownloadData` },
+      { label: 'Alabama FCPA Data Download: Cash Contributions, In-Kind Contributions, Other Receipts, Expenditures, 2015–2026', url: `${BASE}/page.request.do?page=page.acfPublicDownloadData` },
     ],
     notes: ['Cycles follow the FCPA "election cycle": the election year and the year before it.', 'Raised = cash contributions + other receipts; spent = expenditures (line-of-credit expenditures are reported separately by the agency and not included).'],
     filers, checks,

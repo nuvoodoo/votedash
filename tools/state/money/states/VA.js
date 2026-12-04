@@ -104,15 +104,18 @@ function main() {
     folders.push(m);
     for (const r of rows(f)) {
       if (r.CommitteeType !== 'Candidate Campaign Committee' || r.FilingType !== 'Report') continue;
+      if (/SMOKETEST/i.test(r.CommitteeName)) continue; // the agency's own system-test committee (CC-21-00399 "XXXXX_SMOKETEST_XXXXX")
       let office = officeOf(r);
       if (!office[0]) {
         // office left blank or unreadable: the committee name states it ("Friends of X for Delegate", "X for Lt. Governor")
-        const c = fold(r.CommitteeName), sw = r.IsStateWide === 'True', ga = r.IsGeneralAssembly === 'True';
-        office = ga && /DELEGATE|\bHOUSE\b/.test(c) ? ['lower', null] : ga && /SENAT/.test(c) ? ['upper', null]
-          : sw && /LIEUTENANT|\bLT GOV|\bLG\b/.test(c) ? ['Lieutenant Governor', null] : sw && /ATTORNEY GENERAL|\bAG\b/.test(c) ? ['Attorney General', null] : sw && /GOVERNOR/.test(c) ? ['Governor', null] : office;
-        // still unreadable (e.g. office "0.00", district "83") but flagged General Assembly / statewide: resolved below
-        // from the same committee's other reports
-        if (!office[0] && (sw || ga)) office = [sw ? '?sw' : '?ga', (/^\d{1,3}$/.exec(clean(r.District)) || [])[0] ? String(Number(clean(r.District))) : null, clean(r.OfficeSought)];
+        // (only when the office field names no office at all: blank, "0.00", "N/A")
+        const c = fold(r.CommitteeName), sw = r.IsStateWide === 'True', ga = r.IsGeneralAssembly === 'True', blank = !/[A-Z]{3}/.test(fold(r.OfficeSought));
+        const dn = (/^\d{1,3}$/.exec(clean(r.District)) || [])[0] ? String(Number(clean(r.District))) : null;
+        if (blank) office = /DEL[A-Z]{0,2}ATE|HOUSE OF DEL/.test(c) || (ga && /\bHOUSE\b/.test(c)) ? ['lower', dn] : /SENAT/.test(c) ? ['upper', dn]
+          : /LIEUTENANT|\bLT GOV/.test(c) || (sw && /\bLG\b/.test(c)) ? ['Lieutenant Governor', null] : /ATTORNEY GENERAL/.test(c) || (sw && /\bAG\b/.test(c)) ? ['Attorney General', null] : /GOVERNOR/.test(c) ? ['Governor', null] : office;
+        // still unreadable: resolved below from the same committee's other reports, else from the agency's own
+        // General Assembly / statewide flag
+        if (!office[0] && (sw || ga || blank)) office = [sw ? '?sw' : ga ? '?ga' : '?', dn, clean(r.OfficeSought)];
       }
       if (!office[0]) continue;
       const prev = reps.get(r.ReportId);
@@ -131,6 +134,8 @@ function main() {
     if (s && s.size === 1) r.office = [[...s][0], [...s][0] in STATEWIDE ? null : r.office[1]];
     // the office field names some other office (Commonwealth's Attorney, Clerk of Court, U.S. House…): not a state office
     else if (/[A-Z]{3}/.test(fold(r.office[2]))) { unread.push(`${r.code} ${r.committee} "${r.office[2]}"`); reps.delete(id); }
+    // no office stated and no state-office flag: not shown to be a state office
+    else if (r.office[0] === '?') reps.delete(id);
     // office left blank / "0.00" on every report: the agency's own General Assembly / statewide flag is all that is stated
     else r.office = [r.office[0] === '?ga' ? 'General Assembly (chamber not stated)' : 'Statewide (office not stated)', r.office[0] === '?ga' ? r.office[1] : null];
   }
@@ -154,8 +159,6 @@ function main() {
     }
   }
   console.log('reports', reps.size, 'current versions in cycles >=', MIN_CYCLE_END, sel.size, 'groups', groups.size, 'unplaced', unplaced.length, unplaced.slice(0, 20).join('; '));
-  if (process.env.VA_DEBUG) { for (const r of sel.values()) if (new RegExp(process.env.VA_DEBUG, 'i').test(r.cand)) console.log('DBG', r.id, r.code, r.cand, r.office, r.start, r.end); return; }
-
   // ---- pass 2: schedules (a report's schedules may sit in any month's folder; rows dedupe by their schedule id)
   const sumA = new Map(), sumB = new Map(), sumD = new Map(), G = new Map(), H = new Map(), seen = new Set();
   const add = (map, id, c) => map.set(id, (map.get(id) || 0) + c);
@@ -193,8 +196,9 @@ function main() {
   for (const p of roster) {
     const words = fold(p.name.replace(/,.*$/, '').replace(/"[^"]*"/g, '')).split(' '), last = words[words.length - 1], first = words[0];
     const cand = new Map();
-    for (const r of sel.values()) {
-      if (Number(r.cycle.end.slice(0, 4)) < LINK_FROM) continue;
+    for (const r of reps.values()) { // every version: an amendment sometimes drops the office text the original stated
+      const c = regularCycle(r.office[0], r.end);
+      if (!c || Number(c.end.slice(0, 4)) < LINK_FROM) continue;
       if (r.office[0] !== p.office) continue;
       if (p.office === 'upper' || p.office === 'lower') { if (r.office[1] !== String(p.district)) continue; }
       if (!fold(r.cand).split(' ').includes(last)) continue;
@@ -208,7 +212,9 @@ function main() {
   }
 
   // ---- filer records and checks
-  const filers = [], checks = [];
+  const filers = [], checks = [], allByCode = new Map();
+  for (const r of reps.values()) allByCode.set(r.code, (allByCode.get(r.code) || []).concat(r));
+  for (const a of allByCode.values()) a.sort((x, y) => y.end.localeCompare(x.end) || y.submitted.localeCompare(x.submitted));
   const ordered = [...groups.values()].sort((a, b) => a.code.localeCompare(b.code) || a.cycle.start.localeCompare(b.cycle.start));
   let missing = 0;
   for (const g of ordered) {
@@ -216,7 +222,9 @@ function main() {
     const latest = list[list.length - 1];
     const id = link.get(g.code) || null;
     // office/district/party/name as filed on the cycle's latest report that states them
-    const withSeat = [...list].reverse().find(r => r.office[0] && (r.office[0] in STATEWIDE || r.office[1])) || latest;
+    // (any version of the committee's reports in the cycle: amendments sometimes drop the district the original stated)
+    const versions = (allByCode.get(g.code) || []).filter(r => r.end >= g.cycle.start && r.end <= g.cycle.end && r.office[0] === latest.office[0]);
+    const withSeat = [...list].reverse().find(r => r.office[0] in STATEWIDE || r.office[1]) || versions.find(r => r.office[1]) || latest;
     const party = ([...list].reverse().find(r => r.party) || {}).party || null;
     const f = { name: latest.cand, office: withSeat.office[0], district: withSeat.office[1], party, committee: `${latest.committee} (${g.code})`, id, cycle: label(g.cycle),
       from: list[0].start, to: latest.end, raised: 0, spent: 0, cash: null, top: [], contributors: [], payees: [],
@@ -242,7 +250,8 @@ function main() {
     }
     g.who = who; g.tag = tag;
     f.raised = money(raised); f.spent = money(spent); f.cash = cash == null ? null : money(cash);
-    const donors = [...g.donors.values()].sort((a, b) => b.c - a.c || a.name.localeCompare(b.name));
+    // a lump line filed as a contributor named only "Unitemized" stays in the totals but is not a contributor
+    const donors = [...g.donors.values()].filter(e => !/^(unitemized\s*)+$/i.test(e.name)).sort((a, b) => b.c - a.c || a.name.localeCompare(b.name));
     f.contributors = donors.map(e => [e.name, money(e.c), e.n, e.loc, e.emp]);
     f.top = donors.slice(0, 10).map(e => [e.name, money(e.c)]);
     f.payees = [...g.payees.values()].sort((a, b) => b.c - a.c || a.name.localeCompare(b.name)).map(e => [e.name, money(e.c), e.n, [...e.why.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '']);

@@ -13,7 +13,10 @@
 //   uspres/ussenate/ushouse/LegislativeByDistrict/stsenate/judicial/judicialdst/cntyRaces.txt  district totals, used to
 //                           check the precinct sums
 // Election kind by date: November = general; the second Tuesday in August = the state primary (partisan contests by party,
-// primary = the party code as printed; nonpartisan contests primary = 'nonpartisan'); any other date = special election.
+// primary = the party code as printed; nonpartisan contests primary = 'nonpartisan'); any other date = special election
+// (a special primary where the district file states TotalVotes per party). Checks: candidate rows summed vs TotalVotes
+// summed, per contest (per party in a primary). On constitutional amendment rows TotalVotes is larger than YES + NO in
+// every year; those checks are left failing as printed.
 // "Special Election for ..." in an office name marks a special (sp). "(Elect N)" in a name is its seat count (mag).
 // The 2026 general files are shipped as the state posts them; they carry no certification flag of their own.
 const { get, text, builder, write } = require('../lib');
@@ -51,14 +54,29 @@ function cls(name, district) {
 
 for (const [date, files] of Object.entries(DATES)) {
   const y = +date.slice(0, 4), md = date.slice(4), ds = `${date.slice(0, 4)}-${md.slice(0, 2)}-${md.slice(2)}`;
-  const aug = md.startsWith('08'), nov = md.startsWith('11');
-  const el = nov ? `${ds} General Election` : aug ? `${ds} Primary Election` : `${ds} Special Election`;
+  // the state general (even years) and the municipal general (odd years) fall on the Tuesday after the first Monday in
+  // November; any other November date is a special. A special date whose district file states a separate TotalVotes per
+  // party in one contest is a special primary (as 2023-11-16 HD52B: R 230, DFL 1965).
+  const dd = +md.slice(2), nov = md.startsWith('11') && dd >= 2 && dd <= 8 && new Date(`${ds}T12:00:00Z`).getUTCDay() === 2;
+  const spPrimary = !nov && !md.startsWith('08') && DISTRICT_FILES.some(f => {
+    if (!files.includes(f)) return false;
+    const tot = new Map();
+    for (const r of rows(get(st, BASE + date + '/' + f, date + '/' + f))) { const k = r[3] + '|' + r[5]; (tot.get(k) || tot.set(k, new Set()).get(k)).add(r[15]); }
+    return [...tot.values()].some(s => s.size > 1);
+  });
+  const aug = md.startsWith('08') || spPrimary;
+  const el = nov ? `${ds} General Election` : spPrimary ? `${ds} Special Primary` : aug ? `${ds} Primary Election` : `${ds} Special Election`;
   const kind = nov ? 'general' : aug ? 'primary' : 'special';
+  const special = spPrimary || kind === 'special';
   sources[y] = sources[y] || [];
   const url = f => BASE + date + '/' + f, file = f => get(st, url(f), date + '/' + f);
-  const primaryOf = r => kind === 'primary' ? (r[10] && r[10] !== 'NP' && r[10] !== 'WI' ? r[10] : 'nonpartisan') : null;
+  // party group in a primary: the party code; nonpartisan ('NP' / 'N P') and write-in rows share one group
+  const grp = r => kind === 'primary' && r[10] && !/^(N ?P|WI)$/.test(r[10]) ? r[10] : '';
+  // ranked-choice rounds ("First Choice" ...) on a primary date are special elections decided that day, not primaries
+  const primaryOf = r => kind === 'primary' && !/\b(FIRST|SECOND|THIRD|FOURTH|FIFTH|SIXTH) CHOICE\b/i.test(r[4]) ? (grp(r) || 'nonpartisan') : null;
   const add = (r, src, c, votes) => {
-    const base = { y, el, o: c.o, office: c.office, d: c.d, sp: c.sp || kind === 'special', primary: primaryOf(r), mag: c.mag, src, votes, writein: isWI(r), party: r[10] };
+    const base = { y, el, o: c.o, office: c.office, d: c.d, sp: c.sp || special, primary: c.o === 'b' ? null : primaryOf(r), // questions on a primary ballot are decided that day
+      mag: c.mag, src, votes, writein: isWI(r), party: r[10] };
     if (c.o === 'k' && COUNTY_LEVEL.test(r[4]) && r[1]) base.jur = `County ${r[1]}`;
     if (c.joint && !isWI(r)) {
       const [g, lt] = r[7].split(/ and /);
@@ -78,21 +96,21 @@ for (const [date, files] of Object.entries(DATES)) {
     for (const r of prec) {
       const ck = contestKey(r), k = ck + '|' + r[7] + '|' + r[10];
       sum.set(k, (sum.get(k) || 0) + +r[13]); if (!firstRow.has(k)) firstRow.set(k, r);
-      if (kind !== 'primary') statedTot.set(ck + '|' + r[1] + '|' + r[2], [ck, +r[15]]);
+      const pk = ck + '|' + grp(r); // in a primary TotalVotes is stated per party
+      statedTot.set(pk + '|' + r[1] + '|' + r[2], [pk, +r[15]]);
     }
     const byContest = new Map();
     for (const [k, v] of sum) {
       const r = firstRow.get(k), c = cls(r[4], r[5]);
       add(r, src, c, v);
       ours.set(k, v);
-      const ck = contestKey(r);
+      const ck = contestKey(r) + '|' + grp(r);
       byContest.set(ck, (byContest.get(ck) || 0) + v);
     }
-    // general/special: the per-precinct TotalVotes (stated) summed vs the candidate rows summed, per contest (in a
-    // primary TotalVotes counts all parties' ballots together, so no such check there)
-    if (kind !== 'primary') {
+    // the per-precinct TotalVotes (stated) summed vs the candidate rows summed, per contest (per party in a primary)
+    {
       const totBy = new Map(); for (const [ck, v] of statedTot.values()) totBy.set(ck, (totBy.get(ck) || 0) + v);
-      for (const [ck, v] of byContest) checks.push({ what: `${y} ${el} ${ck.split('|')[1]} ${ck.split('|')[2]}: candidate rows summed vs precinct TotalVotes summed`, ours: v, official: totBy.get(ck) });
+      for (const [ck, v] of byContest) checks.push({ what: `${y} ${el} ${ck.split('|')[1]} ${ck.split('|')[2]}${ck.split('|')[4] ? ' ' + ck.split('|')[4] : ''}: candidate rows summed vs precinct TotalVotes summed`, ours: v, official: totBy.get(ck) });
     }
   }
   // ---- district totals: checks of the precinct sums
@@ -105,24 +123,24 @@ for (const [date, files] of Object.entries(DATES)) {
       checks.push({ what: `${y} ${el} ${r[4]} ${r[5]} ${r[7]}: ${f} vs precinct file summed`, ours: ours.has(k) ? ours.get(k) : 'missing', official: +r[13] });
     }
   }
-  // ---- contest-total files (local, school, hospital)
+  // ---- contest-total files (local, school, hospital; and, on dates with no precinct file, the district files)
   const seen = new Set();
-  for (const f of CONTEST_FILES) {
+  for (const f of ours.size ? CONTEST_FILES : [...DISTRICT_FILES, ...CONTEST_FILES]) {
     if (!files.includes(f)) continue;
     const rs = rows(file(f)); if (!rs.length) continue;
     const src = { url: url(f), label: `Minnesota SoS ${el} results, ${f}` };
     sources[y].push(src);
     const tot = new Map(), sum = new Map(), mine = new Set();
     for (const r of rs) {
-      const ck = [r[3], r[4], r[5]].join('|');
+      const ck = [r[3], r[4], r[5], COUNTY_LEVEL.test(r[4]) ? r[1] : ''].join('|');
       if (seen.has(ck)) continue; // sdrace.txt repeats the races of SDRaceQuestions.txt
       mine.add(ck);
       add(r, src, cls(r[4], r[5]), r[13]);
-      const tk = ck + '|' + (kind === 'primary' ? r[10] : '');
+      const tk = ck + '|' + grp(r);
       sum.set(tk, (sum.get(tk) || 0) + +r[13]); tot.set(tk, +r[15]);
     }
     for (const ck of mine) seen.add(ck);
-    if (kind !== 'primary') for (const [tk, v] of sum) checks.push({ what: `${y} ${el} ${tk.split('|')[1]}: candidate rows summed vs TotalVotes (${f})`, ours: v, official: tot.get(tk) });
+    for (const [tk, v] of sum) checks.push({ what: `${y} ${el} ${tk.split('|')[1]}${tk.split('|')[4] ? ' ' + tk.split('|')[4] : ''}: candidate rows summed vs TotalVotes (${f})`, ours: v, official: tot.get(tk) });
   }
 }
 

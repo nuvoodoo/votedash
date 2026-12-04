@@ -36,6 +36,7 @@ function session(tag) {
   function req(url, form, binary) {
     for (let t = 0; ; t++) {
       try {
+        sleep(+process.env.KS_PACE || 1200);   // one sequential client, paced (the SOS site refuses faster clients with 403)
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
         const a = ['-s', '-A', UA, '-b', jar, '-c', jar, '-e', ref, '-o', tmp, '-w', '%{http_code} %{redirect_url}', '--max-time', '180', url];
         if (form) for (const [k, v] of Object.entries(form)) a.push('--data-urlencode', k + '=' + v);
@@ -103,7 +104,7 @@ function fetchViewer(office, dist, since) {
   for (const g of Object.values(grp)) g.latest = true;
   for (const r of all) {
     const f = path.join(D, r.key + (r.paper ? '-paper.json' : '-main.html'));
-    if (fs.existsSync(f)) continue;
+    if (!r.latest || fs.existsSync(f)) continue;
     const click = () => S.req(VB + 'cfr_examiner_search_results.aspx', { ...hid(pages[r.page]), __EVENTTARGET: r.target, __EVENTARGUMENT: '' });
     let res;
     for (let t = 0; ; t++) {
@@ -116,22 +117,329 @@ function fetchViewer(office, dist, since) {
       pages[r.page] = page;
     }
     if (r.paper) { fs.writeFileSync(f, JSON.stringify({ pdf: /window\.open\('(https:[^']+\.pdf)/i.exec(res.body)[1] })); continue; }
-    if (r.latest) {
-      const main = res;
-      for (const [sch, btn] of [['a', 'lnkbtnScheduleAView'], ['c', 'lnkbtnScheduleCView']]) {
-        const x = S.req(main.url, { ...hid(main.body), __EVENTTARGET: btn, __EVENTARGUMENT: '' });
-        fs.writeFileSync(path.join(D, `${r.key}-${sch}.html`), x.body);
-      }
+    const main = res;
+    for (const [sch, btn] of process.env.KS_SCHED_C ? [['a', 'lnkbtnScheduleAView'], ['c', 'lnkbtnScheduleCView']] : [['a', 'lnkbtnScheduleAView']]) {
+      const x = S.req(main.url, { ...hid(main.body), __EVENTTARGET: btn, __EVENTARGUMENT: '' });
+      fs.writeFileSync(path.join(D, `${r.key}-${sch}.html`), x.body);
     }
     fs.writeFileSync(f, res.body);
   }
-  fs.writeFileSync(path.join(D, 'done.json'), JSON.stringify({ rows: all, fetched: new Date().toISOString() }));
-  console.log(key, all.length, 'rows');
+  fs.writeFileSync(doneF, JSON.stringify({ rows: all, fetched: new Date().toISOString() }));
+  console.log(key, since, all.length, 'rows');
 }
 
 if (process.argv[2] === 'fetch') {
+  // node KS.js fetch <office> <districts|-> <filed since mm/dd/yyyy>
   const office = +process.argv[3];
   const ds = [];
-  for (const part of (process.argv[4] || '').split(',').filter(Boolean)) { const [a, b] = part.split('-').map(Number); for (let d = a; d <= (b || a); d++) ds.push(d); }
+  for (const part of (process.argv[4] || '').split(',').filter(x => x && x !== '-')) { const [a, b] = part.split('-').map(Number); for (let d = a; d <= (b || a); d++) ds.push(d); }
+  const since = process.argv[5] || START[office] || '01/01/2015';
   for (const d of ds.length ? ds : [null]) {
-    try { fetchViewer(office, d); }
+    try { fetchViewer(office, d, since); } catch (e) { console.log('FAIL', office, d, e.message); if (e.fatal) process.exit(2); }
+  }
+  process.exit(0);
+}
+if (process.argv[2] === 'crawl') {
+  // one polite sequential pass: current cycles first (phase 1), then every earlier cycle from 2016 on (phase 2)
+  const phase = process.argv[3] || '1';
+  const plan = [];
+  const legis = since => { for (let d = 1; d <= 125; d++) plan.push([7, d, since[7]]); for (let d = 1; d <= 40; d++) plan.push([6, d, since[6]]); };
+  if (phase === '1') { legis({ 7: '01/01/2025', 6: '01/01/2025' }); for (const o of [1, 2, 3, 4, 5]) plan.push([o, null, '01/01/2023']); }
+  else { for (const o of [1, 2, 3, 4, 5]) plan.push([o, null, '01/01/2015']); legis({ 7: '01/01/2015', 6: '01/01/2013' }); if (phase === '2r') plan.reverse(); }
+  let waits = 0;
+  for (let i = 0; i < plan.length; i++) {
+    const [o, d, s] = plan[i];
+    try { fetchViewer(o, d, s); } catch (e) {
+      console.log('FAIL', o, d, e.message, new Date().toISOString());
+      if (!e.fatal) continue;
+      // refused (403): stop sending, check every 5 minutes until the site serves us again, then resume this search
+      for (;;) {
+        if (++waits > 40) process.exit(2);
+        sleep(300000);
+        const c = execFileSync('curl.exe', ['-s', '-o', 'NUL', '-w', '%{http_code}', '-A', UA, VB + 'cfr_examiner_entry.aspx'], { encoding: 'utf8', windowsHide: true });
+        if (c === '200') { console.log('resumed', new Date().toISOString()); break; }
+      }
+      i--;
+    }
+  }
+  console.log('crawl phase', phase, 'done');
+  process.exit(0);
+}
+
+// ---------------------------------------------------------------- KPDC index pages
+const KPDC = 'https://kpdc.kansas.gov/campaign-finance/view-submitted-forms-and-reports/';
+const IDX = [   // [key, office, cycle label, from, to, path] as listed on the KPDC page
+  ['H2016', 7, '2016 Election Cycle', '2015-01-01', '2016-12-31', 'House/2016ElecCycle/HLinks2016EC.htm'],
+  ['H2018', 7, '2018 Election Cycle', '2017-01-01', '2018-12-31', 'House/2018ElecCycle/HLinks2018EC.htm'],
+  ['H2020', 7, '2020 Election Cycle', '2019-01-01', '2020-12-31', 'House/2020ElecCycle/HLinks2020EC.htm'],
+  ['H2022', 7, '2022 Election Cycle', '2021-01-01', '2022-12-31', 'House/2022ElecCycle/HLinks2022EC.htm'],
+  ['H2024', 7, '2024 Election Cycle', '2023-01-01', '2024-12-31', 'House/2024ElecCycle/HLinks2024EC.htm'],
+  ['H2026', 7, '2026 Election Cycle', '2025-01-01', '2026-12-31', 'House/2026ElecCycle/HLinks2026EC.htm'],
+  ['S2016', 6, '2016 Election Cycle', '2013-01-01', '2016-12-31', 'Senate/2016ElecCycle/SLinks2016EC.htm'],
+  ['S2018sp', 6, '2018 Special Election', '2017-01-01', '2018-12-31', 'Senate/2018SpecialElection/SLinks2018SpecialElection.htm'],
+  ['S2020', 6, '2020 Election Cycle', '2017-01-01', '2020-12-31', 'Senate/2020ElecCycle/SLinks2020EC.htm'],
+  ['S2022sp', 6, '2022 Special Election', '2021-01-01', '2022-12-31', 'Senate/2022SpecialElection/SLinks2022SpecialElection.htm'],
+  ['S2024', 6, '2024 Election Cycle', '2021-01-01', '2024-12-31', 'Senate/2024ElecCycle/SLinks2024EC.htm'],
+  ['S2026sp', 6, '2026 Special Election', '2025-01-01', '2026-12-31', 'Senate/2026SpecialElection/SLinks2026SpecialElection.htm'],
+  ['S2028', 6, '2028 Election Cycle', '2025-01-01', '2028-12-31', 'Senate/2028ElecCycle/SLinks2028EC.htm'],
+  ['W2018', 0, '2018 Election Cycle', '2015-01-01', '2018-12-31', 'StWide/2018ElecCycle/SWLinks2018EC.htm'],
+  ['W2022', 0, '2022 Election Cycle', '2019-01-01', '2022-12-31', 'StWide/2022ElecCycle/SWLinks2022EC.htm'],
+  ['W2026', 0, '2026 Election Cycle', '2023-01-01', '2026-12-31', 'StWide/2026ElecCycle/SWLinks2026EC.htm'],
+].map(([key, office, label, from, to, p]) => ({ key, office, label, from, to, url: 'http://www.kansas.gov/ethics/CFAScanned/' + p }));
+const SECTION = { GUBERNATORIAL: 1, 'SECRETARY OF STATE': 2, 'ATTORNEY GENERAL': 3, 'INSURANCE COMMISSIONER': 4, 'COMMISSIONER OF INSURANCE': 4, 'STATE TREASURER': 5, TREASURER: 5 };
+const clean = s => s.replace(/<a [^>]*>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&nbsp;|&#160;/g, ' ').replace(/\s+/g, ' ').trim();
+function indexPage(ix) {
+  const f = path.join(DIR, 'index', ix.key + '.htm');
+  if (!fs.existsSync(f)) { fs.mkdirSync(path.dirname(f), { recursive: true }); execFileSync('curl.exe', ['-s', '-f', '-L', '-A', UA, '-o', f, ix.url], { windowsHide: true }); }
+  const h = fs.readFileSync(f, 'latin1');
+  const out = []; let sec = null;
+  for (const tr of h.split(/<tr[\s>]/i).slice(1)) {
+    const cells = tr.split(/<td/i).slice(1).map(c => clean(c.replace(/^[^>]*>/, '')));
+    const links = [...tr.matchAll(/href="([^"]+\.pdf)"/gi)].map(m => m[1]);
+    if (!cells.length) continue;
+    const head = Object.keys(SECTION).find(k => cells[0].toUpperCase().startsWith(k) && /CANDIDATES/i.test(cells[0]));
+    if (head) { sec = SECTION[head]; continue; }
+    if (!links.length) continue;
+    let office = ix.office, district = null, name;
+    if (ix.office) { if (!/^\d+$/.test(cells[0])) continue; district = String(+cells[0]); name = cells[1]; }
+    else { office = sec; name = cells[0]; }
+    if (!name || !office) continue;
+    const files = links.map(u => u.split('/').pop());
+    out.push({ cycle: ix, office, district, name, files, aff: files.some(x => /_Aff/i.test(x)), url: ix.url });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- report parsing
+const cents = s => { if (s == null) return null; const t = String(s).replace(/[\s$,]/g, ''); if (!t) return null; const neg = /^\(.*\)$/.test(t) || /^-/.test(t); const v = Math.round(Number(t.replace(/[()-]/g, '')) * 100); if (!Number.isFinite(v)) throw new Error('bad amount ' + s); return neg ? -v : v; };
+const usd = c => c == null ? null : c / 100;
+const span = (h, id) => { const m = new RegExp(`id="${id}"[^>]*>([^<]*)<`).exec(h); return m ? clean(m[1]) : null; };
+const iso = s => { const m = /(\d+)\/(\d+)\/(\d{4})/.exec(s || ''); return m ? `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}` : null; };
+function parseMain(h) {
+  return {
+    cand: span(h, 'lblCandOrgName'), officeName: span(h, 'lblOfficeSoughtName'), district: span(h, 'lblDistrictNo'),
+    amended: /id="chkAmended"[^>]*checked/.test(h), termination: /id="chkTermination"[^>]*checked/.test(h),
+    from: iso(span(h, 'lblFileStartDate')), to: iso(span(h, 'lblFileEndDate')), filed: span(h, 'lblDate'),
+    l1: cents(span(h, 'lblCashBeginning')), l2: cents(span(h, 'lblTotalContributions')), l3: cents(span(h, 'lblCashThisPeriod')),
+    l4: cents(span(h, 'lblTotalExpenditures')), l5: cents(span(h, 'lblCashOnHandClose')), l6: cents(span(h, 'lblInKindContributions')), l7: cents(span(h, 'lblOtherTransactions')),
+  };
+}
+// a schedule's item rows: the cells of each <tr> whose first cell is a date
+function itemRows(h) {
+  const body = h.slice(h.indexOf('Repeater2') > 0 ? h.indexOf('<tr', h.indexOf('Repeater2') - 3000) : 0);
+  const out = [];
+  for (const tr of h.split(/<tr[\s>]/i).slice(1)) {
+    const tds = [...tr.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map(m => m[1]);
+    if (tds.length < 4 || !/^\s*\d\d\/\d\d\/\d\d\s*$/.test(clean(tds[0]))) continue;
+    out.push(tds);
+  }
+  return out;
+}
+function nameAddr(td) {
+  const [nm, rest = ''] = td.split(/<br\s*\/?>/i);
+  const after = rest ? td.slice(td.indexOf('</span>', td.indexOf('lblAddress')) + 7) : '';
+  const m = /<br\s*\/?>([\s\S]*?)<span/i.exec(after);
+  const place = m ? clean(m[1]).replace(/\s+([A-Z]{2})$/, ', $1') : '';
+  return { name: clean(nm), place };
+}
+function parseA(h) {
+  const items = itemRows(h).map(t => { const na = nameAddr(t[1]); return { date: clean(t[0]), name: na.name, place: na.place, type: clean(t[2]), occ: clean(t[3].replace(/<br\s*\/?>/gi, ' ')), amt: cents(clean(t[t.length - 1])) }; });
+  return { items, itemized: cents(span(h, 'lblTotalItemized')), unitemized: cents(span(h, 'lblTotalUnitemized')), materials: cents(span(h, 'lblPoliticalMaterials')), unknown: cents(span(h, 'lblContributorUnknown')), total: cents(span(h, 'lblTotalReceipts')) };
+}
+function parseC(h) {
+  const items = itemRows(h).map(t => { const na = nameAddr(t[1]); return { date: clean(t[0]), name: na.name, place: na.place, purpose: clean(t[2].split(/<span/i)[0].replace(/<br\s*\/?>/gi, ' ')), amt: cents(clean(t[t.length - 1])) }; });
+  return { items, itemized: cents(span(h, 'lblTotalItemizedExpenditures')), unitemized: cents(span(h, 'lblTotalUnitemized')), total: cents(span(h, 'lblTotalExpenditures')) };
+}
+
+// ---------------------------------------------------------------- build
+if (require.main === module && !process.argv[2]) build();
+
+function build() {
+  const ROSTER = process.env.MONEY_ROSTER || path.join(process.env.TEMP || '', 'claude/s/359353218246/scratchpad/money/roster/KS.json');
+  const roster = fs.existsSync(ROSTER) ? JSON.parse(fs.readFileSync(ROSTER, 'utf8')) : [];
+  const PAPER = path.join(DIR, 'paper-covers.json');   // hand transcriptions of scanned cover pages, keyed by PDF URL
+  const paperCovers = fs.existsSync(PAPER) ? JSON.parse(fs.readFileSync(PAPER, 'utf8')) : {};
+  const notes = [];
+  const norm = s => String(s || '').toUpperCase().replace(/&QUOT;|["'.,()]/g, ' ').replace(/\b(JR|SR|II|III|IV)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  const OFFNAME = { 7: 'lower', 6: 'upper', 1: 'Governor', 2: 'Secretary of State', 3: 'Attorney General', 4: 'Commissioner of Insurance', 5: 'State Treasurer' };
+
+  // every cached report (latest amendment of each original filing)
+  const reps = [];
+  const VD = path.join(DIR, 'viewer');
+  const covered = new Map();   // viewer search (office-district) -> earliest filed-since date crawled (ISO)
+  for (const dir of fs.existsSync(VD) ? fs.readdirSync(VD).filter(d => !d.startsWith('.')) : []) {
+    const D = path.join(VD, dir);
+    const office = +dir.split('-')[0];
+    const rowsAll = new Map();
+    const dones = fs.readdirSync(D).filter(f => /^done-/.test(f));
+    if (!dones.length) continue;
+    covered.set(dir, dones.map(f => f.replace(/done-(\d\d)(\d\d)(\d{4})\.json/, '$3-$1-$2')).sort()[0]);
+    for (const f of dones) for (const r of JSON.parse(fs.readFileSync(path.join(D, f), 'utf8')).rows) rowsAll.set(r.key, r);
+    const ymd = s => s ? s.replace(/(\d+)\/(\d+)\/(\d+)/, '$3$1$2') : '';
+    const grp = new Map();
+    for (const r of rowsAll.values()) { const g = norm(r.name) + '|' + r.orig; const o = grp.get(g); if (!o || ymd(r.amend) > ymd(o.amend)) grp.set(g, r); }
+    for (const r of grp.values()) {
+      const base = { office, district: office >= 6 ? String(+r.d || +dir.split('-')[1]) : null, ckey: `${office}|${office >= 6 ? +dir.split('-')[1] : ''}|${norm(r.name)}`, listName: r.name, orig: r.orig, amend: r.amend };
+      if (r.paper) {
+        const pf = path.join(D, r.key + '-paper.json');
+        if (!fs.existsSync(pf)) { notes.push(`not fetched: ${dir} ${r.name} filed ${r.orig} (paper)`); continue; }
+        const pdf = JSON.parse(fs.readFileSync(pf, 'utf8')).pdf;
+        const pc = paperCovers[pdf];
+        reps.push({ ...base, paper: true, pdf, ...(pc ? { ...pc, read: true } : { read: false }) });
+        continue;
+      }
+      const mf = path.join(D, r.key + '-main.html');
+      if (!fs.existsSync(mf)) { notes.push(`not fetched: ${dir} ${r.name} filed ${r.orig}`); continue; }
+      const m = parseMain(fs.readFileSync(mf, 'utf8'));
+      const af = path.join(D, r.key + '-a.html'), cf = path.join(D, r.key + '-c.html');
+      reps.push({ ...base, ...m, read: true, A: fs.existsSync(af) ? parseA(fs.readFileSync(af, 'utf8')) : null, C: fs.existsSync(cf) ? parseC(fs.readFileSync(cf, 'utf8')) : null });
+    }
+  }
+  // the same period filed twice under different original dates: keep the later filing
+  const byPeriod = new Map();
+  for (const r of reps.filter(r => r.read && r.from && r.to)) {
+    const k = r.ckey + '|' + r.from + '|' + r.to, o = byPeriod.get(k);
+    if (o) { const later = (new Date(r.filed || r.orig) > new Date(o.filed || o.orig)) ? r : o; const earlier = later === r ? o : r; earlier.dup = true; notes.push(`${r.listName} ${r.from}..${r.to}: filed twice (${o.orig}, ${r.orig}); kept the one filed ${later.filed || later.orig}`); byPeriod.set(k, later); }
+    else byPeriod.set(k, r);
+  }
+  const live = reps.filter(r => !r.dup);
+
+  // index candidates per cycle
+  const idx = IDX.flatMap(indexPage);
+  const tokens = s => norm(s).split(' ').filter(Boolean);
+  const idxMatch = (office, district, listName, cyc) => {
+    const lt = new Set(tokens(listName));
+    return idx.filter(c => c.office === office && (office < 6 || c.district === district) && (!cyc || c.cycle === cyc)).filter(c => {
+      const [last, first = ''] = c.name.split(','); const lw = tokens(last), fw = tokens(first);
+      return lw.length && lw.every(w => lt.has(w)) && (!fw.length || lt.has(fw[0]));
+    });
+  };
+  // cycle of a report from its period end (KPDC cycles); Senate special-election candidates by the KPDC special pages
+  const cycleOf = r => {
+    const end = r.to || paperEnd(r.orig); if (!end) return null;
+    const y = +end.slice(0, 4);
+    if (r.office === 6) {
+      const sp = IDX.find(c => c.office === 6 && /Special/.test(c.label) && end >= c.from && end <= c.to && idxMatch(6, r.district, r.listName, c).length);
+      if (sp) return sp;
+      return IDX.find(c => c.office === 6 && !/Special/.test(c.label) && end >= c.from && end <= c.to) || null;
+    }
+    const pre = r.office === 7 ? 'H' : 'W';
+    return IDX.find(c => c.key.startsWith(pre) && end >= c.from && end <= c.to) || null;
+  };
+  // unread paper filing: period end from the filing date only to place it in a cycle (January filings cover the prior year)
+  function paperEnd(orig) { const d = iso(orig); if (!d) return null; return d.slice(5, 7) === '01' ? `${+d.slice(0, 4) - 1}-12-31` : d; }
+
+  // a cycle is complete for a viewer search when the search reached back to the cycle's first day (reports for earlier
+  // periods are kept only for the cash-chain check)
+  const dirOf = (office, district) => office >= 6 ? `${office}-${district}` : `${office}-sw`;
+  const complete = (office, district, c) => { const s = covered.get(dirOf(office, district)); return !!s && s <= c.from; };
+  const incomplete = new Set();
+  // group into filer-cycles
+  const fc = new Map();
+  for (const r of live) {
+    const c = cycleOf(r); if (!c) continue;
+    if (!complete(r.office, r.district, c)) { incomplete.add(c.label + ' ' + dirOf(r.office, r.district)); continue; }
+    const k = r.ckey + '|' + c.key;
+    if (!fc.has(k)) fc.set(k, { c, ckey: r.ckey, office: r.office, district: r.district, listName: r.listName, reps: [] });
+    fc.get(k).reps.push(r);
+  }
+  // index-only candidates (no Receipts & Expenditures report in the viewer)
+  for (const ic of idx) {
+    if (ic.office >= 1 && ic.office <= 5 ? !complete(ic.office, null, ic.cycle) : !complete(ic.office, ic.district, ic.cycle)) continue;
+    const hit = [...fc.values()].some(g => g.c === ic.cycle && g.office === ic.office && (ic.office < 6 || g.district === ic.district) && idxMatch(ic.office, ic.district, g.listName, ic.cycle).includes(ic));
+    if (!hit) fc.set('idx|' + ic.cycle.key + '|' + ic.office + '|' + ic.district + '|' + ic.name, { c: ic.cycle, ckey: null, office: ic.office, district: ic.district, listName: ic.name, idxOnly: ic, reps: [] });
+  }
+
+  const filers = [], checks = [];
+  const all = [...fc.values()].sort((a, b) => a.c.from.localeCompare(b.c.from));
+  // every report of a candidate, in period order (for the cash chain across cycles)
+  const byCand = new Map();
+  for (const r of live.filter(r => r.from)) { if (!byCand.has(r.ckey)) byCand.set(r.ckey, []); byCand.get(r.ckey).push(r); }
+  for (const l of byCand.values()) l.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
+  const nextDay = d => { const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + 1); return x.toISOString().slice(0, 10); };
+
+  // officeholder link: same office (+ district), same last and first name as the agency lists the candidate (the viewer's
+  // name, or the KPDC index name, which carries nicknames such as Charles "Chuck"); a link found in one cycle carries to the
+  // same candidate name in the same seat in other cycles
+  for (const g of all) {
+    g.rs = g.reps.slice().sort((a, b) => (a.from || paperEnd(a.orig)).localeCompare(b.from || paperEnd(b.orig)));
+    const efiled = g.rs.filter(r => !r.paper);
+    g.disp = efiled.length ? efiled[efiled.length - 1].cand : null;
+    g.im = g.idxOnly ? [g.idxOnly] : idxMatch(g.office, g.district, g.listName, g.c);
+    const cands = roster.filter(o => o.office === OFFNAME[g.office] && (g.office < 6 || String(o.district) === g.district));
+    const lt = new Set([...tokens(g.listName), ...g.im.flatMap(c => tokens(c.name))]);
+    // first name: equal, or the officeholder's short form is the start of the filed name (Ken / Kenneth), 3+ letters
+    const link = cands.filter(o => { const t = tokens(o.name); const f0 = t[0]; return lt.has(t[t.length - 1]) && (lt.has(f0) || (f0.length >= 3 && [...lt].some(w => w.startsWith(f0)))); });
+    g.link = link.length === 1 ? link[0] : null;
+  }
+  const linkByKey = new Map();
+  for (const g of all) if (g.link && g.ckey) { const s = linkByKey.get(g.ckey) || new Set(); s.add(g.link); linkByKey.set(g.ckey, s); }
+  for (const g of all) if (!g.link && g.ckey && linkByKey.has(g.ckey) && linkByKey.get(g.ckey).size === 1) g.link = [...linkByKey.get(g.ckey)][0];
+
+  for (const g of all) {
+    const rs = g.rs, disp = g.disp, im = g.im;
+    const idxName = im.length === 1 ? im[0].name.replace(/^([^,]+),\s*(.+)$/, '$2 $1') : null;
+    const name = disp || idxName || g.listName;
+    const office = OFFNAME[g.office];
+    const link = g.link ? [g.link] : [];
+    const id = g.link ? g.link.id : null;
+    const who = id || name;
+    const lab = `${g.c.label}${g.district ? ' D' + g.district : ''}`;
+    const read = rs.filter(r => r.read);
+    const unread = rs.filter(r => !r.read);
+    const f = {
+      name, office, district: g.district, party: id ? link[0].party : null, committee: null, id, cycle: g.c.label,
+      from: read.length ? read.map(r => r.from).sort()[0] : null, to: read.length ? read.map(r => r.to).sort().slice(-1)[0] : null,
+      raised: null, spent: null, cash: null, top: [], contributors: [],
+      reports: rs.map(r => r.read ? { from: r.from, to: r.to, begin: usd(r.l1), receipts: usd(r.l2), spent: usd(r.l4), end: usd(r.l5), inkind: usd(r.l6), amended: r.amended || undefined, termination: r.termination || undefined, filed: r.paper ? 'paper (cover totals read from the scanned filing)' : r.filed, pdf: r.paper ? r.pdf : undefined } : { filed: r.orig, paper: true, pdf: r.pdf, unread: true }),
+      src: { url: g.c.url, label: `KPDC ${g.c.label} forms & reports (${{ 7: 'House', 6: 'Senate' }[g.office] || 'Statewide'})` },
+    };
+    if (g.idxOnly) { f.reports = []; f.note = g.idxOnly.aff ? 'Affidavit of exemption filed; no Receipts & Expenditures report' : 'No Receipts & Expenditures report filed'; }
+    if (rs.length && !unread.length) {
+      f.raised = usd(rs.reduce((s, r) => s + r.l2, 0)); f.spent = usd(rs.reduce((s, r) => s + r.l4, 0));
+    }
+    const last = rs[rs.length - 1];
+    if (last && last.read) f.cash = usd(last.l5);
+    if (unread.length) f.note = `${unread.length} paper-filed report(s) not transcribed; totals omitted`;
+    // contributors (Schedule A itemized) and payees (Schedule C)
+    const cm = new Map(), pm = new Map();
+    for (const r of rs) {
+      for (const it of (r.A && r.A.items) || []) { const k = norm(it.name) + '|' + norm(it.place); const e = cm.get(k) || [it.name, 0, 0, it.place, it.occ]; e[1] += it.amt; e[2]++; if (!e[4] && it.occ) e[4] = it.occ; cm.set(k, e); }
+      for (const it of (r.C && r.C.items) || []) { const k = norm(it.name); const e = pm.get(k) || [it.name, 0, 0, it.purpose]; e[1] += it.amt; e[2]++; pm.set(k, e); }
+    }
+    f.contributors = [...cm.values()].map(e => [e[0], usd(e[1]), e[2], e[3], e[4]]).sort((a, b) => b[1] - a[1]);
+    f.top = f.contributors.slice(0, 10).map(e => [e[0], e[1]]);
+    if (pm.size) f.payees = [...pm.values()].map(e => [e[0], usd(e[1]), e[2], e[3]]).sort((a, b) => b[1] - a[1]);
+    if (rs.some(r => r.read && !r.paper && !r.A)) f.contributorsPartial = true;
+    // checks on every report
+    for (const r of read) {
+      const per = `${lab} ${r.from}..${r.to}`;
+      if (r.l1 != null && r.l2 != null && r.l3 != null) checks.push({ who, what: `${per}: line 1 + line 2 = line 3`, ours: usd(r.l1 + r.l2), official: usd(r.l3) });
+      if (r.l3 != null && r.l4 != null && r.l5 != null) checks.push({ who, what: `${per}: line 3 - line 4 = line 5`, ours: usd(r.l3 - r.l4), official: usd(r.l5) });
+      if (r.A) {
+        if (r.A.itemized != null) checks.push({ who, what: `${per}: Schedule A itemized rows = stated Total Itemized Receipts`, ours: usd(r.A.items.reduce((s, x) => s + x.amt, 0)), official: usd(r.A.itemized) });
+        if (r.A.total != null) checks.push({ who, what: `${per}: Schedule A total receipts = summary line 2`, ours: usd(r.A.total), official: usd(r.l2) });
+      }
+      if (r.C) {
+        if (r.C.itemized != null) checks.push({ who, what: `${per}: Schedule C itemized rows = stated Total Itemized Expenditures`, ours: usd(r.C.items.reduce((s, x) => s + x.amt, 0)), official: usd(r.C.itemized) });
+        if (r.C.total != null) checks.push({ who, what: `${per}: Schedule C total = summary line 4`, ours: usd(r.C.total), official: usd(r.l4) });
+      }
+      // cash chain: previous consecutive report's line 5 = this report's line 1
+      const seq = byCand.get(r.ckey) || [];
+      const prev = seq.filter(p => p !== r && p.to && nextDay(p.to) === r.from).pop();
+      if (prev) checks.push({ who, what: `${per}: line 1 = line 5 of the report for ${prev.from}..${prev.to}`, ours: usd(prev.l5), official: usd(r.l1) });
+    }
+    filers.push(f);
+  }
+  const sources = [
+    { label: 'Kansas Public Disclosure Commission — View Submitted Forms & Reports (cycle index pages)', url: KPDC },
+    ...IDX.map(c => ({ label: `KPDC ${c.label} (${{ 7: 'House', 6: 'Senate', 0: 'Statewide' }[c.office]})`, url: c.url })),
+    { label: 'Kansas Secretary of State — Campaign Finance Viewer (Candidate Campaign Filings; e-filed reports and Schedule A)', url: VB + 'cfr_examiner_entry.aspx' },
+  ];
+  const out = write(ST, { authority: 'Kansas Public Disclosure Commission; reports filed with the Kansas Secretary of State', cycle: 'KPDC election cycles 2016–2028', sources, filers, checks, notes });
+  const unreadN = reps.filter(r => !r.read).length;
+  console.log('reports', reps.length, 'e-filed', reps.filter(r => !r.paper).length, 'paper', reps.filter(r => r.paper).length, 'paper unread', unreadN,
+    '| filers', filers.length, 'linked', filers.filter(f => f.id).length, 'officeholders', new Set(filers.filter(f => f.id).map(f => f.id)).size,
+    '| contributor rows', filers.reduce((s, f) => s + f.contributors.length, 0), 'payee rows', filers.reduce((s, f) => s + (f.payees || []).length, 0));
+  return out;
+}

@@ -51,10 +51,11 @@ async function areq(url, form, jar) {
     try {
       const r = await fetch(url, { method: form ? 'POST' : 'GET', redirect: 'manual', headers: { ...HDR, Cookie: Object.entries(jar).map(([k, v]) => k + '=' + v).join('; '), ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}) }, body: form ? new URLSearchParams(form).toString() : undefined });
       for (const c of r.headers.getSetCookie()) { const kv = c.split(';')[0]; const j = kv.indexOf('='); jar[kv.slice(0, j)] = kv.slice(j + 1); }
+      if (r.status >= 300 && r.status < 400 && /ErrorPage/i.test(r.headers.get('location'))) { const e = new Error(`server error page for ${url}`); e.errorPage = true; throw e; }
       if (r.status >= 300 && r.status < 400) return areq(new URL(r.headers.get('location'), url).href, null, jar);
       if (r.status !== 200) throw new Error(`HTTP ${r.status} ${url}`);
       return { url, type: r.headers.get('content-type') || '', disp: r.headers.get('content-disposition') || '', buf: Buffer.from(await r.arrayBuffer()) };
-    } catch (e) { if (i >= 3) throw e; await new Promise(r => setTimeout(r, 3000 * (i + 1))); }
+    } catch (e) { if (e.errorPage || i >= 3) throw e; await new Promise(r => setTimeout(r, 3000 * (i + 1))); }
   }
 }
 const fields = html => { const f = {}; for (const m of html.matchAll(/<input[^>]*>/g)) { const n = /name="([^"]+)"/.exec(m[0]), v = /value="([^"]*)"/.exec(m[0]), t = /type="([^"]+)"/.exec(m[0]); if (n && (!t || !/button|submit|checkbox|radio|image/.test(t[1]))) f[n[1]] = v ? ent(v[1]) : ''; } return f; };
@@ -185,7 +186,8 @@ async function main() {
       if (!d) { noStmt++; continue; }
       const { r, c, use, s } = d;
       const T = s.totals, small = T['Total of all contributions received of $200 or less'], big = T['Total of all contributions received greater than $200'];
-      if (small == null || big == null) throw new Error(`statement ${use.did}: no contribution totals`);
+      // older statements state only the total over $200 (no total of smaller ones, no expenditures)
+      if (big == null) throw new Error(`statement ${use.did}: no total of contributions over $200`);
       const items = (s.sections.CONTRIBUTIONS || []).map(x => ({ name: x.Name, amt: cents(x.Amount), date: x.TransactionDate, where: [x.AddressCity, x.AddressStateID].map(v => String(v || '').trim()).filter(Boolean).join(', '), emp: [x.EmployerName, x.Occupation].map(v => String(v || '').trim()).filter(Boolean).join(' / '), kind: kindOf(x.NameType) }));
       if (!r.cand) r.cand = r.committee;
       const [last, first = ''] = norm(r.cand).split(',').map(v => v.trim());
@@ -197,13 +199,15 @@ async function main() {
       checks.push({ who, what: `${tag}: itemized contributions dated in ${y}`, ours: items.filter(x => new RegExp(`/${y}$`).test(x.date)).length, official: items.length });
       const ye = use.dtid === 4;
       const cats = ['Advertising Expenditure', 'Campaign Loan Repay Expenditure', 'Operations Expenditure', 'Travel Expenditure', 'Miscellaneous Expenditure'];
-      if (ye && cats.some(k => T[k] == null)) throw new Error(`statement ${use.did}: missing expenditure categories`);
+      const hasCats = cats.every(k => T[k] != null);
+      if (cats.some(k => T[k] != null) && !hasCats) throw new Error(`statement ${use.did}: some expenditure categories missing`);
+      const endCash = T['* Cash on hand in fund at end of reporting period'];
       const kinds = { individual: 0, committee: 0, party: 0, self: 0, other: 0 }; for (const x of items) kinds[x.kind] += x.amt;
       const contributors = table(items);
       filers.push({
         name: r.cand, office: r.office, district: /^State (Rep|Sen)/.test(r.office) ? String(+r.district) : (r.district && r.district !== 'Statewide' ? r.district : null), party: c.party, committee: r.committee || null, id: p ? p.id : null,
         cycle: String(y), from: `${y}-01-01`, to: null, statement: `${kind}${use.title === 'Amended' ? ' (amended)' : ''}`,
-        raised: $(small + big), spent: ye ? $(sum(cats, k => T[k])) : null, cash: null,
+        raised: small != null ? $(small + big) : null, over200: $(big), spent: ye && hasCats ? $(sum(cats, k => T[k])) : null, cash: endCash != null ? $(endCash) : null,
         top: contributors.slice(0, 10).map(x => [x[0], x[1]]), contributors, payees: null,
         kinds: Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, $(v)])),
         src: { url: s.url, label: `ND SOS Campaign Finance Archive: ${r.committee || r.cand}, ${y} ${kind} statement (committee ${r.cid})` },
@@ -266,7 +270,7 @@ async function main() {
     }
   }
   if (noCfrs) notes.push(`${noCfrs} CFRS candidate committees have no 2025 Year-End or 2026 Campaign Financial Statement on file.`);
-  notes.push('2016-2024 archive statements itemize contributions over $200 only and report expenditures as category totals (no itemized payees, no balance); CFRS statements from 2025 on itemize expenditures.');
+  notes.push('2016-2024 archive statements itemize contributions over $200 only and itemize no expenditures. Depending on the statement form, they state the total of contributions over $200 (over200), the total of contributions of $200 or less (raised = both), expenditures by category (spent), and the cash on hand at the end of the period (cash); a figure the statement does not state is left empty. CFRS statements from 2025 on itemize expenditures.');
   notes.push('Statements filed before a Year-End statement report contributions only; spent is shown for Year-End statements.');
   const linked = new Set(filers.filter(f => f.id).map(f => f.id));
   const un = roster.filter(p => !linked.has(p.id)).map(p => `${p.name} (${p.office} ${p.district || ''})`.trim());

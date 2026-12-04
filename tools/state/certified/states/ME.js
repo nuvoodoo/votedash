@@ -256,7 +256,7 @@ const FILES = [
   [2025, 'November 4, 2025 Referendum Election', 'I/Nov25%20Statewide%20REF%20Tabulation.xlsx', 'State Referendum', { kind: 'ref' }],
   [2025, 'November 4, 2025 Referendum Election', 'I/Nov25%20SOM%20REF%20Tabulation.xlsx', 'Somerset County Referendum', { kind: 'ref', jur: 'Somerset County' }],
   [2025, 'November 4, 2025 Referendum Election', 'I/Nov25%20WAS%20Bond%20Tabulation.xlsx', 'Washington County Referendum', { kind: 'ref', jur: 'Washington County' }],
-  [2025, 'February 25, 2025 Special Election State Representative District 24', 'I/SR%2024%20Results.xlsx', 'SE24 February 25, 2025 Results', { sp: true }],
+  [2025, 'February 25, 2025 Special Election State Representative District 24', 'I/SR%2024%20Results.xlsx', 'SE24 February 25, 2025 Results', { sp: true, office: 'State Representative District 24' }],
   // ---- 2026
   [2026, E26G, 'I/US%20Senate%20-%20FINAL.xlsx', 'U.S. Senate (FINAL)'],
   [2026, E26G, 'I/Rep%20to%20Congress%20District%201%20-%20FINAL.xlsx', 'Representative to Congress, District 1 (FINAL)'],
@@ -273,7 +273,7 @@ const FILES = [
   [2026, E26G, 'I/Aroostook%20County%20Charter%20Commission%20-%20FINAL.xlsx', 'Aroostook County Charter Commission (FINAL)'],
   [2026, E26G, 'I/Knox%20County%20Budget%20Committee%20-%20FINAL.xlsx', 'Knox County Budget Committee (FINAL)'],
   [2026, E26G, 'I/Nov26%20CG2%20RCV%20Summary%20Report%2020261112_0.csv', 'Representative to Congress, District 2 - CG2 RCV Summary Report', { kind: 'rcvcsv' }],
-  [2026, E26G, 'I/Rep%20to%20Congress%20District%202.xlsx', 'Representative to Congress, District 2 - CG2 First Choice Votes', { kind: 'check' }],
+  [2026, E26G, 'I/Rep%20to%20Congress%20District%202.xlsx', 'Representative to Congress, District 2 - CG2 First Choice Votes', { kind: 'check', sheets: ['Final'] }],
   [2026, E26G, 'I/Representative%20to%20Congress%20District%202.xlsx', 'Representative to Congress District 2 (listed with the Cast Vote Records)', { kind: 'check', sheets: ['Final'] }],
   [2026, E26R, 'I/Franklin%20County%20Referendum_0.xlsx', 'Franklin County Referendum - Tabulation of Votes', { kind: 'ref', jur: 'Franklin County' }],
   [2026, E26R, 'I/Penobscot%20County%20Referendum_0.xlsx', 'Penobscot County Referendum - Tabulation of Votes', { kind: 'ref', jur: 'Penobscot County' }],
@@ -312,18 +312,20 @@ const FILES = [
   [2026, E26P, 'I/District%20Attorney%20Rep%20-%20FINAL.xlsx', 'District Attorney - Republican (FINAL)', { p: R }],
   [2026, E26P, 'I/County%20Commissioner%20DEM%20-%20FINAL.xlsx', 'County Commissioner - Democratic (FINAL)', { p: D }],
   [2026, E26P, 'I/County%20Commissioner%20REP%20-%20FINAL.xlsx', 'County Commissioner - Republican (FINAL)', { p: R }],
-  [2026, 'June 9, 2026 SR 29 Special Election', 'I/SR%2029%20Results.xlsx', 'SR 29 Special Election Results', { sp: true }],
+  // 'SR' = State Representative: the Bureau's own usage, e.g. 'SR 27 Results' listed as 'Special Election - State Representative, District 27'
+  [2026, 'June 9, 2026 SR 29 Special Election', 'I/SR%2029%20Results.xlsx', 'SR 29 Special Election Results', { sp: true, office: 'State Representative District 29' }],
   // a PDF of a table (image-like text layer): read from the rendered page and transcribed to RAW/ME/transcribed/
-  [2026, 'February 24, 2026 SR 94 Special Election', 'I/SR%2094%20Results.pdf', 'SR 94 Special Election Results', { sp: true, kind: 'pdftable', csv: '2026-SR 94 Results.csv' }],
+  [2026, 'February 24, 2026 SR 94 Special Election', 'I/SR%2094%20Results.pdf', 'SR 94 Special Election Results', { sp: true, kind: 'pdftable', csv: '2026-SR 94 Results.csv', office: 'Representative to the Legislature District 94' }],
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
 const s = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
 const isNum = v => typeof v === 'number' || /^-?\d[\d,]*$/.test(s(v));
 const PARTY = /democrat|republican|green|libertarian|independent|unenrolled|unenrolld|conservative|alliance|party|non-?partisan|^ind\.?$|^dem$|^rep$/i;
-const LABEL = /^(DIST(RICT)?|DIS|DST|CG|AREA|CTY|COUNTY|CITY|TOWN|MUNI(CIPALITY)?|TYP|W-P)$/i;
-const ROLEOF = { DIST: 'dist', DISTRICT: 'dist', DIS: 'dist', DST: 'dist', CG: 'dist', AREA: 'area', CTY: 'cty', COUNTY: 'cty', CITY: 'cty', TOWN: 'town', MUNI: 'town', MUNICIPALITY: 'town', TYP: 'x', 'W-P': 'prec' };
+const LABEL = /^(DIST(RICT)?|DIS|DST|CG|AREA|CTY|COUNTY|CITY|TOWN|MUNI\w*|TYP|W-P|OFFICE|WARD-PRECINCT)$/i;
+const ROLEOF = { DIST: 'dist', DISTRICT: 'dist', DIS: 'dist', DST: 'dist', CG: 'dist', AREA: 'area', CTY: 'cty', COUNTY: 'cty', CITY: 'cty', TOWN: 'town', MUNI: 'town', MUNICIPALITY: 'town', TYP: 'x', 'W-P': 'prec', OFFICE: 'x', 'WARD-PRECINCT': 'prec' };
 const digits = t => { const m = /(\d+)/.exec(t || ''); return m ? String(+m[1]) : null; };
+const cgOf = t => { const m = /\bCG ?(\d)\b/i.exec(t || ''); return m ? m[1] : null; };
 
 // office, o and how contests split (level) from the file's label
 function officeOf(label, opts) {
@@ -355,11 +357,13 @@ function blocksOf(rows, where) {
     const cells = r.map(s);
     if (!cells.some(Boolean)) continue;
     const nums = cells.map((v, i) => (isNum(r[i]) ? i : -1)).filter(i => i > 0);
+    const filled = cells.filter(Boolean);
+    if (!nums.length && filled.length === 1 && /^\*|^note/i.test(filled[0])) { footnotes.push(where + ': ' + filled[0]); continue; }   // the file's own footnote
     if (!nums.length) { if (cur) { prev = cur; cur = null; } hdr.push(cells); continue; }
     if (!cur) { cur = makeBlock(hdr.length ? hdr : null, prev, where); blocks.push(cur); hdr = []; }
     const labs = cells.slice(0, cur.c0);
     if (labs.some(x => x === '%')) continue;                                   // percentage rows
-    const tot = !labs.some(Boolean) || labs.some(x => /total/i.test(x));
+    const tot = !labs.some(Boolean) || labs.some(x => /tot+al/i.test(x));       // one file spells it "Tottal"
     cur.recs.push({ t: tot ? 'total' : 'data', cells, raw: r });
   }
   return blocks;
@@ -371,19 +375,20 @@ function makeBlock(hdr, prev, where) {
   let c0 = -1; const lab = [];
   for (let c = 0; c < width; c++) {
     const t = texts(c), l = t.find(x => LABEL.test(x)), other = t.filter(x => !LABEL.test(x));
-    if (c0 < 0 && other.length && !(c === 0 && /^question|^q\d/i.test(other[0]) === false && false)) { c0 = c; break; }
+    if (other.length && !l) { c0 = c; break; }                // a column headed DIST / CTY / TOWN ... is a label column
     lab.push(l ? ROLEOF[l.toUpperCase().replace(/^MUNI.*/, 'MUNI')] || 'x' : null);
   }
   if (c0 < 0) throw new Error(where + ': no vote columns in header ' + JSON.stringify(hdr));
   // unnamed label columns: inferred from how many there are
   if (lab.every(x => !x)) { const k = lab.length; const inf = { 1: ['town'], 2: ['cty', 'town'], 3: ['dist', 'cty', 'town'], 4: ['dist', 'area', 'cty', 'town'] }[k]; if (!inf) throw new Error(where + ': ' + k + ' unnamed label columns'); inf.forEach((x, i) => (lab[i] = x)); }
-  const cols = [];
+  const cols = []; let q = null;
   for (let c = c0; c < width; c++) {
     const t = texts(c); if (!t.length) continue;
-    if (t.some(x => /^blanks?\b/i.test(x))) cols.push({ c, role: 'blank', name: 'BLANK' });
+    const qt = t.find(x => /^(question|q\d)/i.test(x)); if (qt) q = qt;            // a ballot question spans YES/NO/BLANK
+    if (t.some(x => /^blanks?\b/i.test(x))) cols.push({ c, role: 'blank', name: 'BLANK', q: t.some(x => /^(TBC|TOTAL)/i.test(x)) ? null : q });
     else if (t.some(x => /^(TBC|TOTAL VOTES CAST|TOTAL BALLOTS CAST|TBC by Town)$/i.test(x))) cols.push({ c, role: 'total', name: t.find(x => /^(TBC|TOTAL)/i.test(x)) });
     else if (t.some(x => /^others?\b/i.test(x))) cols.push({ c, role: 'writein', name: 'Others' });
-    else if (t.some(x => /^(YES|NO)$/i.test(x))) cols.push({ c, role: 'cand', name: t.find(x => /^(YES|NO)$/i.test(x)).toUpperCase(), q: t.find(x => !/^(YES|NO)$/i.test(x)) || null });
+    else if (t.some(x => /^(YES|NO)$/i.test(x))) cols.push({ c, role: 'cand', name: t.find(x => /^(YES|NO)$/i.test(x)).toUpperCase(), q });
     else cols.push({ c, role: 'cand', name: t[0], party: t.slice(1).find(x => PARTY.test(x)) || '' });
   }
   return { c0, lab, cols, recs: [] };
@@ -394,6 +399,8 @@ const b = builder(st), checks = [], sources = {}, notes = [];
 const rcvRound1 = new Map();        // contest key -> { cand: Map(name -> votes), w, label } from RCV reports
 const firstChoice = [];             // municipal first-choice sums to compare with the RCV reports
 const countyName = {};              // county code -> name, read from the files' own "<Name> County Totals" rows
+const footnotes = [];               // footnotes printed inside the workbooks
+const uocavaRows = [];              // "UOCAVA Totals" rows read as the UOCAVA vote (no UOCAVA rows above them)
 const chk = (what, ours, official) => checks.push({ what, ours, official });
 const ckey = (y, el, office, d, p) => [y, el, office, d, p].join('|');
 
@@ -401,8 +408,10 @@ function importSheet(y, el, label, opts, src, sheetName, rows, sink) {
   const { o, office, level } = officeOf(label, opts);
   const where = `${y} ${label}${sheetName ? ' [' + sheetName + ']' : ''}`;
   const blocks = blocksOf(rows, where);
-  const fixedD = level === 'cd' ? (digits(/District\s*\d/i.test(label) ? label : '') || digits(sheetName)) : level === 'leg' ? digits(label.replace(/\d{4}/g, '')) : null;
+  const lbl = opts.office || label;
+  const fixedD = level === 'cd' ? (digits(/District\s*\d/i.test(lbl) ? lbl : '') || digits(sheetName)) : level === 'leg' ? digits(lbl.replace(/\d{4}/g, '')) : null;
   const cum = new Map();                 // contest -> column name -> sum (across blocks)
+  const seen = [];                       // every data row: contest, district, county, values
   let lastKey = null, lastGeo = null;
   const out = [];
   for (const blk of blocks) {
@@ -415,16 +424,21 @@ function importSheet(y, el, label, opts, src, sheetName, rows, sink) {
     const keyOf = g => {
       let d = null, jur = null;
       if (level === 'leg' || level === 'cd' || level === 'da') d = g.dist ? digits(g.dist) || g.dist : fixedD;
-      if (level === 'county' || (level === 'ref' && !opts.jur && sheetName && sheetName.length === 3 && sheetName !== 'DEM' && sheetName !== 'REP')) { jur = g.cty || (lastGeo && lastGeo.jur) || null; d = [g.dist, g.area].filter(Boolean).join(' ') || null; }
+      if (level === 'county') { jur = g.cty || (lastGeo && lastGeo.jur) || null; d = [g.dist, g.area].filter(Boolean).join(' ') || null; }
       if (level === 'county' && !jur) jur = /^(\w+) County/i.exec(label) ? /^(\w+) County/i.exec(label)[1] + ' County' : null;
       return { d, jur };
     };
     const recs = blk.recs;
     for (let i = 0; i < recs.length; i++) {
-      const { t, cells } = recs[i];
+      const { cells } = recs[i]; let t = recs[i].t;
       const vals = blk.cols.map(x => (cells[x.c] === '' ? null : num(cells[x.c])));
+      const lab = blk.lab.map((r, j) => cells[j]).filter(Boolean).join(' ');
+      if (t === 'total' && vals.some(v => v != null && !Number.isInteger(v))) continue;      // an unlabelled percentage row
+      // a "UOCAVA Totals" row with no UOCAVA rows above it is the UOCAVA vote itself
+      const uoData = t === 'total' && /uocava/i.test(lab) && !/grand|statewide|state total|includes/i.test(lab) && !part.size;
+      if (uoData) { t = 'data'; uocavaRows.push(`${where}: ${lab}`); }
       if (t === 'data') {
-        const g = geo(cells);
+        const g = uoData ? { town: 'UOCAVA', dist: cgOf(lab) } : geo(cells);
         let { d, jur } = keyOf(g);
         if (/UOCAVA/i.test(g.town || cells.join(' ')) || (!g.town && !g.cty)) { if (lastGeo) { if (!jur) jur = lastGeo.jur; if (d == null && level !== 'state' && level !== 'ref') d = lastGeo.d; } }
         if ((level === 'leg' || level === 'cd') && d == null) throw new Error(where + ': no district for ' + JSON.stringify(cells));
@@ -432,11 +446,13 @@ function importSheet(y, el, label, opts, src, sheetName, rows, sink) {
         lastGeo = { d, jur };
         const k = [d, jur].join('|'); lastKey = k;
         if (!cum.has(k)) cum.set(k, new Map());
+        const rowm = new Map(); seen.push({ k, dist: digits(g.dist) || cgOf(lab), cty: g.cty || null, m: rowm });
         blk.cols.forEach((x, j) => {
           const v = vals[j] == null ? 0 : vals[j];
           if (!(v >= 0)) throw new Error(`${where}: bad cell '${cells[x.c]}' in ${JSON.stringify(cells)}`);
           const key = (x.q || '') + '|' + x.name + '|' + x.role;
           part.set(key, (part.get(key) || 0) + v); cum.get(k).set(key, (cum.get(k).get(key) || 0) + v);
+          rowm.set(key, v);
           if (x.role === 'cand' || x.role === 'writein') {
             const dd = level === 'ref' ? x.q : d;
             out.push({ d: dd, jur: opts.jur || jur, name: x.name, party: x.party, votes: v, writein: x.role === 'writein' });
@@ -447,13 +463,22 @@ function importSheet(y, el, label, opts, src, sheetName, rows, sink) {
         continue;
       }
       // a stated total row
-      const lab = blk.lab.map((r, j) => cells[j]).filter(Boolean).join(' ');
       const next = recs.slice(i + 1).find(x => x.t === 'total' || x.t === 'data');
-      const county = /county|\bcty\b|^[A-Z]{3} total|uocava/i.test(lab) && !/statewide|state total/i.test(lab);
-      const grand = !county && (/grand|state|district|dist\.|\bcg ?\d|final|--/i.test(lab) || !next);
       const m = /^(\w+) County Totals?:?$/i.exec(lab);
       if (m && lastGeo && lastGeo.jur && /^[A-Z]{3}$/.test(lastGeo.jur)) countyName[lastGeo.jur] = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase() + ' County';
-      const ref = grand ? cum.get(lastKey) : part;
+      // what the stated total covers: rows since the last total, one congressional district, one county (recap
+      // rows after the detail), or the whole contest
+      const sumOf = f => { const a = new Map(); for (const r of seen) if (r.k === lastKey && f(r)) for (const [kk, v] of r.m) a.set(kk, (a.get(kk) || 0) + v); return a; };
+      const cgN = /\b(?:cg|district|dist\.?)\s*(\d)\b/i.exec(lab), ctyCode = blk.lab.map((r, j) => (r === 'cty' ? cells[j] : '')).find(x => /^[A-Z]{3}$/.test(x));
+      let ref;
+      const distCode = digits(blk.lab.map((r, j) => (r === 'dist' ? cells[j] : '')).find(Boolean));
+      if (/grand|statewide|state total/i.test(lab)) ref = cum.get(lastKey);
+      else if (/uocava/i.test(lab)) ref = part;
+      else if (/county|\bcty\b|^[A-Z]{3} total/i.test(lab)) ref = !part.size && ctyCode ? sumOf(r => r.cty === ctyCode && (!distCode || r.dist === distCode)) : part;
+      else if (cgN && (level === 'state' || level === 'ref')) ref = sumOf(r => r.dist === cgN[1]);
+      else if (cgN) ref = cum.get(lastKey);
+      else if (/final|--/.test(lab) || !next) ref = cum.get(lastKey);
+      else ref = part;
       if (!ref) throw new Error(where + ': total row before data ' + JSON.stringify(cells));
       const ctx = level === 'ref' ? '' : lastGeo && (lastGeo.d || lastGeo.jur) ? ` ${[lastGeo.jur, lastGeo.d ? 'district ' + lastGeo.d : ''].filter(Boolean).join(' ')}` : '';
       const desc = `${y} ${el} ${label}${sheetName && blocks.length && !/^Sheet/.test(sheetName) ? ' [' + sheetName + ']' : ''}${ctx} ${lab || 'total row'}`;
@@ -467,7 +492,7 @@ function importSheet(y, el, label, opts, src, sheetName, rows, sink) {
       // ballots: candidates + Others + BLANK against the stated ballots-cast total (single-seat contests / each question)
       const T = [...tbc.values()][0];
       if (tbc.size) for (const [q, v] of votesSum) chk(`${desc}: ${q ? q + ' ' : ''}votes + BLANK (sum of rows) vs stated ${[...tbc.keys()][0]}`, v, T);
-      if (grand) { part = new Map(); } else part = new Map();
+      part = new Map();
     }
   }
   return { o, office, level, out };
@@ -490,7 +515,7 @@ function importFile([y, el, p, label, opts = {}]) {
     const rows = csv(text(t)).filter(r => r.some(Boolean));
     const hdr = rows[0].slice(2).map(h => h.split('|'));
     const { o, office } = officeOf(label, opts);
-    const d = digits(label.replace(/\d{4}/g, '').replace(/^SR\s*/, ''));
+    const d = digits((opts.office || label).replace(/\d{4}/g, ''));
     const sums = hdr.map(() => 0);
     for (const r of rows.slice(1)) {
       const v = r.slice(2).map(num);
@@ -519,7 +544,7 @@ function importFile([y, el, p, label, opts = {}]) {
     // stated CG and statewide totals on the summary sheet, against the CG column of the detail sheet
     const det = blocksOf(wb[opts.sheets[0]], label);
     const byCg = new Map(); let cols = null;
-    for (const blk of det) { cols = blk.cols; for (const rec of blk.recs) if (rec.t === 'data') { const cg = digits(rec.cells[blk.lab.indexOf('dist')]) || 'UOCAVA'; const a = byCg.get(cg) || blk.cols.map(() => 0); blk.cols.forEach((x, j) => (a[j] += num(rec.cells[x.c]) || 0)); byCg.set(cg, a); } }
+    for (const blk of det) { cols = blk.cols; for (const rec of blk.recs) if (rec.t === 'data') { const cg = digits(rec.cells[blk.lab.indexOf('dist')]) || cgOf(rec.cells.slice(0, blk.c0).join(' ')) || 'UOCAVA'; const a = byCg.get(cg) || blk.cols.map(() => 0); blk.cols.forEach((x, j) => (a[j] += num(rec.cells[x.c]) || 0)); byCg.set(cg, a); } }
     for (const blk of blocksOf(wb[opts.summary], label + ' summary')) for (const rec of blk.recs) {
       const lab = rec.cells.slice(0, blk.c0).filter(Boolean).join(' ') || rec.cells.find(Boolean);
       const cg = /CG ?(\d)/i.exec(lab);
@@ -532,7 +557,7 @@ function importFile([y, el, p, label, opts = {}]) {
 // RCV summary reports: round 1 = first choices (imported); the remaining rounds go in a note
 function importRcv(y, el, label, opts, f, src, st8, primary) {
   const { o, office, level } = officeOf(label, opts);
-  const d = level === 'state' ? null : digits(label.replace(/\d{4}|\d+\/\d+\/\d+/g, '').replace(/^.*?(District|SS|SR|Senate|House)\s*/i, ''));
+  const d = level === 'state' ? null : digits((opts.office || label).replace(/\d+\/\d+\/\d+|\d{4}/g, '').replace(/^.*?(District|Senate|House)\s*/i, ''));
   let rounds = [], cands = [], other = {};   // cands: [{ name, v: [round votes] }], other: { label: [round values] }
   let doc = decodeURIComponent(f.split(/[\\/]/).pop());
   if (opts.kind === 'rcv') {
@@ -550,7 +575,7 @@ function importRcv(y, el, label, opts, f, src, st8, primary) {
     const hi = lines.findIndex(x => /^Candidate Names/.test(x));
     for (const x of lines.slice(hi + 1)) {
       if (/^Generated/.test(x)) break;
-      const m = /^(.*?)\s{2,}(.*)$/.exec(x); if (!m || /^Ballot Exhausted$/.test(x)) continue;
+      const m = /^(.*?)\s{2,}(.*)$/.exec(x); if (!m || /^Ballot Exhausted$/.test(m[1].trim())) continue;
       const nums = m[2].split(/\s+/).filter(t => /^-?\d+$/.test(t)).map(Number);
       const name = m[1].trim();
       // candidate rows: votes, percent, transfer, votes, percent, transfer; other rows: votes, transfer, votes
@@ -617,6 +642,8 @@ for (const fc of firstChoice) {
 }
 
 notes.push({ y: 2018, text: 'June 12, 2018 Democratic primary, Representative to the Legislature District 42: the workbook staterepd.xlsx has two sheets. Sheet "Sheet1" lists Collings, Benjamin T. 547, Fournier, April D. 150, BLANK 739, Total Ballots Cast 1436; sheet "NO FOURNIER" lists Collings, Benjamin T. 547, BLANK 889, Total Ballots Cast 1436. The "NO FOURNIER" sheet (the later copy, which also carries a Total row for every district) is imported.' });
+
+for (const f of new Set(footnotes)) notes.push({ y: +f.slice(0, 4), text: 'Footnote printed in the workbook (' + f.slice(5) + ')' });
 
 const contests = b.contests().map(c => (c.jur && countyName[c.jur] ? { ...c, jur: countyName[c.jur] } : c))
   .map(c => (c.c.length === 1 && c.c[0][0] === 'NONE' && c.c[0][2] === 0 ? { ...c, c: [] } : c));

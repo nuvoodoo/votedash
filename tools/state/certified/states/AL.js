@@ -87,7 +87,7 @@ const override = new Map(); // contest key -> { cand name -> canvass votes, w } 
 for (const [y, cfg] of Object.entries(Y)) {
   const yr = +y, el = `${y} General Election`;
   const zipUrl = SOS + cfg.zip[0], src = { url: zipUrl, label: `Alabama Secretary of State, ${y} General Election Results - Precinct Level` };
-  sources[y] = [{ label: 'Alabama Secretary of State, Election Data', url: DATA_PAGE }, { label: src.label, url: zipUrl }, { label: `Alabama State Canvassing Board, ${cfg.label}`, url: SOS + cfg.pdf[0] }];
+  sources[y] = [{ label: 'Alabama Secretary of State, Election Data', url: DATA_PAGE }, { label: src.label, url: zipUrl }, { label: `Alabama State Canvassing Board, ${cfg.label}${cfg.scan ? ' (scan, transcribed)' : ''}`, url: SOS + cfg.pdf[0] }];
   const files = unzip(get(st, zipUrl, cfg.zip[1])).filter(f => /\.xlsx?$/i.test(f));
   if (files.length !== 67) throw new Error(`${y}: expected 67 county files, got ${files.length}`);
   const addRow = (k, r, f) => {
@@ -134,12 +134,16 @@ for (const [y, cfg] of Object.entries(Y)) {
   // a few counties print the presidential ticket ("DONALD J. TRUMP MICHAEL R. PENC", cut off at the column width) where
   // the rest print the presidential candidate alone: the same candidate, counted under the shorter name
   const pres = new Set(recs.filter(r => /^PRESIDENT AND VICE/.test(r.k.office) && !r.writein).map(r => r.name));
+  // counties also space initials differently ("J.T." / "J. T."): one candidate, shown under the spelling with the most votes
+  const sp = n => n.replace(/\.\s+(?=[A-Z]\.)/g, '.'), form = new Map();
+  for (const r of recs) if (!r.writein) { const k = keyOf(yr, r.k) + '|' + sp(r.name), m = form.get(k) || new Map(); m.set(r.name, (m.get(r.name) || 0) + r.votes); form.set(k, m); }
   for (const r of recs) {
+    if (!r.writein) r.name = [...form.get(keyOf(yr, r.k) + '|' + sp(r.name))].sort((a, b2) => b2[1] - a[1])[0][0];
     if (/^PRESIDENT AND VICE/.test(r.k.office)) { const s = [...pres].filter(n => r.name.startsWith(n + ' ')).sort((a, b2) => a.length - b2.length)[0]; if (s) r.name = s; }
     b.add({ y: yr, el, o: r.k.o, office: r.k.office, d: r.k.d, jur: r.k.jur, name: r.name, party: r.party, votes: r.votes, writein: r.writein, src });
     if (r.writein) r.c.w += r.votes; else r.c.cands.set(r.name, (r.c.cands.get(r.name) || 0) + r.votes);
   }
-  if (cfg.scan) continue; // the 2026 canvass has no text layer: checked from the transcription below
+  if (cfg.scan) { scanChecks(yr, cfg, src); continue; } // the 2026 canvass has no text layer: checked from the transcription
 
   // ---- certified canvass: each page has one heading row of "Name (P)" columns, every contest's columns ending in
   // "Write-In", and the contest totals as the first all-number row (or the row labeled "Total") after it.
@@ -277,6 +281,56 @@ for (const [y, cfg] of Object.entries(Y)) {
   // contests of the kinds the canvass covers that were not found in it (listed for the maintainer, not a check)
   for (const c of yours) if (!used.has(c) && Object.values(POOL).some(f => f(c))) unmatched.push(`${y} not in canvass: ${labelOf(c)}`);
 }
+// ---- 2026: the State Canvassing Board's certification is a scanned image with no text layer. Its Total rows were read from
+// the page images into transcribed/2026-general-canvass-totals.csv (PDF page and the canvass's own page number on each row);
+// the State Senate District 10 county recount sheets were read the same way into transcribed/2026-sd10-county-recounts.csv.
+function scanChecks(yr, cfg, src) {
+  const T = path.join(RAW, st, 'transcribed'), doc = `Alabama State Canvassing Board, ${cfg.label}`;
+  const read = f => csv(fs.readFileSync(path.join(T, f), 'utf8').replace(/^﻿/, '')).filter(r => r.length > 1);
+  const rows = read(`${yr}-general-canvass-totals.csv`).slice(1);
+  const groups = new Map(); for (const r of rows) { if (!groups.has(r[2])) groups.set(r[2], []); groups.get(r[2]).push(r); }
+  const yours = [...ours.values()].filter(c => c.y === yr), used = new Set();
+  const cn = n => clean(n).replace(/\s*\([A-Z]{1,3}\)$/, '');
+  const set = names => names.map(sur).sort().join('|');
+  for (const [head, rs] of groups) {
+    const cands = rs.filter(r => !isWrite(r[3])), q = cands.every(r => /^(Yes|No)$/i.test(r[3])), n = nums(head);
+    const pool = /^Proposed Statewide Amendment/.test(head) ? c => c.o === 'b' && c.office === 'PROPOSED STATEWIDE AMENDMENT' && nums(c.d)[0] === n[0]
+      : /^United States Representative/.test(head) ? c => c.office === 'UNITED STATES REPRESENTATIVE' && +c.d === n[0]
+      : /^State Board Of Education/.test(head) ? c => c.office === 'STATE BOARD OF EDUCATION MEMBER' && +c.d === n[0]
+      : /^State Senator/.test(head) ? c => c.o === 'u' && +c.d === n[0]
+      : /^State Representative/.test(head) ? c => c.o === 'l' && +c.d === n[0]
+      : /^Circuit Court Judge/.test(head) ? c => c.office === 'CIRCUIT COURT JUDGE' && nums(c.d)[0] === n[0] && nums(c.d)[1] === n[1]
+      : /^District Court Judge/.test(head) ? c => c.o === 'c' && c.jur && /DISTRICT (COURT )?JUDGE/.test(c.office)
+      : c => (c.o === 'x' && c.office !== 'STATE BOARD OF EDUCATION MEMBER') || (c.o === 'f' && c.office !== 'UNITED STATES REPRESENTATIVE') || (c.o === 'c' && !c.jur && c.office !== 'CIRCUIT COURT JUDGE');
+    const want = set(cands.map(r => cn(r[3])));
+    const hit = yours.filter(c => !used.has(c) && pool(c) && (q || set([...c.cands.keys()]) === want));
+    if (hit.length !== 1) { unmatched.push(`${yr} scan p${rs[0][0]} ${head}: ${hit.length} matches`); continue; }
+    const c = hit[0], label = labelOf(c), diff = []; used.add(c);
+    let all = 0, tot = 0;
+    for (const r of rs) {
+      const off = +r[4]; tot += off;
+      if (isWrite(r[3])) { checks.push({ what: `${label}: write-ins`, ours: c.w, official: off }); all += c.w; if (c.w !== off) diff.push(['write-ins', c.w, off]); continue; }
+      const nm = q ? r[3].toUpperCase() : [...c.cands.keys()].find(x => sur(x) === sur(cn(r[3]))), v = c.cands.get(nm) || 0; all += v;
+      checks.push({ what: `${label}: ${nm}`, ours: v, official: off }); if (v !== off) diff.push([nm, v, off]);
+    }
+    checks.push({ what: `${label}: total votes`, ours: all, official: tot });
+    if (diff.length) override.set(keyOf(c.y, c), { y: c.y, diff, label, doc, file: src.label });
+  }
+  for (const c of yours) if (!used.has(c) && (['u', 'l', 'b', 'f', 'x'].includes(c.o) && !c.jur || /JUDGE/.test(c.office))) unmatched.push(`${yr} not in scan transcription: ${labelOf(c)}`);
+  notes.push({ y: yr, text: `Read from the scanned ${cfg.label}` });
+
+  // State Senator, District 10 (Cherokee, DeKalb and Etowah counties): the certification left it out "because of an automatic
+  // recount"; each county's recount sheet supersedes the canvass page, and the recount figures ship.
+  const rc = read(`${yr}-sd10-county-recounts.csv`).slice(1), canvFile = path.basename(cfg.pdf[1]);
+  const c = yours.find(c => c.o === 'u' && +c.d === 10); if (!c) throw new Error('no 2026 State Senate District 10');
+  const sum = recount => { const m = new Map(); for (const r of rc) if ((r[0] === canvFile) !== recount) { const k = isWrite(r[3]) ? 'write-ins' : [...c.cands.keys()].find(x => sur(x) === sur(r[3])); if (!k) throw new Error('SD10 recount: no ' + r[3]); m.set(k, (m.get(k) || 0) + +r[4]); } return m; };
+  const canv = sum(false), rec = sum(true), label = labelOf(c), docs = [...new Set(rc.filter(r => r[0] !== canvFile).map(r => r[0]))];
+  for (const [k, v] of rec) checks.push({ what: `${label} (county recounts, Nov 25, ${yr}): ${k}`, ours: k === 'write-ins' ? c.w : c.cands.get(k), official: v });
+  const diff = [...rec].map(([k, v]) => [k, k === 'write-ins' ? c.w : c.cands.get(k), v]).filter(([, m, v]) => m !== v);
+  const f = m => [...m].map(([k, v]) => `${k} ${Number(v).toLocaleString('en-US')}`).join(', ');
+  sources[yr].push(...docs.map(d => ({ label: `${d.replace(/\.pdf$/, '')} (county recount, State Senator, District 10)`, url: SOS + 'election-2026/' + d })));
+  override.set(keyOf(c.y, c), { y: c.y, diff, label, text: `${label}: the State Canvassing Board left this contest out of its certification (${cfg.label}) because of an automatic recount; its canvass page prints ${f(canv)}. The Cherokee, DeKalb and Etowah county recounts of Nov 25, ${yr} (${docs.join(', ')}) give ${f(rec)}. The recount figures are shown.` });
+}
 if (process.env.AL_DEBUG) fs.writeFileSync(process.env.AL_DEBUG, unmatched.join('\n'));
 // Where the county precinct files and the State Canvassing Board's certified canvass give different figures for a contest,
 // the certified canvass (the later and more authoritative document) is what ships; the check comparing the precinct-file
@@ -290,6 +344,6 @@ for (const c of contests) {
     const e = c.c.find(e => e[0] === String(nm).toUpperCase()); if (!e) throw new Error('override: no ' + nm + ' in ' + o.label); e[2] = off;
   }
   c.c.sort((a, b2) => b2[2] - a[2]);
-  notes.push({ y: c.y, text: `${o.label}: the county precinct-level results files (${o.file}) add up to ${o.diff.map(([n, m]) => `${n} ${fmt(m)}`).join(', ')}; the certified canvass (${o.doc}) prints ${o.diff.map(([n, , f]) => `${n} ${fmt(f)}`).join(', ')}. The certified canvass figures are shown.` });
+  notes.push({ y: c.y, text: o.text || `${o.label}: the county precinct-level results files (${o.file}) add up to ${o.diff.map(([n, m]) => `${n} ${fmt(m)}`).join(', ')}; the certified canvass (${o.doc}) prints ${o.diff.map(([n, , f]) => `${n} ${fmt(f)}`).join(', ')}. The certified canvass figures are shown.` });
 }
 write(st, { authority: 'Alabama Secretary of State (results certified by the State Canvassing Board)', sources, contests, checks, notes });

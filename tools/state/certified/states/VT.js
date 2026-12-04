@@ -57,7 +57,7 @@ if (new Set(list.map(r => r.id)).size !== list.length) throw new Error('duplicat
 // database has them.
 const RC = 'https://outside.vermont.gov/dept/sos/Elections_Division/election_info_resources/elections_results_data/';
 const RECOUNTS = { 2018: '2018_general_election_recount_results.xlsx', 2022: '2022_general_election_recount_results.xlsx', 2024: '2024_general_election_recount_results.xlsx', 2026: '2026_general_election_recount_results.pdf' };
-const nm = s => String(s).toUpperCase().replace(/"[^"]*"/g, ' ').replace(/\s+/g, ' ').trim();
+const nm = s => String(s).toUpperCase().replace(/"[^"]*"/g, ' ').replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
 // section title as printed in the recount file -> the database's office / district or county
 function recountContest(t) {
   let m;
@@ -82,6 +82,27 @@ for (const [y, file] of Object.entries(RECOUNTS)) {
   sources[y] = sources[y] || new Map();
   sources[y].set('recount', { label: `Vermont Secretary of State, ${y} General Election Recount Results`, url: RC + file });
 }
+
+// 2020 Governor: the certified Official Report of the Canvassing Committee (United States and Vermont Statewide Offices,
+// General Election, November 3, 2020) differs by one vote from the Elections Database for two lines. The canvass is the
+// certified document, so where it differs its figure ships and a note quotes both.
+const CANVASS_2020 = RC + '2020_general_election_official_report_canvassing_committee_united_states_vermont_statewide_offices.pdf';
+const canvass2020Gov = (() => {
+  const lines = pdf(get(ST, CANVASS_2020)).split(/\r?\n/), m = new Map();
+  const i = lines.findIndex(l => /\bFor GOVERNOR\s*/.test(l)); if (i < 0) throw new Error('2020 canvass: no Governor section');
+  for (const l of lines.slice(i + 1)) { if (/Total votes counted/i.test(l)) break; const x = /^\s+([A-Za-z][A-Za-z .'-]*?)\*?\s{2,}([\d,]+)/.exec(l); if (x) m.set(/^Write-In$/i.test(x[1]) ? 'WRITE-INS' : nm(x[1]), num(x[2])); }
+  return m;
+})();
+// a candidate's figure in the SoS 2020 General Election winner listing (xlsx), a second official document
+const WL2020 = RC + '2020_general_election_winner_listing.xlsx';
+const wl2020 = (() => {
+  const rows = Object.values(xlsx(get(ST, WL2020)))[0], h = rows[0].map(String), c = n => h.indexOf(n);
+  return (office, district, name) => {
+    const r = rows.filter(r => r[c('Office Name')] === office && String(r[c('District')]) === district && nm(r[c('Ballot Name')]) === nm(name));
+    if (r.length !== 1) throw new Error(`2020 winner listing: ${r.length} rows for ${office} ${district} ${name}`);
+    return num(r[0][c('Vote Cast')]);
+  };
+})();
 
 for (const r of list) {
   const y = +r.event.startDate.slice(0, 4);
@@ -132,13 +153,24 @@ for (const r of list) {
     notes.push({ y, text: `${where} was recounted. The Secretary of State's ${y} General Election Recount Results (${RECOUNTS[y]}) supersede the Elections Database's figures${diff.length ? ': ' + diff.join('; ') : ', which they match'}. The recount figures are shown.` });
     if (rc.cand.size !== candCols.length) throw new Error(`${y} recount ${rc.title}: ${rc.cand.size} candidates vs ${candCols.length} in the database`);
   }
+  // lines where the certified 2020 canvass differs from this file: the canvass figure ships, once, in place of the town rows
+  const fixed = new Map();
+  if (y === 2020 && on === 'Governor' && !primary) {
+    const diff = [], fmt = n => n.toLocaleString('en-US');
+    for (const [i, key, label] of [...candCols.map(i => [i, nm(head[i]), head[i]]), [wiC, 'WRITE-INS', 'write-ins']]) {
+      const v = canvass2020Gov.get(key); if (v == null) throw new Error('2020 canvass: no Governor figure for ' + label);
+      if (v !== num(tot[i])) { fixed.set(i, v); diff.push(`${label} ${fmt(num(tot[i]))} in the Elections Database, ${fmt(v)} in the canvass report`); }
+    }
+    for (const [i, v] of fixed) b.add({ ...base, name: i === wiC ? 'Write-Ins' : head[i], party: partyAt(i), votes: v, writein: i === wiC });
+    if (diff.length) notes.push({ y, text: `Governor: the certified Official Report of the Canvassing Committee, United States and Vermont Statewide Offices, General Election, November 3, 2020, differs from the Elections Database: ${diff.join('; ')}. The Secretary of State's 2020 General Election winner listing (2020_general_election_winner_listing.xlsx) gives David Zuckerman ${fmt(wl2020('GOVERNOR', '', 'DAVID ZUCKERMAN'))}. The canvass figures are shown.` });
+  }
   const sums = new Map(); let wsum = 0, tvsum = 0;
   for (const t of towns) {
     for (const i of candCols) {
-      if (!rc) b.add({ ...base, name: head[i], party: partyAt(i), votes: t[i] || 0 });
+      if (!rc && !fixed.has(i)) b.add({ ...base, name: head[i], party: partyAt(i), votes: t[i] || 0 });
       sums.set(i, (sums.get(i) || 0) + num(t[i] || 0));
     }
-    if (wiC >= 0) { b.add({ ...base, name: 'Write-Ins', votes: t[wiC] || 0, writein: true }); wsum += num(t[wiC] || 0); }
+    if (wiC >= 0) { if (!fixed.has(wiC)) b.add({ ...base, name: 'Write-Ins', votes: t[wiC] || 0, writein: true }); wsum += num(t[wiC] || 0); }
     tvsum += num(t[tvC] || 0);
   }
   // a contest with no town rows (none at present) still ships, from its total row
@@ -156,8 +188,65 @@ for (const r of list) {
 
 for (const r of recounts.values()) if (!r.used) throw new Error('recount not matched to a database contest: ' + r.title);
 
-// The SoS 2020 General Election winner listing (a second official document) prints a different count for one candidate.
-notes.push({ y: 2020, text: 'Governor: the Elections Database gives David Zuckerman 99,215 votes; the Secretary of State\'s 2020 General Election winner listing (2020_general_election_winner_listing.xlsx) gives 99,214. The Elections Database figure is shown.' });
-sources[2020].set('winner listing', { label: 'Vermont Secretary of State, 2020 General Election winner listing (xlsx)', url: 'https://sos.vermont.gov/elections/election-info-resources/elections-results-data/' });
+// 2018 Republican primary runoff, Chittenden 9-2 (Sep 10, 2018). Not in the Elections Database; the SoS links the Town of
+// Colchester's signed "Official Results, Vermont Primary Runoff Election, Republican Party" (a scanned PDF) from its Elections
+// Results page. Transcribed into RAW/VT/transcribed/ with its page number; checked against the scan's own Total Votes Cast.
+{
+  const url = RC + '2018_vermont_primary_runoff_election_republican_party_official_results.pdf';
+  get(ST, url); // the scan itself, kept beside the transcription
+  const rows = csv(text(path.join(RAW, ST, 'transcribed', '2018_primary_runoff_republican_chittenden_9-2.csv'))).slice(1).filter(r => r.length > 4);
+  const src = { url, label: 'Town of Colchester, Official Results, Vermont Primary Runoff Election, Republican Party, September 10, 2018, Chittenden 9-2 District (scan, page 1)' };
+  // mag 1: one nomination was at stake; the scan's two candidate counts sum exactly to its Total Votes Cast (303 + 29 = 332),
+  // i.e. one vote per ballot
+  const base = { y: 2018, el: '2018 Sep 10 - Primary Runoff Election', o: 'l', office: 'STATE REPRESENTATIVE', d: rows[0][1], primary: 'Republican', runoff: true, mag: 1, src };
+  let sum = 0, total = null;
+  for (const r of rows) { if (/^Total Votes Cast$/i.test(r[3])) total = num(r[4]); else { b.add({ ...base, name: r[3], party: 'Republican', votes: r[4] }); sum += num(r[4]); } }
+  checks.push({ what: '2018 Sep 10 - Primary Runoff Election Republican: STATE REPRESENTATIVE Chittenden 9-2: total votes cast', ours: sum, official: total });
+  notes.push({ y: 2018, text: 'Read from the scanned Town of Colchester Official Results of the Vermont Primary Runoff Election, Republican Party, September 10, 2018, Chittenden 9-2 District (State Representative).' });
+  sources[2018].set('runoff', { label: src.label, url });
+}
 
-write(ST, { authority: 'Vermont Secretary of State, Elections Division', sources: Object.fromEntries(Object.entries(sources).map(([y, m]) => [y, [...m.values()]])), contests: b.contests(), checks, notes });
+// 2024 General Election: Justices of the Peace and town/city ballot questions. These are not in the Elections Database; the
+// SoS 2024 General Election winner listing (xlsx) has them on its "JPs" and "Muni Questions" sheets, with every candidate /
+// choice and its votes for the town or city. No totals are stated there, so these carry no checks.
+{
+  const url = RC + '2024_general_election_winner_listing.xlsx';
+  const wb = xlsx(get(ST, url));
+  const el = [...events.values()].find(n => /^2024 Nov \d+ - General Election$/.test(n));
+  const label = 'Vermont Secretary of State, 2024 General Election winner listing (xlsx)';
+  const jp = wb.JPs, h = jp[0].map(String);
+  const C = n => { const i = h.indexOf(n); if (i < 0) throw new Error('2024 winner listing JPs: no column ' + n); return i; };
+  const [cOff, cDist, cParty, cVotes, cWin, cName] = ['Office Name', 'District', 'Party Name', 'Vote Cast', 'Winner', 'Ballot Name'].map(C);
+  const rows = jp.slice(1).filter(r => r[cOff]);
+  // seats: the number of candidates the listing marks as winners in the town (JP seats per town are set by population)
+  const seats = new Map(); for (const r of rows) if (r[cWin] === 'Y') seats.set(r[cDist], (seats.get(r[cDist]) || 0) + 1);
+  for (const r of rows) {
+    if (!/^JUSTICE OF THE PEACE$/i.test(r[cOff])) throw new Error('2024 winner listing JPs: unexpected office ' + r[cOff]);
+    b.add({ y: 2024, el, o: 'k', office: 'Justice of the Peace', jur: String(r[cDist]), mag: seats.get(r[cDist]) || 1, name: r[cName], party: r[cParty], votes: r[cVotes], src: { url, label: `${label}, JPs sheet, ${r[cDist]}` } });
+  }
+  const mq = wb['Muni Questions'], mh = mq[0].map(String);
+  const M = n => { const i = mh.indexOf(n); if (i < 0) throw new Error('2024 winner listing Muni Questions: no column ' + n); return i; };
+  const [mDist, mQ, mVotes, mChoice] = ['District', 'Question', 'Vote Cast', 'Prevailing Vote'].map(M);
+  for (const r of mq.slice(1).filter(r => r[mDist])) {
+    // the question as printed (its first line; a few run to several paragraphs of charter text)
+    const q = String(r[mQ]).split(/\r?\n/)[0].replace(/\s+/g, ' ').trim();
+    b.add({ y: 2024, el, o: 'b', office: 'Municipal Question', jur: String(r[mDist]), d: q, name: r[mChoice], votes: r[mVotes], src: { url, label: `${label}, Muni Questions sheet, ${r[mDist]}` } });
+  }
+  sources[2024].set('winner listing', { label, url });
+}
+
+sources[2020].set('canvass', { label: 'Vermont Canvassing Committee, Official Report, United States and Vermont Statewide Offices, General Election, November 3, 2020', url: CANVASS_2020 });
+sources[2020].set('winner listing', { label: 'Vermont Secretary of State, 2020 General Election winner listing (xlsx)', url: WL2020 });
+
+const contests = b.contests();
+// 2020 High Bailiff, Washington County: the 2020 winner listing prints a different count for one candidate than the Elections
+// Database. No certified county-office canvass is published, so the Elections Database figure (town rows, matching its own
+// county total) ships and a note quotes both.
+{
+  const c = contests.find(c => c.y === 2020 && !c.primary && c.office === 'HIGH BAILIFF' && c.jur === 'Washington County');
+  const e = c && c.c.find(x => x[0] === 'ASA SKINDER'); if (!e) throw new Error('2020 High Bailiff Washington County: no Asa Skinder');
+  const w = wl2020('HIGH BAILIFF', 'WASHINGTON', 'ASA SKINDER');
+  if (w !== e[2]) notes.push({ y: 2020, text: `High Bailiff, Washington County: the Elections Database gives Asa Skinder ${e[2].toLocaleString('en-US')} votes; the Secretary of State's 2020 General Election winner listing (2020_general_election_winner_listing.xlsx) gives ${w.toLocaleString('en-US')}. The Elections Database figure is shown.` });
+}
+
+write(ST, { authority: 'Vermont Secretary of State, Elections Division', sources: Object.fromEntries(Object.entries(sources).map(([y, m]) => [y, [...m.values()]])), contests, checks, notes });

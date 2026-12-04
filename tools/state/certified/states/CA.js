@@ -41,6 +41,7 @@ const PRES_PARTY = { Democratic: 'Democratic', Republican: 'Republican', 'Americ
 // some exports carry UTF-8 names read as Latin-1 ("LimÃ³n"): re-decode those
 const fix = s => /[ÃÂ][\u0080-ÿ]/.test(s) ? Buffer.from(s, 'latin1').toString('utf8') : s;
 const nm = s => String(s).replace(/\*/g, '').replace(/\(W\/I\)/gi, '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z]+/g, '');
+const mnorm = s => String(s).toUpperCase().replace(/[^A-Z0-9]+/g, '');
 const cdnName = u => u.replace(/^https?:\/\/[^/]+\//, '').replace(/\/+/g, '_');
 const party = p => { const s = String(p || '').replace(/\(W\/I\)/i, '').trim(); return PARTY[s.toUpperCase()] || s; };
 const ord = n => n + ([, 'st', 'nd', 'rd'][n % 100 >> 3 ^ 1 && n % 10] || 'th');
@@ -80,7 +81,9 @@ function contestOf(name, e) {
 }
 
 // ---- statewide elections: SOV exports ----------------------------------------------------------------------------
-const measureSums = new Map(); // el|measure -> {YES, NO}
+const measureSums = new Map(); // el|measure -> contest
+const measureCounty = new Map(); // el|measure|county -> export figures
+const shifted = new Set();
 for (const [slug, el, primary] of ELECTIONS) {
   const page = `${SOS}statewide-election-results/${slug}/statement-vote`;
   const y = +el.match(/(\d{4})$/)[1], e = { y, el, primary, recall: /Recall/.test(el) };
@@ -120,7 +123,8 @@ for (const [slug, el, primary] of ELECTIONS) {
       const k = /^Shall/.test(mn) ? { y, el, o: 'b', office: 'RECALL OF GOVERNOR', d: mn } : { y, el, o: 'b', office: 'STATE BALLOT MEASURE', d: title ? `${mn} - ${title}` : mn };
       if (String(r[CN]).trim() === 'State Totals') { stat.set(mn, { k, YES: num(r[YES]), NO: num(r[NO]) }); continue; }
       add(k, 'YES', '', r[YES], false, s); add(k, 'NO', '', r[NO], false, s);
-      measureSums.set(`${el}|${nm(mn)}`, k);
+      measureSums.set(`${el}|${mnorm(mn)}`, k);
+      measureCounty.set(`${el}|${mnorm(mn)}|${String(r[CN]).trim()}`, { YES: num(r[YES]), NO: num(r[NO]), file: url.split('/').pop() });
     }
     for (const [, { k, YES: yv, NO: nv }] of stat) { const m = sums.get(ckey(k)); check(k, 'YES (export "State Totals" row)', m.get('YES'), yv); check(k, 'NO (export "State Totals" row)', m.get('NO'), nv); }
   }
@@ -140,9 +144,14 @@ for (const [slug, el, primary] of ELECTIONS) {
       rows[hi].forEach((x, i) => { if (i && cell(rows[hi], i)) cur = cell(rows[hi], i); byCol[i] = cur; });
       rows[yn].forEach((x, i) => {
         const ch = cell(rows[yn], i); if (!/^(Yes|No)$/.test(ch) || !byCol[i]) return;
-        const k = measureSums.get(`${el}|${nm(byCol[i])}`);
+        const k = measureSums.get(`${el}|${mnorm(byCol[i])}`);
         if (!k) { checks.push({ what: `${y} ${el}: ${byCol[i]} in the SOV exports`, ours: null, official: num(tr[i]) }); return; }
         check(k, `${ch.toUpperCase()} (formatted SOV ${file})`, sums.get(ckey(k)).get(ch.toUpperCase()), num(tr[i]));
+        // the two SOV documents disagree on a county: say which, with both figures (the export's figures ship)
+        for (const r of rows) {
+          const c = cell(r, 0), e = measureCounty.get(`${el}|${mnorm(byCol[i])}|${c}`);
+          if (e && typeof r[i] === 'number' && r[i] !== e[ch.toUpperCase()]) notes.push({ y, text: `${el}, ${byCol[i]}, ${c} County, ${ch.toUpperCase()}: the Statement of Vote export ${e.file} gives ${e[ch.toUpperCase()].toLocaleString('en-US')}, the formatted Statement of Vote ${file} gives ${r[i].toLocaleString('en-US')}. The export's figure is used.` });
+        }
       });
       continue;
     }
@@ -165,8 +174,8 @@ for (const [slug, el, primary] of ELECTIONS) {
     }
     const presCd = /pres-(dem|rep)-cd/.exec(file);
     let k = null, names = null, parties = null;
-    for (const r of rows) {
-      const c0 = cell(r, 0); let m;
+    for (let ri = 0; ri < rows.length; ri++) {
+      const r = rows[ri], c0 = cell(r, 0); let m;
       if ((m = c0.match(/^(\d+)(?:st|nd|rd|th) (Congressional|State Senate|Assembly|Board of Equalization) District$/))) {
         const d = m[1];
         if (presCd) k = { y, el, o: 'f', office: 'PRESIDENT (BY CONGRESSIONAL DISTRICT)', d, primary: presCd[1] === 'dem' ? 'Democratic' : 'Republican' };
@@ -186,8 +195,13 @@ for (const [slug, el, primary] of ELECTIONS) {
           if (!n) return;
           let kk = k;
           if (office === 'PRESIDENT' && primary) kk = { ...k, primary: PARTY[(parties[i] || '').replace(/\(W\/I\)/, '').trim()] };
-          const m2 = sums.get(ckey(kk));
-          check(kk, `${n} (formatted SOV ${file})`, m2 && m2.has(nm(n)) ? m2.get(nm(n)) : null, num(r[i]));
+          const m2 = sums.get(ckey(kk)), ours = m2 && m2.has(nm(n)) ? m2.get(nm(n)) : null;
+          check(kk, `${n} (formatted SOV ${file})`, ours, num(r[i]));
+          // a block whose row labels slipped one line: the "Totals" row holds a county's figures, the totals sit below it
+          if (ours !== num(r[i]) && [rows[ri - 1], rows[ri + 1]].some(a => a && num(a[i]) === ours) && !shifted.has(file + label(kk))) {
+            shifted.add(file + label(kk));
+            notes.push({ y, text: `${label(kk)}: in the formatted Statement of Vote ${file} the row labels of the candidate block for ${names.filter(Boolean).join(', ')} are shifted one line: the row labelled "${c0}" does not hold the totals; the totals appear on the adjacent line, where they match the Statement of Vote export. The export's figures are used.` });
+          }
         });
         names = null;
       }
@@ -250,7 +264,8 @@ for (const url of [...canvassFiles].sort()) {
 {
   const y = 2026, el = 'General Election - November 3, 2026';
   const COUNTIES = ['Alameda', 'Alpine', 'Amador', 'Butte', 'Calaveras', 'Colusa', 'Contra Costa', 'Del Norte', 'El Dorado', 'Fresno', 'Glenn', 'Humboldt', 'Imperial', 'Inyo', 'Kern', 'Kings', 'Lake', 'Lassen', 'Los Angeles', 'Madera', 'Marin', 'Mariposa', 'Mendocino', 'Merced', 'Modoc', 'Mono', 'Monterey', 'Napa', 'Nevada', 'Orange', 'Placer', 'Plumas', 'Riverside', 'Sacramento', 'San Benito', 'San Bernardino', 'San Diego', 'San Francisco', 'San Joaquin', 'San Luis Obispo', 'San Mateo', 'Santa Barbara', 'Santa Clara', 'Santa Cruz', 'Shasta', 'Sierra', 'Siskiyou', 'Solano', 'Sonoma', 'Stanislaus', 'Sutter', 'Tehama', 'Trinity', 'Tulare', 'Tuolumne', 'Ventura', 'Yolo', 'Yuba'];
-  const fetch = path => { const f = get(ST, API + path, `api2026_${path.replace(/\//g, '_')}.json`); const t = text(f).trim(); return t ? JSON.parse(t) : null; };
+  // a district with no contest this year answers with an HTTP error
+  const fetch = path => { let f; try { f = get(ST, API + path, `api2026_${path.replace(/\//g, '_')}.json`); } catch { return null; } const t = text(f).trim(); return t ? JSON.parse(t) : null; };
   const race = (path, k) => {
     const j = fetch(path); if (!j || !j.candidates || !j.candidates.length) return null;
     const s = src(y, `California Secretary of State, election results service (unofficial, ${j.ReportingTime}): ${j.raceTitle}`, API + path);

@@ -9,6 +9,9 @@
 // prints statewide candidates' names run together across columns, so the names (only) are taken from the 2020 Grand
 // Totals file, and only after confirming that their concatenation equals the official PDF's header line.
 // Recounts: the 2020 HD 21 and 2022 HD 17 recount certifications supersede the canvass (see recount() below).
+// Every contest of every Grand Totals file is imported (federal, statewide, legislative, judicial incl. retention, ballot
+// measures), and every other election on the SoS results index: primaries, presidential preference primaries and the
+// special elections it lists (OTHER below). The 2026 general election is on enr.sos.mo.gov, behind a Cloudflare challenge.
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { get, local, text, csv, builder, write } = require('../lib');
@@ -26,31 +29,104 @@ const n = s => Number(String(s).replace(/,/g, ''));
 const SP_URL = 'https://www.sos.mo.gov/CMSImages/ElectionResultsStatistics/SpecialElectionNovember8_2016StateSenator-District4.pdf';
 const spDoc = (y, o, d) => y === 2016 && o === 'u' && String(d) === '4' && /State of Missouri - Special - State Senate District 4\b/.test(pdfx(get(st, SP_URL), '-raw').replace(/\s+/g, ' '));
 
-// ---- Grand Totals (-table): "Office (n of n Precincts Reported)", candidate lines "Name  Party  1,234  5.6%" (columns
-// two or more spaces apart), "Total Votes  N". Lines that are not one of these inside a contest are kept in c.bad.
-const PARTIES = ['Republican', 'Democratic', 'Libertarian', 'Green', 'Constitution', 'Independent', 'Write-in', 'Write-In', 'Better'];
-function grandTotals(f) {
+// ---- Grand Totals (-table): "Office (n of n Precincts Reported)" then, per contest, items:
+//   candidate   "Name  Party  1,234  5.6%" (columns two or more spaces apart); a name too long for its cell continues on
+//               the next line ("Hillary Rodham Clinton, Timothy" / "Michael Kaine"), which is joined to it
+//   retention   "Judge Name  Yes Votes  N  %" / "No Votes  N  %" (several judges may share one heading)
+//   measure     "Constitutional Amendment 1  Ballot Issue  Yes: N  Yes: %" / "No: N  No: %"
+//   "Party Total  N" (primaries: closes one party's candidates), "Total Votes  N"
+// A heading too long for its cell continues on the next line ("... Div 24 &" / "29"). Anything else is kept in c.bad.
+const PARTIES = ['Republican', 'Democratic', 'Libertarian', 'Green', 'Constitution', 'Independent', 'Write-in', 'Write-In', 'Better', 'No Party'];
+const FURNITURE = /^(\*Election Result as of .*|Office\/Candidate Name\/Ballot Issue Party Votes % of Votes|Election Results|Official Election (Returns|Results)|Unofficial Election Returns|State of Missouri - .*|As announced by the Board of State Canvassers.*|Page \d+ of \d+)$/;
+function gtParse(f) {
   const L = pdfx(f, '-table').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   const out = []; let cur = null;
   for (const s of L) {
     const w = s.replace(/\s+/g, ' ');
     let m = w.match(/^(.+?) \(\d+ of \d+ Precincts Reported\)$/);
-    if (m) { cur = { office: m[1], cands: [], total: null, bad: '' }; out.push(cur); continue; }
-    if (!cur || cur.total != null) continue;
-    if ((m = w.match(/^Total Votes ([\d,]+)$/))) { cur.total = n(m[1]); continue; }
-    if (/^(\*Election Result as of .*|Office\/Candidate Name\/Ballot Issue Party Votes % of Votes|Election Results|Official Election Returns|State of Missouri - .*|As announced by the Board of State Canvassers.*)$/.test(w)) continue; // page furniture
+    if (m) { cur = { office: m[1], items: [], bad: '' }; out.push(cur); continue; }
+    if (!cur || FURNITURE.test(w)) continue;
+    if (/^Office\/Candidate Name\/Ballot Issue/.test(w)) continue;
+    const last = cur.items[cur.items.length - 1];
+    if ((m = w.match(/^Total Votes ([\d,]+)$/))) { cur.items.push({ t: 'total', votes: n(m[1]) }); continue; }
+    if ((m = w.match(/^Party Total ([\d,]+)$/))) { cur.items.push({ t: 'ptotal', votes: n(m[1]) }); continue; }
+    if ((m = w.match(/ Ballot Issue Yes: ([\d,]+) Yes: [\d.]+%$/))) { cur.items.push({ t: 'yes', votes: n(m[1]) }); continue; }
+    if ((m = w.match(/^No: ([\d,]+) No: [\d.]+%$/))) { cur.items.push({ t: 'no', votes: n(m[1]) }); continue; }
+    // retention No line; the 2016 general prints one without its % sign (Hood, 21st Div 34: "252,827 59.5") and one with
+    // no vote figure at all (Reno, 21st Div 19: "No Votes 40.9%", and no Total Votes line): votes null = not printed
+    if ((m = w.match(/^No Votes ([\d,]+) [\d.]+%?$/))) { cur.items.push({ t: 'rno', votes: n(m[1]) }); continue; }
+    if (/^No Votes [\d.]+%$/.test(w)) { cur.items.push({ t: 'rno', votes: null }); continue; }
     const p = s.split(/\s{2,}/);
     if (p.length >= 3 && /^[\d.]+%$/.test(p[p.length - 1]) && /^[\d,]+$/.test(p[p.length - 2])) {
+      const head = p.slice(0, -2).map(x => x.replace(/\s+/g, ' ')), votes = n(p[p.length - 2]);
+      if (head.length === 1 && head[0] === 'No Votes') { cur.items.push({ t: 'rno', votes }); continue; }
+      if (head.length > 1 && head[head.length - 1] === 'Yes Votes') { cur.items.push({ t: 'ryes', name: head.slice(0, -1).join(' '), votes }); continue; }
       // name (may itself contain wide gaps) then party; the party is the last column before the votes
-      const head = p.slice(0, -2), last = head[head.length - 1];
-      const hasParty = head.length > 1 && PARTIES.includes(last.replace(/\s+/g, ' '));
+      const hasParty = head.length > 1 && PARTIES.includes(head[head.length - 1]);
       if (head.length > 1 && !hasParty) cur.bad += ' [' + s + ']';
-      cur.cands.push({ name: (hasParty ? head.slice(0, -1) : head).join(' ').replace(/\s+/g, ' '), party: hasParty ? last : '', votes: n(p[p.length - 2]) });
+      cur.items.push({ t: 'cand', name: (hasParty ? head.slice(0, -1) : head).join(' '), party: hasParty ? head[head.length - 1] : '', votes });
       continue;
     }
+    if (!cur.items.length && !/\d{3,}|%/.test(w)) { cur.office += ' ' + w; continue; } // heading continued
+    if (last && (last.t === 'cand' || last.t === 'ryes') && !/[\d%]/.test(w)) { last.name += ' ' + w; continue; } // name continued
     cur.bad += ' [' + s + ']';
   }
+  for (const c of out) c.office = c.office.replace(/\s+/g, ' ').trim();
   return out;
+}
+// the legislative / statewide shape used by the general-election checks below: candidates and the one Total Votes
+const grandTotals = f => gtParse(f).map(c => ({ office: c.office, items: c.items, bad: c.bad, cands: c.items.filter(i => i.t === 'cand'), total: (c.items.find(i => i.t === 'total') || {}).votes ?? null }));
+
+// office heading as printed -> o / office / d
+function classify(h) {
+  let m;
+  if (/^(U\.S\. )?President( & Vice President| and Vice President)?$/i.test(h)) return { o: 'f', office: 'U.S. PRESIDENT', d: null };
+  if (/^U\. ?S\. Senator$/i.test(h)) return { o: 'f', office: 'U.S. SENATOR', d: null };
+  if ((m = h.match(/^U\. ?S\. Representative - District (\d+)$/i))) return { o: 'f', office: 'U.S. REPRESENTATIVE', d: m[1] };
+  if ((m = h.match(/^State (Senator|Representative) - District (\d+)$/i))) return { o: m[1] === 'Senator' ? 'u' : 'l', office: 'STATE ' + m[1].toUpperCase(), d: m[2] };
+  if (EXEC[h.toUpperCase()]) return { o: 'x', office: EXEC[h.toUpperCase()], d: null };
+  if (/^(Missouri Supreme Court|Court of Appeals|Circuit Judge|Associate Circuit Judge)\b/i.test(h)) { const i = h.indexOf(' - '); return { o: 'c', office: i < 0 ? h : h.slice(0, i), d: i < 0 ? null : h.slice(i + 3) }; }
+  if (/^Constitutional Amendment\b/i.test(h)) return { o: 'b', office: 'Constitutional Amendment', d: h };
+  if (/^Proposition\b/i.test(h)) return { o: 'b', office: 'Proposition', d: h };
+  if (/^Constitutional Convention Question$/i.test(h)) return { o: 'b', office: h, d: h };
+  throw new Error('MO: unclassified office heading ' + h);
+}
+
+// every contest of a Grand Totals heading: candidates (by party in a primary), retention judges, measures; with checks
+// against the Total Votes / Party Total lines the file prints
+function emit(doc, c, src) {
+  const { y, el, status, primary: isPrimary, sp } = doc;
+  const k = classify(c.office), where = `${y} ${el} ${c.office}`;
+  if (c.bad) throw new Error(`${where}: unparsed text ${c.bad}`);
+  const base = { y, el, status, sp: sp || false, o: k.o, office: k.office, d: k.d, src };
+  const it = c.items;
+  if (it.some(i => i.t === 'yes')) { // measure
+    const yes = it.find(i => i.t === 'yes'), no = it.find(i => i.t === 'no'), tot = it.find(i => i.t === 'total');
+    add({ ...base, name: 'YES', votes: yes.votes }); add({ ...base, name: 'NO', votes: no.votes });
+    checks.push({ what: `${where}: YES + NO vs Total Votes`, ours: yes.votes + (no ? no.votes : 0), official: tot ? tot.votes : 'missing' });
+    return;
+  }
+  if (it.some(i => i.t === 'ryes')) { // retention: judge, Yes, No, Total, repeated
+    for (let i = 0; i < it.length; i++) {
+      if (it[i].t !== 'ryes') continue;
+      const yes = it[i], no = it[i + 1] && it[i + 1].t === 'rno' ? it[i + 1] : null, tot = it[i + 2] && it[i + 2].t === 'total' ? it[i + 2] : null;
+      const d = (k.d ? k.d + ': ' : '') + yes.name;
+      add({ ...base, d, name: 'YES', votes: yes.votes });
+      if (no) add({ ...base, d, name: 'NO', votes: no.votes });
+      checks.push({ what: `${where} ${yes.name}: Yes + No vs Total Votes`, ours: yes.votes + (no ? no.votes : 0), official: tot ? tot.votes : 'missing' });
+    }
+    return;
+  }
+  let group = [], all = 0;
+  for (const i of it) {
+    if (i.t === 'cand') {
+      add({ ...base, primary: isPrimary ? (i.party || null) : null, name: i.name, party: i.party, votes: i.votes, writein: /^write-in$/i.test(i.party) });
+      group.push(i); all += i.votes;
+    } else if (i.t === 'ptotal') {
+      checks.push({ what: `${where} ${group.length ? group[0].party : ''}: candidates summed vs Party Total`, ours: group.reduce((a, x) => a + x.votes, 0), official: i.votes });
+      group = [];
+    } else if (i.t === 'total') checks.push({ what: `${where}: candidates summed vs Total Votes`, ours: all, official: i.votes });
+  }
 }
 
 // ---- county PDF (-table): header "Office  Party  Party", names line ("District N  Name  Name  Total" for districts),
@@ -107,7 +183,10 @@ const add = a => {
 };
 for (const [y, doc] of Object.entries(RECOUNT_DOCS)) (sources[y] = sources[y] || []).push({ url: B + doc, label: `Missouri SoS ${y} recount certification, ${doc} (scanned; figures transcribed from the image)` });
 
+// election names as the SoS results index (https://www.sos.mo.gov/elections/results) lists them
+const GEN_EL = { 2016: 'General Election - November 8, 2016', 2018: 'General Election - November 6, 2018', 2020: 'General Election - November 3, 2020', 2022: 'General Election - November 8, 2022', 2024: 'General Election - November 5, 2024' };
 for (const y of [2016, 2018, 2020, 2022, 2024]) {
+  const el = GEN_EL[y];
   const gtUrl = B + GT[y], coUrl = B + CO[y];
   const gtSrc = { url: gtUrl, label: `Missouri SoS ${y} General Election, Official Election Returns (Grand Totals)` };
   const coSrc = { url: coUrl, label: `Missouri SoS ${y} General Election, Official Results by County` };
@@ -141,10 +220,10 @@ for (const y of [2016, 2018, 2020, 2022, 2024]) {
       const lm = c.office.match(/^State (Senator|Representative) - District (\d+)$/);
       if (lm) { o = lm[1] === 'Senator' ? 'u' : 'l'; d = lm[2]; office = 'STATE ' + lm[1].toUpperCase(); }
       else if (EXEC[c.office.toUpperCase()]) { o = 'x'; office = EXEC[c.office.toUpperCase()]; }
-      else continue;
+      else { emit({ y, el, status: 'official' }, c, gtSrc); continue; }
       if (c.bad) throw new Error(`${y} ${c.office}: unparsed text ${c.bad}`);
       const sp = spDoc(y, o, d);
-      for (const k of c.cands) add({ y, o, office, d, sp, name: k.name, party: k.party, votes: k.votes, writein: /^write-in$/i.test(k.party), src: gtSrc });
+      for (const k of c.cands) add({ y, el, o, office, d, sp, name: k.name, party: k.party, votes: k.votes, writein: /^write-in$/i.test(k.party), src: gtSrc });
       checks.push({ what: `${y} ${c.office}: candidates summed vs Total Votes`, ours: c.cands.reduce((a, k) => a + k.votes, 0), official: c.total });
       // second official file: county PDF Total row, candidate by candidate (same order as the grand totals)
       const cc = coBy.get(office + '|' + d);
@@ -189,12 +268,62 @@ for (const y of [2016, 2018, 2020, 2022, 2024]) {
       if (r.err) throw new Error(`2020 ${c.office} ${c.d}: ${r.err}`);
       const sp = spDoc(y, o, c.d);
       for (const k of r.cands) {
-        add({ y, o, office, d: c.d, sp, name: k.name, party: k.party, votes: k.votes, writein: /^write-in$/i.test(k.party), src: coSrc });
+        add({ y, el, o, office, d: c.d, sp, name: k.name, party: k.party, votes: k.votes, writein: /^write-in$/i.test(k.party), src: coSrc });
         checks.push({ what: `2020 ${c.office} ${c.d || ''} ${k.name}: county rows summed vs Total row`, ours: k.votes, official: k.stated });
       }
       checks.push({ what: `2020 ${c.office} ${c.d || ''}: candidates summed vs Total column`, ours: r.cands.reduce((a, k) => a + k.votes, 0), official: r.totalCol.stated });
     }
+    // every other 2020 contest (federal, judicial, measures) comes from the Grand Totals file, which the SoS heads
+    // "Unofficial Election Returns": shipped with status 'unofficial'
+    const gtU = { ...gtSrc, label: `Missouri SoS ${y} General Election, Grand Totals (headed "Unofficial Election Returns")` };
+    sources[y].push(gtU);
+    let nU = 0;
+    for (const c of gt) {
+      if (/^State (Senator|Representative) - District \d+$/.test(c.office) || EXEC[c.office.toUpperCase()]) continue;
+      emit({ y, el, status: 'unofficial' }, c, gtU); nU++;
+    }
+    notes.push({ y, text: `${nU} contests of the Nov 3, 2020 general election (federal offices, judges, ballot measures) are taken from the Secretary of State's Grand Totals file (${GT[y]}), which is headed "Unofficial Election Returns".` });
   }
+}
+
+// ---- every other election on the results index: primaries, presidential preference primaries, specials
+// (el = the election as the index names it; specials are flagged sp from that name; the Sep 16, 2016 HD 78 special is
+// the index's "(Democratic Party Primary)", a party primary, so its candidates carry primary = their party)
+const OTHER = [
+  // the index lists this one as "April 12, 2016"; the file itself is headed "03/15/2016 Presidential Preference Primary,
+  // Tuesday, March 15, 2016", and that date is used
+  { y: 2016, el: 'Presidential Preference Primary - March 15, 2016', f: 'PresidentialPreferencePrimary2016.pdf', primary: true },
+  { y: 2016, el: 'Primary Election - August 2, 2016', f: 'PrimaryElectionAugust2_2016.pdf', primary: true },
+  { y: 2016, el: 'Special Election - September 16, 2016 State Representative, District 78 (Democratic Party Primary)', f: 'SpecialElectionSeptember16_2016StateRepresentative-District78.pdf', primary: true, sp: true },
+  { y: 2017, el: 'Special Elections - August 8, 2017 State Senator, District 28', f: 'SpecialElectionAugust8_2017StateSenator-District28.pdf', sp: true },
+  { y: 2017, el: 'Special Elections - November 7, 2017 State Senator, District 8', f: 'SpecialElectionNovember7_2017StateSenator-District8.pdf', sp: true },
+  { y: 2018, el: 'Special Elections - February 6, 2018 State Representative, District 39', f: 'SpecialElectionFebruary6_2018StateRepresentative-District39.pdf', sp: true },
+  { y: 2018, el: 'Special Election - June 5, 2018 State Senator, District 17', f: 'SpecialElectionJune5_2018StateSenator-District17.pdf', sp: true },
+  { y: 2018, el: 'Primary Election - August 7, 2018', f: '2018PrimaryElection.pdf', primary: true },
+  { y: 2019, el: 'Special Elections - November 5, 2019 State Representative, District 22', f: 'November5_2019SpecialElection-LegislativeDistrict22.pdf', sp: true },
+  { y: 2020, el: 'Presidential Preference Primary - March 10, 2020', f: '2020_Presidential_Preference_Primary_All_Results.pdf', primary: true, scan: 'transcribed/ppp2020.csv' },
+  { y: 2020, el: 'Primary Election - August 4, 2020', f: 'All_Results_2020_Primary_8_4_2020.pdf', primary: true },
+  { y: 2021, el: 'Special Election - April 6, 2021 State Representative, District 45', f: '2021SpecialElectionStateRep45.pdf', sp: true },
+  { y: 2022, el: 'Primary Election - August 2, 2022', f: 'PrimaryElectionAugust2_2022.pdf', primary: true },
+  { y: 2024, el: 'Primary Election - August 6, 2024', f: '2024PrimaryElection.pdf', primary: true },
+  { y: 2026, el: 'Primary Election - August 4, 2026', f: '2026PrimaryElection.pdf', primary: true },
+];
+for (const doc of OTHER) {
+  const url = B + doc.f, src = { url, label: `Missouri SoS ${doc.el}, Official Election Returns` };
+  (sources[doc.y] = sources[doc.y] || []).push(src);
+  doc.status = 'official';
+  if (doc.scan) {
+    // image-only PDF: figures transcribed from the scan, with page numbers, into RAW/MO/transcribed/ppp2020.csv
+    get(st, url);
+    const rows = csv(text(local(st, doc.scan))).slice(1).filter(r => r.length > 6);
+    const ssrc = { url, label: `Missouri SoS ${doc.el}, Official Election Results (scanned; transcribed)` };
+    sources[doc.y][sources[doc.y].length - 1] = ssrc;
+    const items = rows.map(r => r[5] === 'Party Total' ? { t: 'ptotal', votes: n(r[6]) } : r[5] === 'Total Votes' ? { t: 'total', votes: n(r[6]) } : { t: 'cand', name: r[5], party: r[4], votes: n(r[6]) });
+    emit(doc, { office: rows[0][3], items, bad: '' }, ssrc);
+    notes.push({ y: doc.y, text: `Read from the scanned ${doc.f} (${doc.el}; 2 pages, no text layer).` });
+    continue;
+  }
+  for (const c of gtParse(get(st, url))) emit(doc, c, src);
 }
 
 write(st, { authority: 'Missouri Secretary of State, Elections Division (returns certified by the Board of State Canvassers)', sources, contests: b.contests(), checks, notes });

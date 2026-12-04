@@ -94,58 +94,76 @@ const add = (m, k, amt, extra) => { const e = m.get(k) || { amt: 0, n: 0, ...ext
     }
   }
   // itemized contributions and expenditures
+  // A row names its candidate and report but not the election year. When one candidate has two registrations (two
+  // election years / offices) with a report of the same name and period, the row goes to the registration whose own
+  // unambiguous rows carry the same OrgID (CFIS's committee id); if that is not exactly one, the row is left unattached.
   let bad = 0;
+  const takeCon = (F, o) => {
+    const a = cents(o['Transaction Amount']);
+    F.con += a; F.orgs.add(o.OrgID);
+    if (o['Contribution Type'] === 'Loans Received') return; // lenders are not contributors (the sum above keeps loans: CFIS's total does)
+    // organizations are filed in Last Name (First/Middle then hold a contact person); people as First Middle Last Suffix
+    const person = /^(Individual|Candidate)/.test(o['Contributor Code']);
+    const nm = (person ? [o['First Name'], o['Middle Name'], o['Last Name'], o.Suffix] : [o['Last Name']]).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() || '(name not filed)';
+    add(F.contributors, nm.toUpperCase(), a, { nm, place: [o['Contributor City'], o['Contributor State']].map(s => String(s || '').trim()).filter(Boolean).join(', '), job: [o['Contributor Employer'], o['Contributor Occupation']].filter(Boolean).join(' / ') });
+  };
+  const takeExp = (F, o) => {
+    const a = cents(o['Expenditure Amount']);
+    F.exp += a; F.orgs.add(o.OrgID);
+    const nm = [o['Payee First Name'], o['Payee Middle Name'], o['Payee Last Name'], o['Payee Suffix']].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() || '(name not filed)';
+    add(F.payees, nm.toUpperCase(), a, { nm, purpose: new Set() }); F.payees.get(nm.toUpperCase()).purpose.add(o.Purpose || o['Expenditure Type'] || '');
+  };
+  const pending = [];
+  const route = take => o => {
+    if (o['Report Entity Type'] !== 'Candidate') return;
+    const Fs = byReport.get(rkey(o['Report Name'], periodISO(o['End of Period']), cand(o['Candidate Last Name'], o['Candidate First Name']))) || [];
+    if (Fs.length === 1) take(Fs[0], o); else if (Fs.length > 1) pending.push([Fs, take, o]);
+  };
   for (const y of DATA_YEARS) {
-    const con = get(ST, `${BASE}/api/DataDownload/GetCSVDownloadReport?year=${y}&transactionType=CON&reportFormat=csv&fileName=CON_${y}.csv`, `CON_${y}.csv`);
-    bad += await stream(con, o => {
-      if (o['Report Entity Type'] !== 'Candidate') return;
-      for (const F of byReport.get(rkey(o['Report Name'], periodISO(o['End of Period']), cand(o['Candidate Last Name'], o['Candidate First Name']))) || []) {
-        const a = cents(o['Transaction Amount']);
-        F.con += a; F.orgs.add(o.OrgID);
-        if (o['Contribution Type'] === 'Loans Received') continue; // lenders are not contributors (the sum above keeps loans: CFIS's total does)
-        // organizations are filed in Last Name (First/Middle then hold a contact person); people as First Middle Last Suffix
-        const person = /^(Individual|Candidate)/.test(o['Contributor Code']);
-        const nm = (person ? [o['First Name'], o['Middle Name'], o['Last Name'], o.Suffix] : [o['Last Name']]).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() || '(name not filed)';
-        add(F.contributors, nm.toUpperCase(), a, { nm, place: [o['Contributor City'], o['Contributor State']].map(s => String(s || '').trim()).filter(Boolean).join(', '), job: [o['Contributor Employer'], o['Contributor Occupation']].filter(Boolean).join(' / ') });
-      }
-    });
-    const exp = get(ST, `${BASE}/api/DataDownload/GetCSVDownloadReport?year=${y}&transactionType=EXP&reportFormat=csv&fileName=EXP_${y}.csv`, `EXP_${y}.csv`);
-    bad += await stream(exp, o => {
-      if (o['Report Entity Type'] !== 'Candidate') return;
-      for (const F of byReport.get(rkey(o['Report Name'], periodISO(o['End of Period']), cand(o['Candidate Last Name'], o['Candidate First Name']))) || []) {
-        const a = cents(o['Expenditure Amount']);
-        F.exp += a;
-        const nm = [o['Payee First Name'], o['Payee Middle Name'], o['Payee Last Name'], o['Payee Suffix']].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() || '(name not filed)';
-        add(F.payees, nm.toUpperCase(), a, { nm, purpose: new Set() }); F.payees.get(nm.toUpperCase()).purpose.add(o.Purpose || o['Expenditure Type'] || '');
-      }
-    });
+    bad += await stream(get(ST, `${BASE}/api/DataDownload/GetCSVDownloadReport?year=${y}&transactionType=CON&reportFormat=csv&fileName=CON_${y}.csv`, `CON_${y}.csv`), route(takeCon));
+    bad += await stream(get(ST, `${BASE}/api/DataDownload/GetCSVDownloadReport?year=${y}&transactionType=EXP&reportFormat=csv&fileName=EXP_${y}.csv`, `EXP_${y}.csv`), route(takeExp));
   }
+  const owned = new Map(); for (const F of filers.values()) for (const g of F.orgs) owned.set(g, (owned.get(g) || new Set()).add(F));
+  let unattached = 0; const unattachedBy = new Map();
+  for (const [Fs, take, o] of pending) {
+    const hit = Fs.filter(F => (owned.get(o.OrgID) || new Set()).has(F));
+    if (hit.length === 1) take(hit[0], o);
+    else { unattached++; for (const F of Fs) unattachedBy.set(F, (unattachedBy.get(F) || 0) + 1); }
+  }
+  console.log('rows whose report matches more than one registration of the candidate:', pending.length, '— unattached:', unattached);
 
   // officeholders: same office (and district) and surname, given name with the same initial (or, for a legislative
   // seat, the only filer for that seat with that surname); one candidate only, else unlinked
   const OFFICE = { lower: 'State Representative', upper: 'State Senator' };
   const SUF = /\b(jr|sr|ii|iii|iv)\b/g;
   const link = new Map(), loose = [], unlinked = [];
+  const ident = n => { const [last, rest = ''] = norm(n).replace(SUF, '').replace(/\s+/g, ' ').split(',').map(s => s.trim()); return last + ', ' + (rest.split(' ')[0] || ''); };
   for (const p of roster) {
     const full = norm(p.name).replace(SUF, '').replace(/\s+/g, ' ').trim(), toks = full.split(' '), first = toks[0], lastTok = toks[toks.length - 1];
     const off = OFFICE[p.office] || p.office, dist = OFFICE[p.office] ? 'DISTRICT ' + Number(p.district) : null;
-    const strict = new Set(), seat = new Set();
+    const strict = new Set(), seat = new Set(), fullTok = new Map();
     for (const F of filers.values()) {
       if (F.c.OfficeName !== off || (dist && F.c.District !== dist)) continue;
       const [last, rest = ''] = norm(F.c.CandidateName).replace(SUF, '').replace(/\s+/g, ' ').split(',').map(s => s.trim());
       if (!last || !(full === last || full.endsWith(' ' + last) || last.split(' ').includes(lastTok))) continue;
-      (rest.split(' ').some(t => t && t[0] === first[0]) ? strict : seat).add(F.c.CandidateName);
+      // one person across election years: CFIS spells the same name in different case / with or without a middle initial
+      (rest.split(' ').some(t => t && t[0] === first[0]) ? strict : seat).add(ident(F.c.CandidateName));
+      fullTok.set(ident(F.c.CandidateName), [...(fullTok.get(ident(F.c.CandidateName)) || []), ...norm(F.c.CandidateName).replace(',', ' ').split(' ').filter(Boolean)]);
     }
-    let nm = strict.size === 1 ? [...strict][0] : (!strict.size && dist && seat.size === 1 ? [...seat][0] : null);
-    if (nm && !strict.size) loose.push(`${p.name} = ${nm} (${off} ${dist})`);
-    if (!nm) { unlinked.push(`${p.name} (${off}${dist ? ' ' + dist : ''}): ${strict.size + seat.size ? 'more than one candidate matches' : 'no CFIS candidate for this office'}`); continue; }
-    link.set(nm + '|' + off + '|' + (dist || ''), p);
+    let nms = strict.size === 1 ? [...strict] : (!strict.size && dist && seat.size === 1 ? [...seat] : null);
+    // the same person filed under name orders that differ ("Sena Cortez, Elaine" / "Cortez, Elaine Sena"): accepted only
+    // when every variant for the seat contains every word of the officeholder's name
+    if (!nms && strict.size > 1 && [...strict].every(v => toks.every(t => v.replace(',', ' ').split(' ').concat(fullTok.get(v) || []).includes(t)))) nms = [...strict];
+    if (nms && !strict.size) loose.push(`${p.name} = ${nms[0]} (${off} ${dist})`);
+    if (nms && strict.size > 1) loose.push(`${p.name} = ${nms.join(' / ')} (${off}${dist ? ' ' + dist : ''}; name order differs between filings)`);
+    if (!nms) { unlinked.push(`${p.name} (${off}${dist ? ' ' + dist : ''}): ${strict.size + seat.size ? 'more than one candidate matches' : 'no CFIS candidate for this office'}`); continue; }
+    for (const nm of nms) link.set(nm + '|' + off + '|' + (dist || ''), p);
   }
 
   const out = [], checks = [];
   for (const F of filers.values()) {
     const c = F.c, y = F.y;
-    const p = link.get(c.CandidateName + '|' + c.OfficeName + '|' + (Object.values(OFFICE).includes(c.OfficeName) ? c.District : ''));
+    const p = link.get(ident(c.CandidateName) + '|' + c.OfficeName + '|' + (Object.values(OFFICE).includes(c.OfficeName) ? c.District : ''));
     const id = p ? p.id : null, who = id || c.CandidateName;
     const s = json(get(ST, `${BASE}/api/Organization/GetCandidateSummaryInformation?memberId=${c.IDNumber}&year=${y}`, `summary/${y}_${c.IDNumber}.json`))[0] || {};
     const reps = F.reps.slice().sort((a, b) => a.StartofPeriod.localeCompare(b.StartofPeriod));
@@ -164,6 +182,7 @@ const add = (m, k, amt, extra) => { const e = m.get(k) || { amt: 0, n: 0, ...ext
       contributors,
       payees: [...F.payees.values()].sort((a, b) => b.amt - a.amt).map(e => [e.nm, dollars(e.amt), e.n, [...e.purpose].filter(Boolean).join('; ')]),
       reports: reps.length,
+      unattached_rows: unattachedBy.get(F) || undefined,
       src: { url: `${BASE}/#/exploreDetails/${c.IDNumber}/${c.OfficeId}/${c.DistrictId || 0}/${c.ElectionId}/${y}`, label: `NM SOS CFIS — ${c.CandidateName}, ${y}` },
     });
   }
@@ -182,6 +201,7 @@ const add = (m, k, amt, extra) => { const e = m.get(k) || { amt: 0, n: 0, ...ext
     notes: [
       'CFIS itemized bulk files start with 2020; candidates whose election year is earlier carry the agency totals but no itemized rows.',
       'contributors exclude loans received (lenders); the itemized-sum check includes them because CFIS TotalContributions does.',
+      'The bulk rows name the candidate and report but not the election year. Where a candidate had two registrations with a report of the same name and period, a row goes to the registration whose other rows carry the same CFIS OrgID; rows that still fit more than one are not attached, and unattached_rows counts them on each registration they could belong to.',
     ],
     filers: out, checks,
   });

@@ -103,4 +103,50 @@ for (const [y, files] of Object.entries(STATEWIDE)) {
   }
 }
 
-write(st, { authority: 'New York State Board of Elections', sources, contests: b.contests(), checks, notes });
+// Statewide federal contests and the 2022 proposition are not in the database CSVs: they were read from the Board's
+// certified results PDFs (rendered page images where the text layer is rotated) into
+// RAW/NY/transcribed/NY_statewide_from_pdf.csv with the page each figure is printed on. Kinds: line (candidate x party
+// line), recap (printed "Total Votes by Candidate"), writein (named write-in), scattering, blank, void, total.
+// Checks: party lines summed per candidate vs the printed recap; every row except total vs the printed total.
+// Source documents as listed in the Elections Database (results.elections.ny.gov/document/{id}).
+const PDF = { 2016: 'https://ny.elstats2.civera.com/eng/files/serve/116', 2018: 'https://ny.elstats2.civera.com/eng/files/serve/123', 2020: 'https://ny.elstats2.civera.com/eng/files/serve/128', 2022: 'https://ny.elstats2.civera.com/eng/files/serve/70' };
+const PDF_NAME = { 2016: '2016 General Election Results, November 8, 2016 (2016-11-08_General.pdf)', 2018: 'Certified Results from the November 6, 2018 General Election (2018-11-06_General.pdf)', 2020: '2020 General Election Results, November 3, 2020 (2020-11-03_General.pdf)', 2022: '2022 General Election Results, November 8, 2022 (2022-11-08-General-Concatenated.pdf)' };
+const FED = { 'PRESIDENT': 'PRESIDENT OF THE UNITED STATES', 'U.S. SENATOR': 'UNITED STATES SENATOR', 'UNITED STATES SENATOR': 'UNITED STATES SENATOR' };
+{
+  const r = csv(text(local(st, 'transcribed/NY_statewide_from_pdf.csv'))); const h = r[0];
+  const rows = r.slice(1).filter(z => z.length >= h.length).map(z => Object.fromEntries(h.map((k, i) => [k, z[i]])));
+  const groups = new Map();
+  for (const x of rows) { const k = x.year + '|' + x.contest; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(x); }
+  for (const [, g] of groups) {
+    const y = +g[0].year, pages = [...new Set(g.map(x => x.page))].join(', ');
+    const [head, q] = g[0].contest.split('|');
+    const k = q ? { o: 'b', office: head, d: q } : { o: 'f', office: FED[head], d: null };
+    if (!k.office) throw new Error('unrecognised transcribed contest ' + head);
+    const pp = `page${pages.includes(',') ? 's' : ''} ${pages}`;
+    const src = { url: PDF[y], label: `New York State Board of Elections, ${PDF_NAME[y]}, ${pp}` };
+    const base = { y, el: `${GENERAL_DATE[y]} General`, o: k.o, office: k.office, d: k.d, src };
+    const cands = new Map(), recap = new Map(); let sum = 0, total = null, wi = 0;
+    for (const x of g) {
+      const v = num(x.votes); if (!Number.isFinite(v)) throw new Error(`${y} transcribed bad votes ${x.votes}`);
+      if (x.kind === 'total') { total = v; continue; }
+      if (x.kind === 'recap') { recap.set(x.candidate, v); continue; }
+      sum += v;
+      if (x.kind === 'line') { const l = cands.get(x.candidate) || new Map(); l.set(x.party, (l.get(x.party) || 0) + v); cands.set(x.candidate, l); }
+      else if (x.kind === 'writein') b.add({ ...base, name: x.candidate, votes: v, writein: true });
+      else if (x.kind === 'scattering') wi += v;
+      else if (!/^(blank|void)$/.test(x.kind)) throw new Error('unknown kind ' + x.kind);
+    }
+    const lbl = `${y} ${k.o === 'b' ? q : k.office}`;
+    for (const [n, lines] of cands) {
+      let tot = 0, best = '', bv = -1; for (const [p, v] of lines) { tot += v; if (v > bv) { bv = v; best = p; } }
+      b.add({ ...base, name: n, party: k.o === 'b' ? '' : best, votes: tot });
+      if (recap.has(n)) checks.push({ what: `${lbl}: ${n} party lines summed vs printed Total Votes by Candidate (source PDF ${pp})`, ours: tot, official: recap.get(n) });
+    }
+    if (g.some(x => x.kind === 'scattering')) b.add({ ...base, name: 'Scattering', votes: wi, writein: true });
+    if (total !== null) checks.push({ what: `${lbl}: candidate, write-in, Scattering, Blank and Void rows vs printed Total (source PDF ${pp})`, ours: sum, official: total });
+    notes.push({ y, text: `Read from the ${PDF_NAME[y]}, ${pp}: ${k.o === 'b' ? q : k.office}` });
+    if (!sources[y].some(s => s.url === PDF[y])) sources[y].push({ label: `New York State Board of Elections, ${PDF_NAME[y]}`, url: PDF[y] });
+  }
+}
+
+write(st, { authority:'New York State Board of Elections', sources, contests: b.contests(), checks, notes });

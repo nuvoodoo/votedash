@@ -59,16 +59,19 @@ function page(rel, name, ok) {
 }
 
 // ---- every candidate committee: Committee Search by registration date, exported as CSV
-function searchCsv(b, e, { office = '-32768', party = '-32768', cname = '' } = {}) {
-  const name = `search/reg-${b.replace(/\//g, '-')}_${e.replace(/\//g, '-')}${office !== '-32768' ? '-o' + office : ''}${party !== '-32768' ? '-p' + party : ''}${cname ? '-n' + cname : ''}.csv`;
+function searchCsv(b, e, { office = '-32768', district = '', cname = '' } = {}) {
+  const name = `search/reg-${b.replace(/\//g, '-')}_${e.replace(/\//g, '-')}${office !== '-32768' ? '-o' + office : ''}${district ? '-d' + district : ''}${cname ? '-n' + cname : ''}.csv`;
   const f = path.join(DIR, name);
   if (fs.existsSync(f) && fs.statSync(f).size) return fs.readFileSync(f, 'utf8');
   fs.mkdirSync(path.dirname(f), { recursive: true });
-  const url = `${SITE}SearchPages/CommitteeSearch.aspx?results=true&CommitteeName=${encodeURIComponent(cname)}&NameSearchType=1&CommitteeType=1&FileNumber=&Purpose=&PurposeType=1&ContributionFromAmount=-32768&ContributionToAmount=-32768&ExpenditureFromAmount=-32768&ExpenditureToAmount=-32768&SearchLifetimeTotals=0&CommitteePartySelectedValue=${party}&CommitteeOfficeSelectedValue=${office}&CommitteeDistrictNumber=&RegDateBegin=${encodeURIComponent(b)}&RegDateEnd=${encodeURIComponent(e)}&Exploratory=`;
+  const url = `${SITE}SearchPages/CommitteeSearch.aspx?results=true&CommitteeName=${encodeURIComponent(cname)}&NameSearchType=1&CommitteeType=1&FileNumber=&Purpose=&PurposeType=1&ContributionFromAmount=-32768&ContributionToAmount=-32768&ExpenditureFromAmount=-32768&ExpenditureToAmount=-32768&SearchLifetimeTotals=0&CommitteePartySelectedValue=-32768&CommitteeOfficeSelectedValue=${office}&CommitteeDistrictNumber=${district}&RegDateBegin=${encodeURIComponent(b)}&RegDateEnd=${encodeURIComponent(e)}&Exploratory=`;
   const jar = path.join(DIR, 'search/jar.txt'), res = path.join(DIR, 'search/results.html'), body = path.join(DIR, 'search/body.txt');
   if (fs.existsSync(jar)) fs.unlinkSync(jar); // a fresh session per search (the site keeps the previous search's results in the session)
-  if (!curl(['-c', jar, '-b', jar, url], res, h => /matching record|too many|No committees|no records/i.test(text(h)))) throw new Error('committee search failed ' + b);
+  if (!curl(['-c', jar, '-b', jar, url], res, h => /matching record|too many|No committees|no records|CommitteeDetail\.aspx%3fOrgID%3d\d+/i.test(h))) throw new Error('committee search failed ' + b);
   const t = text(fs.readFileSync(res, 'utf8'));
+  // a search with a single result answers with a redirect to that committee's detail page
+  const one = /CommitteeDetail\.aspx%3fOrgID%3d(\d+)/i.exec(fs.readFileSync(res, 'utf8'));
+  if (one && !/matching record/.test(t)) { fs.writeFileSync(f, `"CommitteeName","CommitteeID","CommitteeType","DateRegistered","StatusDesc","IsCandidateComm"\r\n"","${one[1]}","Candidate","${b}","",""\r\n`); return fs.readFileSync(f, 'utf8'); }
   if (/too many committees/i.test(t)) return null;
   if (!/matching record/.test(t)) { fs.writeFileSync(f, '"CommitteeName","CommitteeID","CommitteeType","DateRegistered","StatusDesc","IsCandidateComm"\r\n'); return fs.readFileSync(f, 'utf8'); }
   const h = fs.readFileSync(res, 'utf8');
@@ -87,13 +90,18 @@ function committees() {
     if (c != null) return take(c);
     const mid = new Date((b.getTime() + e.getTime()) / 2); mid.setHours(0, 0, 0, 0);
     if (mid > b) { range(b, mid); range(mid, e); return; }
-    // one registration day with too many committees for one search: search that day by office (then party, then the
-    // name's first character), and separately by the name's first character alone (committees without an office)
-    const OFFICES = ['3', '10', '9', '7', '6', '8', '4', '5', '2', '1', '11', '12', '13'], PARTIES = ['1', '2', '3', '4', '5', '6', '7', '8'], CH = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'];
-    const dims = [['office', OFFICES], ['party', PARTIES], ['cname', CH]];
-    const deep = (flt, i) => { const x = searchCsv(s(b), s(e), flt); if (x != null) return take(x); if (i >= dims.length) throw new Error('too many committees on ' + s(b) + ' ' + JSON.stringify(flt)); for (const v of dims[i][1]) deep({ ...flt, [dims[i][0]]: v }, i + 1); };
-    for (const o of OFFICES) deep({ office: o }, 1);
-    for (const ch of CH) deep({ cname: ch }, 3);
+    // one registration day with too many committees for one search (the site's party filter fails with an error, so it is
+    // not used): search that day by office, then district, then the name's leading characters; and separately by the
+    // name's leading characters alone (committees with no office or district)
+    const OFFICES = ['3', '10', '9', '7', '6', '8', '4', '5', '2', '1', '11', '12', '13'], CH = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'];
+    const byName = flt => { for (const ch of CH) { const nm = (flt.cname || '') + ch; const x = searchCsv(s(b), s(e), { ...flt, cname: nm }); if (x != null) take(x); else if (nm.length < 3) byName({ ...flt, cname: nm }); else throw new Error('too many committees on ' + s(b) + ' ' + JSON.stringify(flt)); } };
+    for (const o of OFFICES) {
+      const x = searchCsv(s(b), s(e), { office: o }); if (x != null) { take(x); continue; }
+      const n = o === '1' ? 100 : o === '2' ? 50 : 0;
+      for (let dd = 1; dd <= n; dd++) { const y = searchCsv(s(b), s(e), { office: o, district: String(dd) }); if (y != null) take(y); else byName({ office: o, district: String(dd) }); }
+      if (!n) byName({ office: o });
+    }
+    byName({});
   };
   for (let y = 1970; y <= LAST; y++) range(new Date(y, 0, 1), new Date(y + 1, 0, 1));
   return all;
@@ -169,8 +177,14 @@ function bulk(kind, y) {
 const STATEWIDE = { 'Secretary of State': ['SECRETARY OF STATE'], 'Lieutenant Governor': ['LT. GOVERNOR', 'LIEUTENANT GOVERNOR'], Governor: ['GOVERNOR'], 'Attorney General': ['ATTORNEY GENERAL'], 'Treasurer of State': ['STATE TREASURER', 'TREASURER OF STATE'], 'State Comptroller (constitutional Auditor of State)': ['STATE AUDITOR', 'AUDITOR OF STATE', 'STATE COMPTROLLER'] };
 const rosterOffice = o => o.office === 'upper' ? ['STATE SENATOR'] : o.office === 'lower' ? ['STATE REPRESENTATIVE'] : STATEWIDE[o.office] || [];
 
-// receipt types counted as contributions (see the evidence in the notes); the rest are listed per filer
-const CONTRIB = new Set(['Direct', 'Unitemized', 'In-Kind', 'Interest', 'Misc']);
+// Receipt types counted as contributions, decided from the data: on the 381 committees with a 2025 or 2026 current-cycle
+// summary, Direct + Unitemized + In-Kind + Interest + Misc + Loan rows equal the stated Total Contributions for 298;
+// without Loan for 261, and with the Debt rows (a loan is also filed as a "Debt - Debts Owed by this Committee" of the
+// same amount) for 267. Debt rows and any other type are listed per filer as otherReceipts.
+// Expenditures: every row except ExpenditureCode "Loan Payment" equals the stated Total Expenditures for 313 of the 381;
+// all rows for 300. Payees list every expenditure row as filed (loan payments included).
+const CONTRIB = new Set(['Direct', 'Unitemized', 'In-Kind', 'Interest', 'Misc', 'Loan']);
+const SPENT = r => r.ExpenditureCode !== 'Loan Payment';
 
 function main() {
   const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8'));
@@ -234,7 +248,7 @@ function main() {
       const counted = inC.filter(r => CONTRIB.has(r.Type)), other = inC.filter(r => !CONTRIB.has(r.Type));
       const otherTypes = [...new Set(other.map(r => r.Type))];
       checks.push({ who, what: `${tag}: contributions in the bulk download dated ${from}..${to} (${[...CONTRIB].join(', ')}) = stated total contributions${otherTypes.length ? `; not counted: ${otherTypes.join(', ')}` : ''}`, ours: usd(counted.reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.con) });
-      checks.push({ who, what: `${tag}: expenditures in the bulk download dated ${from}..${to} = stated total expenditures`, ours: usd(inE.reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.exp) });
+      checks.push({ who, what: `${tag}: expenditures in the bulk download dated ${from}..${to} (all but Loan Payment) = stated total expenditures`, ours: usd(inE.filter(SPENT).reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.exp) });
       // every contributor (receipts of the counted types), summed by name + city/state as filed
       const cmap = new Map();
       for (const r of counted) {

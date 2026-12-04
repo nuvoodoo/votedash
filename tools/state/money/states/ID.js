@@ -97,19 +97,32 @@ function reportText(r) {
   }
   const s = pdf(f, 1, 4); fs.writeFileSync(t, s); return s;
 }
+// the same pages in content-stream order (pdftotext -raw): the summary page's amounts follow their own LINE label there,
+// while the physical layout interleaves the two columns differently from report to report
+function reportRaw(r) {
+  const f = path.join(RAW, ST, 'rep', r.filerReportGuid + '.pdf'), t = f.replace(/\.pdf$/, '.raw.txt');
+  if (fs.existsSync(t)) return fs.readFileSync(t, 'utf8');
+  reportText(r);
+  const s = execFileSync('pdftotext', ['-raw', '-f', '1', '-l', '4', f, '-'], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true });
+  fs.writeFileSync(t, s); return s;
+}
+const AMT = /\(?-?\$[\d,]+\.\d\d\)?/g;
 function summary(v) {
   const pages = reportText(v).split('\f');
   const cyc = /Election Cycle:\s+(.+?)\s*$/m.exec(pages[0] || '');
-  const p2 = pages.find(p => /SECTION 4: Summary Page/.test(p)), p3 = pages.find(p => /DETAILED SUMMARY/.test(p));
+  const p3 = pages.find(p => /DETAILED SUMMARY/.test(p));
+  const p2 = reportRaw(v).split('\f').find(p => /SECTION 4: Summary Page/.test(p));
   if (!p2 || !p3) return { cycle: cyc && cyc[1], bad: 'no summary pages in the first 4 pages' };
-  const AMT = /\(?-?\$[\d,]+\.\d\d\)?/g;
   const line = {};
   for (const l of p3.split('\n')) { const m = /^\s*(\d+)\.\s/.exec(l); const a = l.match(AMT); if (m && a) line[+m[1]] = cents(a[a.length - 1]); }
   if ([1, 7, 14, 17, 19].some(n => line[n] == null)) return { cycle: cyc && cyc[1], bad: 'detailed summary lines unreadable' };
-  const body = p2.slice(p2.indexOf('LINE 1'), p2.indexOf('Note:'));
-  const seq = (body.match(AMT) || []).map(cents); // beg, C, C-cycle, L, L-cycle, IE, IE-cycle, E, E-cycle, end, debt
-  if (seq.length !== 11 || seq[1] !== line[7] || seq[3] !== line[19] || seq[5] !== line[17] || seq[7] !== line[14]) return { cycle: cyc && cyc[1], bad: 'summary page does not match the detailed summary' };
-  return { cycle: cyc && cyc[1], line, beg: seq[0], end: seq[9], cycleContrib: seq[2], cycleExp: seq[8] };
+  // summary page: LINE 1 beginning cash; LINE 2..5 this period + election cycle to date; LINE 6 ending cash; LINE 7 debt
+  const at = k => p2.search(new RegExp(`LINE ${k}:`));
+  const L = {};
+  for (let k = 1; k <= 7; k++) { const a = at(k), b = k < 7 ? at(k + 1) : p2.indexOf('Note:'); if (a < 0 || b < a) return { cycle: cyc && cyc[1], bad: 'summary page unreadable' }; L[k] = (p2.slice(a, b).match(AMT) || []).map(cents); }
+  const n = [1, 2, 2, 2, 2, 1, 1];
+  if (n.some((x, i) => L[i + 1].length !== x) || L[2][0] !== line[7] || L[3][0] !== line[19] || L[4][0] !== line[17] || L[5][0] !== line[14]) return { cycle: cyc && cyc[1], bad: 'summary page does not match the detailed summary' };
+  return { cycle: cyc && cyc[1], line, beg: L[1][0], end: L[6][0], cycleContrib: L[2][1], cycleExp: L[5][1] };
 }
 const cents = v => { const s = String(v).trim(); const n = Math.abs(Number(s.replace(/[$,()\-]/g, ''))); return Math.round((/^\(|^-/.test(s) ? -n : n) * 100); };
 const mdy = s => { const m = /(\d+)\/(\d+)\/(\d{4})/.exec(s || ''); return m ? `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}` : null; };
@@ -196,16 +209,18 @@ function main() {
     const list = reps.get(c.guid);
     const cfd = list.filter(r => r.reportType === CFD).sort((a, b) => a.startDate < b.startDate ? -1 : a.startDate > b.startDate ? 1 : a.endDate < b.endDate ? -1 : 1);
     const parsed = cfd.map(r => { const v = version(r); return { r, v, s: v ? summary(v) : null }; });
-    for (const p of parsed) if (p.s && p.s.cycle) (cycleName[c.filingCycleId] = cycleName[c.filingCycleId] || new Set()).add(p.s.cycle);
+    for (const p of parsed) if (p.s && p.s.cycle) { const m = /^(\d{4}) /.exec(p.s.cycle); if (m) { if (cycleName[m[1]] && cycleName[m[1]] !== p.s.cycle) notes.push(`reports name the ${m[1]} cycle both ${cycleName[m[1]]} and ${p.s.cycle}`); cycleName[m[1]] = p.s.cycle; } }
     work.push({ c, list, cfd, parsed });
   }
-  for (const [k, v] of Object.entries(cycleName)) if (v.size > 1) notes.push(`filing cycle ${k}: reports name it ${[...v].join(' / ')}`);
+  // a report's "Election Cycle" is the filing cycle of the year it covers; a registration's cycle is its filing year's
+  const cycleOf = c => cycleName[c.filingYear] || null;
+  for (const c of regs) if (!cycleOf(c)) notes.push(`${c.firstName} ${c.lastName} (${c.office}): no filed report names the ${c.filingYear} filing cycle — cycle left blank`);
 
   const fmtC = v => v / 100;
   for (const { c, list, cfd, parsed } of work) {
     const id = link.get(c.guid) || null;
     const name = ws([c.firstName, c.middleName, c.lastName, c.suffix].filter(Boolean).join(' '));
-    const cycle = cycleName[c.filingCycleId] ? [...cycleName[c.filingCycleId]].join(' / ') : null;
+    const cycle = cycleOf(c);
     const who = `${id || name} | ${cycle || 'filing cycle ' + c.filingYear} | registration ${c.guid}`;
     const mine = [];
     const chk = (what, ours, official) => { const x = { who, what, ours, official }; checks.push(x); mine.push(x); };
@@ -278,7 +293,7 @@ function main() {
     filers.push(f);
   }
   for (const n of notes) console.log('  note:', n);
-  const cyc = Object.values(cycleName).flatMap(s => [...s]).sort();
+  const cyc = [...new Set(regs.map(cycleOf).filter(Boolean))].sort();
   write(ST, {
     authority: 'Idaho Secretary of State (Sunshine campaign finance portal)',
     cycle: cyc.length ? `${cyc[0]} – ${cyc[cyc.length - 1]}` : null,

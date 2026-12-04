@@ -81,14 +81,20 @@ const OFFICE = [
   [/^(Educational Service Unit No\. ?\d+)$/, m => ({ k: 'k', office: 'MEMBER OF THE BOARD, ' + m[1].toUpperCase(), jur: m[1] })],
   [/^((Proposed Amendment) No\. ?\d+|(Initiative Measure) (?:No\. ?)?\d+|(Referendum)(?: Measure| No\.) ?\d+)\b ?(.*)$/, m => ({ k: 'b', office: (m[2] || m[3] || m[4]).toUpperCase(), d: m[1], rest: m[5] })],
 ];
-const IGNORE = /^(Federal Offices|Statewide Constitutional Offices|State Offices|Judicial Retention|Community Colleges?( Districts)?|Natural Resources Districts|Public Power Districts.*|Reclamation Districts|Educational Service Units|Referendum Ordered By Petition of the People|(Six|Four|Two) Year Term|Retention in Office.*|Term Length:.*|"Vote For".*|Elected per Office.*|Term Start.*|Statutory Reference.*|Nominees per Office.*|Constitutional Amendments?|Initiative Measures?|Ballot Measures?|.*did not make a nomination)$/;
+const IGNORE = /^(Federal Offices|Statewide Constitutional Offices|State Offices|Judicial Retention|Community Colleges?( Districts)?|Natural Resources Districts|Public Power Districts.*|Reclamation Districts|Educational Service Units|Referendum Ordered By Petition of the People|Retention in Office.*|Term Length:.*|"Vote For".*|Elected per Office.*|Term Start.*|Statutory Reference.*|Nominees per Office.*|Auto-advance Rules:.*|(Non)?[Pp]artisan Primary:.*|Constitutional Amendments?|Initiative Measures?|Ballot Measures?|.*did not (make a nomination|have any candidates).*)$/i;
 function classify(l) {
   let m;
-  if ((m = l.match(/^\((.+?) - Continued\)$/))) { const o = office(m[1]); return o ? { t: 'office', o, keep: true } : { t: 'ignore' }; }
+  // a heading repeated on the next page: "(Judge of the District Court - Continued)", "Secretary of State -- continued",
+  // "Congressional District 3 - Two Year Term (Cont.)"
+  if ((m = l.match(/^\((.+?) - Continued\)$/) || l.match(/^(.+?) -- continued$/i))) { const o = office(m[1]); return o ? { t: 'office', o, keep: true } : { t: 'ignore' }; }
+  if (/(\(cont\.?\)|\bcontinued)$/i.test(l)) return { t: 'ignore' };
+  if ((m = l.match(/^-?\s*(\w+) Year Term$/))) return { t: 'term', term: wn(m[1]) };
+  if (/^Nominated without opposition:?$/i.test(l)) return { t: 'unopp' };
+  if ((m = l.match(/^-\s+(.*)$/))) { const c = classify(m[1]); if (c.t === 'judge') return c; }
   if (/^Results by Congressional District$/.test(l)) return { t: 'bycd' };
   if ((m = l.match(/^(.+?) Party Nomination\b/))) return { t: 'party', party: m[1] };
   const o = office(l); if (o) return { t: 'office', o };
-  if ((m = l.match(/^((?:Congressional |Legislative )?District|Subdistrict|Subdivision|Ward)\s+0*(\d+|[A-Z]\b|[A-Z][a-z]+)\b(.*)$/)) && (/^\d+$|^[A-Z]$/.test(m[2]) || WORDN[m[2].toLowerCase()]))
+  if ((m = l.match(/^((?:Congressional |Legislative )?District|Subdistrict|Subdivision|Subcouncil|Ward)\s+0*(\d+|[A-Z]\b|[A-Z][a-z]+)\b(.*)$/)) && (/^\d+$|^[A-Z]$/.test(m[2]) || WORDN[m[2].toLowerCase()]))
     return { t: 'sub', kind: m[1], n: /^\d+$/.test(m[2]) ? String(+m[2]) : WORDN[m[2].toLowerCase()] ? String(WORDN[m[2].toLowerCase()]) : m[2], ...subRest(m[3]) };
   if ((m = l.match(/^(At[- ]Large|(?:[A-Z][a-z]+ )+Subdivision)\b(.*)$/))) return { t: 'sub', kind: m[1].replace('At-Large', 'At Large'), n: null, ...subRest(m[2]) };
   if ((m = l.match(/^((?:Chief )?Justice|Judge)\s+(?!of\b)(.+?)((?:\s+(?:Yes|No))*)$/))) return { t: 'judge', name: m[1] + ' ' + m[2], rest: sp(m[3]) };
@@ -112,15 +118,15 @@ function subRest(r) {
 // ---- candidate names over the columns of a Total row
 const PARTYW = /^(Republican|Democratic|Libertarian|By Petition|Legal Marijuana NOW|Nonpartisan|Nebraska Working People|America First)$/;
 const WRITEIN = /^(Write[- ]?In|Scatterings?)( (Write[- ]?In|Scatterings?))?$/i;
-let TABLE = [], TOT = [], tcur = 0;
-const tused = new Set();
+let TABLE = [], TOT = [], tcur = 0, tused = new Set();
 // place the header words in the column layout (pdftotext -table): find this block's Total row there, take each word's
 // position in the lines above it and give it to the nearest number column; consecutive words of one column = one name
 function byTable(words, nums) {
   const re = new RegExp('(?:^|\\s)(?:Statewide |District )?Total\\s+' + nums.map(x => esc(x)).join('\\s+') + '(?![\\d,])');
-  const hits = TOT.filter(i => !tused.has(i) && re.test(TABLE[i])).sort((a, b) => Math.abs(a - tcur) - Math.abs(b - tcur) || a - b);
+  const hits = TOT.filter(i => re.test(TABLE[i])).sort((a, b) => Math.abs(a - tcur) - Math.abs(b - tcur) || a - b);
   for (const r of hits) {
     const line = TABLE[r], mt = line.match(re), x0 = mt.index + mt[0].indexOf('Total');
+    if (tused.has(r + ':' + x0)) continue;
     const cols = []; let p = x0 + 5;
     for (const x of nums) { const k = line.indexOf(x, p); cols.push(k + x.length / 2); p = k + x.length; }
     const after = line.slice(p).search(/\S/), xR = after >= 0 ? p + after - 1 : Infinity;
@@ -131,27 +137,33 @@ function byTable(words, nums) {
       for (const i of region) {
         for (const m of TABLE[i].matchAll(new RegExp('(?<=^|\\s)' + esc(w) + '(?=\\s|$)', 'g'))) {
           const key = i + ':' + m.index;
-          if (m.index >= x0 - 3 && m.index < xR && !used.has(key)) { hit = { key, c: m.index + w.length / 2 }; break; }
+          if (m.index >= x0 - 3 && m.index < xR && !used.has(key)) { hit = { key, s: m.index, e: m.index + w.length }; break; }
         }
         if (hit) break;
       }
       if (!hit) { pos.length = 0; break; }
-      used.add(hit.key); pos.push(hit.c);
+      used.add(hit.key); pos.push(hit);
     }
+    if (process.env.NEDBGW && words.includes(process.env.NEDBGW)) console.error('byTable', r, x0, xR, cols, words, pos);
     if (pos.length !== words.length) continue;
-    const col = pos.map(c => cols.reduce((bi, cc, i) => Math.abs(cc - c) < Math.abs(cols[bi] - c) ? i : bi, 0));
-    const out = []; let last = -1;
-    for (let i = 0; i < words.length; i++) {
-      if (col[i] !== last) { if (col[i] < last) { out.length = 0; break; } out.push([]); last = col[i]; }
-      out[out.length - 1].push(words[i]);
+    // the words come in reading order, one candidate after another: cut them into n runs, each run as narrow as possible
+    // (the smallest spread of word starts) and near its number column
+    const W = words.length, n = nums.length, cost = (i, j, k) => { const xs = pos.slice(i, j).map(p => p.s), ends = pos.slice(i, j).map(p => p.e); return Math.max(...xs) - Math.min(...xs) + 0.25 * Math.abs((Math.min(...xs) + Math.max(...ends)) / 2 - cols[k]); };
+    const best = Array.from({ length: n + 1 }, () => new Array(W + 1).fill(Infinity)), from = Array.from({ length: n + 1 }, () => new Array(W + 1).fill(-1));
+    best[0][0] = 0;
+    for (let k = 1; k <= n; k++) for (let j = k; j <= W; j++) for (let i = k - 1; i < j; i++) {
+      const v = best[k - 1][i] + cost(i, j, k - 1); if (v < best[k][j]) { best[k][j] = v; from[k][j] = i; }
     }
-    if (out.length === nums.length) { tused.add(r); tcur = r; return out.map(g => g.join(' ')); }
+    if (!(best[n][W] < Infinity)) continue;
+    const out = []; for (let k = n, j = W; k > 0; k--) { const i = from[k][j]; out.unshift(words.slice(i, j).join(' ')); j = i; }
+    tused.add(r + ':' + x0); tcur = r; return out;
   }
   return null;
 }
 function names(pieces, nums, info) {
   const n = nums.length;
   // a party in parentheses may wrap onto the next line: "(Legal Marijuana" "NOW)"
+  pieces = pieces.filter(p => !/^\(Write-?in\)$/i.test(p));   // a write-in candidate's label
   const P = []; for (let i = 0; i < pieces.length; i++) { let p = pieces[i]; if (/\(/.test(p) && !/\)/.test(p)) while (i + 1 < pieces.length && !/\)/.test(p)) p += ' ' + pieces[++i]; P.push(p); }
   const toks = P.join(' ').split(' ');
   if (toks.every(t => /^(Yes|No|For|Against|Retain|Repeal)$/.test(t))) return toks.slice(0, n).map(t => ({ name: t }));
@@ -159,22 +171,33 @@ function names(pieces, nums, info) {
   if (P.some(isParty)) {
     const out = []; let cur = [], wi = false;
     for (const p of P) {
-      if (isParty(p)) { out.push({ name: cur.join(' '), party: p.replace(/^\(|\)$/g, '') }); cur = []; wi = false; }
+      if (isParty(p)) { const party = p.replace(/^\(|\)$/g, ''); out.push({ name: cur.join(' '), party: /^Write-?In$/i.test(party) ? '' : party }); cur = []; wi = false; }
       else if (WRITEIN.test(p)) { if (cur.length) { out.push({ name: cur.join(' ') }); cur = []; } if (!wi) out.push({ name: 'Write-In Scattering', writein: true }); wi = true; }
       else { cur.push(p); wi = false; }
     }
     if (cur.length) out.push({ name: cur.join(' ') });
-    return out.length === n ? out : null;
+    if (out.length === n) return out;
+    P.splice(0, P.length, ...P.filter(p => !isParty(p)));   // "By Petition" printed under one name only: read the names by columns
   }
   // write-in column(s) at the end
   let tail = 0; while (P.length && WRITEIN.test(P[P.length - 1 - tail] || '')) tail++;
-  const wi = tail ? [{ name: 'Write-In Scattering', writein: true }] : [], Q = P.slice(0, P.length - tail), m = n - wi.length;
-  if (m === 1 && Q.length) return [{ name: Q.join(' ') }, ...wi];
-  const t = byTable(Q.join(' ').split(' '), nums.slice(0, m));
-  if (t) return [...t.map(name => ({ name })), ...wi];
+  const Q = P.slice(0, P.length - tail);
+  if (!Q.length) return null;
+  // the trailing "Write-In"/"Scatterings" is either its own column, or (2016) the status of a write-in candidate
+  const opts = tail ? [[{ name: 'Write-In Scattering', writein: true }], []] : [[]];
+  for (const wi of opts) {
+    const m = n - wi.length; if (m < 1) continue;
+    if (m === 1) return [{ name: Q.join(' ') }, ...wi];
+    const t = byTable(Q.join(' ').split(' '), nums.slice(0, m));
+    if (t && Q.length === m && t.join('|') !== Q.join('|')) info.disagree = Q;
+    if (t) return [...t.map(name => ({ name })), ...wi];
+  }
   info.fallback = true;
-  if (Q.length === m) return [...Q.map(name => ({ name })), ...wi];
-  if (Q.length === 2 * m) return [...Array.from({ length: m }, (_, i) => ({ name: Q[2 * i] + ' ' + Q[2 * i + 1] })), ...wi];
+  for (const wi of opts) {
+    const m = n - wi.length;
+    if (Q.length === m) return [...Q.map(name => ({ name })), ...wi];
+    if (Q.length === 2 * m) return [...Array.from({ length: m }, (_, i) => ({ name: Q[2 * i] + ' ' + Q[2 * i + 1] })), ...wi];
+  }
   return null;
 }
 
@@ -182,72 +205,112 @@ function names(pieces, nums, info) {
 function parseBook(file) {
   const L = pdftext(file, '-raw').split(/\r?\n/).map(sp).map(l => l.replace(/^(Statewide|District) Total\b/, 'Total'))
     .filter(l => l && !/^((General|Primary|Special) Election\b.*)?Page \| ?\d+$/i.test(l) && !/^(General|Primary|Special) Election - \w+ \d+, \d{4}$/.test(l));
-  TABLE = pdftext(file, '-table').split(/\r?\n/); TOT = TABLE.map((l, i) => /Total\s+[\d,]/.test(l) ? i : -1).filter(i => i >= 0); tcur = 0; tused.clear();
+  const T = pdftext(file, '-table').split(/\r?\n/), bk = { TABLE: T, TOT: T.map((l, i) => /Total\s+[\d,]/.test(l) ? i : -1).filter(i => i >= 0), tused: new Set(), tcur: 0 };
   countiesFrom(L);
   const s = L.findIndex(l => l === 'Federal Offices'); let e = L.findIndex((l, i) => i > s && /^Historical Tabulation\b/.test(l));
   if (s < 0) throw new Error('no Federal Offices in ' + file);
   if (e < 0) e = L.length;
-  const blocks = []; let cur = null, buf = [];
+  const blocks = []; let cur = null, buf = [], pend = [];
   const ctx = { o: null, sub: null, judge: null, party: null, mag: null, bycd: false };
+  const heading = l => { const c = classify(l); return ['sub', 'judge', 'party', 'bycd'].includes(c.t) || (c.t === 'office' && !c.keep); };
   for (let i = s; i < e; i++) {
     const l = L[i];
+    // county rows: continue the current contest (a header repeated on a continued page is dropped), unless a new heading came
+    // first (2016: "Subdistrict 10 Darwin B. Anderson" "Platte 2,605" "Total 2,605" - a row printed above its Total)
+    const one = l.match(/^(.+?) ((?:[\d,]+ )*[\d,]+)$/), early = one && isCounty(one[1]) && buf.some(heading);
+    if (early) { pend.push({ label: one[1], v: one[2].split(' ').map(num) }); continue; }
     const rows = cur && rowsOf(l, cur.nums.length);
-    if (rows) { buf = []; cur.rows.push(...rows); continue; }       // county rows (a header repeated on a continued page is dropped)
-    if (/^Total( [\d,]+)+$/.test(l)) {
+    if (rows) { buf = []; cur.rows.push(...rows); continue; }
+    const nofile = /^Total \*No Candidate Filed\*$/.test(l);
+    if (/^Total( [\d,]+)+$/.test(l) || nofile) {
       if (DBG) DBG.push('##### ' + file.split(/[\\/]/).pop());
       const pieces = header(buf, ctx);
       if (DBG) DBG.push('TOTAL  ' + l);
-      cur = { ...ctx, sub: ctx.sub && { ...ctx.sub }, pieces, nums: l.split(' ').slice(1), rows: [] };
-      ctx.mag = null;
-      blocks.push(cur); buf = []; continue;
+      buf = [];
+      if (nofile) { NOFILE.push({ ...ctx, sub: ctx.sub && { ...ctx.sub } }); cur = null; pend = []; continue; }
+      const nums = l.split(' ').slice(1);
+      if (pend.some(r => r.v.length !== nums.length)) throw new Error('row above a Total with the wrong column count: ' + JSON.stringify(pend));
+      cur = { ...ctx, sub: ctx.sub && { ...ctx.sub }, pieces, nums, rows: pend, bk };
+      pend = []; ctx.mag = null;
+      blocks.push(cur); continue;
     }
     buf.push(l);
   }
   return blocks;
 }
+// contests the book prints with "No Filing" / "*No Candidate Filed*" (no candidate, no votes): listed in notes
+let NOFILE = [];
 // interpret the lines before a Total row: headings update ctx; the lines after the last heading are the candidates
 function header(buf, ctx) {
   const B = [];
   for (let i = 0; i < buf.length; i++) {
     let l = buf[i];
-    if (/^Member of (the )?Board of Governors$/.test(l) && buf[i + 1]) l += ' ' + buf[++i];
-    else if (/(Natural Resources|Public Power|Public Power and|Power and Irrigation|Reclamation)$/.test(l) && /^District\b/.test(buf[i + 1] || '')) l += ' ' + buf[++i];
+    // a heading broken over two lines ("Metropolitan Community" "College", "Congressional" "District 02", "Dawson" "Subdivision")
+    const nx = buf[i + 1];
+    if (nx && /-\s*\d+$/.test(l) && /^Year Term$/.test(nx)) l += ' ' + buf[++i];
+    else if (nx && classify(l).t === 'text' && classify(nx).t === 'text' && ['office', 'sub', 'term'].includes(classify(l + ' ' + nx).t)) l += ' ' + buf[++i];
     B.push(l);
   }
   let pieces = [];
-  for (const l of B) {
-    const c = classify(l);
+  for (let i = 0; i < B.length; i++) {
+    const l = B[i], c = classify(l);
     if (DBG) DBG.push(c.t.padEnd(7) + l);
-    if (c.t === 'office') { ctx.o = c.o; ctx.sub = null; ctx.judge = null; if (!c.keep) { ctx.party = null; ctx.bycd = false; ctx.mag = null; } pieces = c.o.rest ? [c.o.rest] : []; if (c.o.k === 'ussen') { const r = subRest(c.o.rest || ''); ctx.sub = { kind: null, n: null, term: r.term, rem: r.rem }; pieces = []; } }
-    else if (c.t === 'sub') { ctx.sub = c; ctx.judge = null; if (c.mag) ctx.mag = c.mag; pieces = c.rest ? [c.rest] : []; }
+    if (c.t === 'office') {
+      ctx.o = c.o; ctx.sub = null; ctx.judge = null; ctx.term = null; if (!c.keep) { ctx.party = null; ctx.bycd = false; ctx.mag = null; }
+      pieces = c.o.rest ? [c.o.rest] : [];
+      if (c.o.k === 'ussen') { const r = subRest(c.o.rest || ''); ctx.sub = { kind: null, n: null, term: r.term, rem: r.rem }; pieces = []; }
+    }
+    else if (c.t === 'sub') {
+      ctx.sub = { ...c }; ctx.judge = null; if (c.mag) ctx.mag = c.mag; if (!c.term && ctx.term) ctx.sub.term = ctx.term; ctx.term = null;
+      if (/No Filing|No Candidate/i.test(c.rest)) { NOFILE.push({ ...ctx, sub: { ...ctx.sub } }); pieces = []; continue; }
+      pieces = c.rest ? [c.rest] : [];
+      const j = c.rest && classify(c.rest.replace(/^-\s*/, ''));   // 2016: "District 8 - Judge Karin Noakes Yes No"
+      if (j && j.t === 'judge') { ctx.judge = j.name; pieces = j.rest ? [j.rest] : []; }
+    }
+    else if (c.t === 'term') { if (ctx.sub && !ctx.sub.term && pieces.length === 0) ctx.sub.term = c.term; else ctx.term = c.term; pieces = []; }
     else if (c.t === 'judge') { ctx.judge = c.name; pieces = c.rest ? [c.rest] : []; }
     else if (c.t === 'party') { ctx.party = c.party; pieces = []; }
     else if (c.t === 'mag') { ctx.mag = c.mag; pieces = []; }
     else if (c.t === 'bycd') { ctx.bycd = true; pieces = []; }
-    else if (c.t === 'marker') pieces = c.rest ? [c.rest] : [];
-    else if (c.t === 'ignore') pieces = [];
+    else if (c.t === 'marker') { if (c.rest || i < B.length - 1) pieces = c.rest ? [c.rest] : []; }   // 2016: "Candidate" may follow the names
+    else if (c.t === 'ignore' || c.t === 'unopp') pieces = [];
     else pieces.push(l);
   }
   return pieces;
 }
 
 const b = builder(st), checks = [], sources = {}, notes = [], fallbacks = [], seen = new Map(), maxTerm = new Map();
-const all = [], errors = [];
+const all = [], errors = [], nofile = [];
 for (const [y, kind, p, label] of BOOKS) {
   const url = D + p, src = { url, label };
   (sources[y] = sources[y] || []).push({ url, label });
   const file = get(st, url, decodeURIComponent(p.split('/').pop()));
   const blocks = parseBook(file);
+  for (const nf of NOFILE) nofile.push({ y, kind, ...nf }); NOFILE = [];
   for (const bl of blocks) { bl.y = y; bl.kind = kind; bl.src = src; all.push(bl); if (bl.sub && bl.sub.term && bl.o) { const k = offKey(bl); maxTerm.set(k, Math.max(maxTerm.get(k) || 0, bl.sub.term)); } }
   console.error(`  ${y} ${EL[kind]}: ${blocks.length} contests`);
 }
 function offKey(bl) { return bl.o.k + '|' + (bl.o.office || '') + '|' + (bl.o.jur || ''); }
-
-for (const bl of all) {
-  const { y, kind, o: O, src } = bl, el = `${y} ${EL[kind]}`;
-  if (!O) { errors.push(`${el}: a contest before any office heading: ${JSON.stringify(bl.pieces)}`); continue; }
-  const info = {}, cand = names(bl.pieces, bl.nums, info);
-  const sub = bl.sub || {};
+// two-column pages: the text layer can give a district's first contests in the right-hand column before its heading, so they
+// read as the end of the previous district. A local contest at the end of one district whose counties appear in none of
+// that district's other contests but in the next district's contests belongs to the next district.
+function reassign(blocks, el) {
+  const cs = bl => new Set(bl.rows.map(r => r.label.replace(/\s*\(.*$/, '')));
+  const segs = []; for (const bl of blocks) { if (!bl.o) continue; const k = offKey(bl); if (!segs.length || segs[segs.length - 1].k !== k) segs.push({ k, b: [] }); segs[segs.length - 1].b.push(bl); }
+  for (let s = 0; s + 1 < segs.length; s++) {
+    const S = segs[s].b, T = segs[s + 1].b; if (S[0].o.k !== 'k' || T[0].o.k !== 'k') continue;
+    const tc = new Set(T.flatMap(bl => [...cs(bl)]));
+    let i = S.length - 1;
+    while (i > 0) {
+      const own = new Set(S.slice(0, i).flatMap(bl => [...cs(bl)])), c = [...cs(S[i])];
+      if (c.some(x => own.has(x)) || !c.some(x => tc.has(x))) break;
+      i--;
+    }
+    for (const bl of S.splice(i + 1)) { console.error(`  ${el}: ${bl.sub ? bl.sub.kind + ' ' + (bl.sub.n || '') : ''} (${[...cs(bl)].join(', ')}) moved from ${S[0].o.office} to ${T[0].o.office}`); bl.o = T[0].o; T.unshift(bl); }
+  }
+}
+function describe(bl) {
+  const O = bl.o, sub = bl.sub || {};
   const dnum = sub.n || null, dlabel = sub.kind ? sp(sub.kind + (sub.n ? ' ' + sub.n : '')) : null;
   let o, office, d = null, jur = null;
   switch (O.k) {
@@ -261,12 +324,33 @@ for (const bl of all) {
     case 'k': o = 'k'; office = O.office; jur = O.jur; d = dlabel; break;
     case 'b': o = 'b'; office = O.office; d = O.d; break;
   }
-  const what = `${y} ${kind === 'g' ? '' : EL[kind] + ' '}${office}${d ? ' ' + d : ''}${jur && o !== 'k' ? '' : ''}${bl.party ? ' (' + bl.party + ')' : ''}${sub.term ? ' ' + sub.term + '-year' : ''}`;
+  const what = `${bl.y} ${bl.kind === 'g' ? '' : EL[bl.kind] + ' '}${office}${d ? ' ' + d : ''}${bl.party ? ' (' + bl.party + ')' : ''}${sub.term ? ' ' + sub.term + '-year' : ''}`;
+  return { o, office, d, jur, what };
+}
+
+// the terms printed for each contest heading (same election, office, district): a shorter term next to a longer or unlabeled
+// one for the same seat is the unexpired term
+const terms = new Map();
+for (const bl of all) {
+  if (!bl.o) continue;
+  const { o, office, d, jur } = describe(bl), k = [`${bl.y} ${EL[bl.kind]}`, o, office, d, jur, bl.kind === 'p' ? (bl.party || 'nonpartisan') : null].join('|');
+  terms.set(k, [...(terms.get(k) || []), (bl.sub || {}).term || null]);
+}
+for (const bl of all) {
+  const { y, kind, o: O, src } = bl, el = `${y} ${EL[kind]}`;
+  if (!O) { errors.push(`${el}: a contest before any office heading: ${JSON.stringify(bl.pieces)}`); continue; }
+  ({ TABLE, TOT, tused, tcur } = bl.bk);
+  const info = {}, cand = names(bl.pieces, bl.nums, info);
+  bl.bk.tcur = tcur;
+  const sub = bl.sub || {};
+  const { o, office, d, jur, what } = describe(bl);
   if (!cand) { errors.push(`${what}: ${bl.nums.length} totals, name pieces ${JSON.stringify(bl.pieces)}`); continue; }
+  if (info.disagree) fallbacks.push(`${what}: one name per line ${JSON.stringify(info.disagree)} but columns give ${JSON.stringify(cand.map(c => c.name))}`);
   if (info.fallback) fallbacks.push(`${what}: ${JSON.stringify(bl.pieces)} -> ${JSON.stringify(cand.map(c => c.name))}`);
   const term = sub.term, mt = maxTerm.get(offKey(bl)) || 0;
-  const isSp = !!(sub.rem || (O.k === 'leg' && term === 2) || (term && term < mt));
   const primary = kind === 'p' ? (bl.party || 'nonpartisan') : null;
+  const sib = (terms.get([el, o, office, d, jur, primary].join('|')) || []).filter(t => t !== term);
+  const isSp = !!(sub.rem || (O.k === 'leg' && term === 2) || (term && term < mt) || (term && sib.some(t => !t || t > term)));
   const key = [el, o, office, d, jur, isSp, primary].join('|');
   if (seen.has(key)) { errors.push(`${what}: two contests with the same heading ${JSON.stringify(bl.pieces)}`); continue; }
   seen.set(key, 1);
@@ -284,6 +368,10 @@ for (const bl of all) {
     }
     b.add({ ...base, name, party });
   });
+}
+for (const el of [...new Set(nofile.map(x => x.y + '|' + x.kind))]) {
+  const [y, kind] = el.split('|'), list = nofile.filter(x => x.y + '|' + x.kind === el).map(x => describe(x).what.replace(/^\d{4} (\w+ Election (- [^A-Z]*)?)?/, '').replace(/^\d{4} /, ''));
+  notes.push({ y: +y, text: `${y} ${EL[kind]}: the canvass book prints these contests with "No Filing" / "No Candidate Filed" and no votes: ${list.join('; ')}` });
 }
 if (COUNTIES.size !== 93) throw new Error(`${COUNTIES.size} county names in the registered-voter tables: ${[...COUNTIES].join(', ')}`);
 if (DBG) fs.writeFileSync(process.env.NEDBG, DBG.join('\n'));

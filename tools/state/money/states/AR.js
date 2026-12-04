@@ -225,10 +225,10 @@ function rosterMatch(roster, office, district, first, last) {
   const LG = JSON.parse(L.text(post('legacy-reports.json', 'PublicLegacyFiledReport/GetPublicLegacyFiledReport', { pageNumber: 1, pageSize: 100000, moduleName: 'CF' }))).data;
   if (LG.items.length !== LG.totalItems) throw new Error('legacy list truncated');
   const legItems = LG.items.filter(x => x.filerTypeCode === 'CAN' && OFF_LEG[x.officeType]);
-  await postMany(legItems.map(x => ({ name: `legacy/${x.filerReportGuid}.pdf`, ep: 'PublicFiledReportAndDownload/LegacyDownloadDocument', body: { filerReportGuid: x.filerReportGuid, fileName: 'x' } })));
+  if (!process.env.AR_TEST) await postMany(legItems.map(x => ({ name: `legacy/${x.filerReportGuid}.pdf`, ep: 'PublicFiledReportAndDownload/LegacyDownloadDocument', body: { filerReportGuid: x.filerReportGuid, fileName: 'x' } })));
   const regs = new Map(); for (const x of legItems) { const k = x.legacyFilerRegistrationID; regs.set(k, [...(regs.get(k) || []), x]); }
   let legRecords = 0;
-  for (const [rid, items] of regs) {
+  for (const [rid, items] of process.env.AR_TEST ? [...regs].filter(([, it]) => it.every(x => fs.existsSync(path.join(DIR, `legacy/${x.filerReportGuid}.pdf`)))).slice(0, +process.env.AR_TEST) : regs) {
     // one version per report (name + period): the latest filed; an amendment filed the same day wins
     const v = new Map(); for (const x of items) { const k = [x.fileName, x.reportStartDate, x.reportEndDate].join('|'); const p = v.get(k); const fx = mdy(x.filedDate), fp = p && mdy(p.filedDate); if (!p || fx > fp || (fx === fp && x.reportVersion === 'Amended' && p.reportVersion !== 'Amended')) v.set(k, x); }
     const reps = [...v.values()].sort((a, b) => (mdy(a.reportEndDate) || '').localeCompare(mdy(b.reportEndDate) || '') || (mdy(a.filedDate) || '').localeCompare(mdy(b.filedDate) || ''));

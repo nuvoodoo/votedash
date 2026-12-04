@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Delaware Department of Elections: every result the department publishes for 2016-2026, every contest in each file.
 // Elections are discovered from the department's own index pages (election_archive.html, results.html) and named as
 // the archive's "Election Name" column prints them.
@@ -29,7 +29,7 @@ const partyName = p => clean(p).replace(/\s+party$/i, '').toLowerCase().replace(
 
 // ---------- election names, as the department's archive prints them ----------
 const ARCH = text(get(st, BASE + '/elections/election_archive.html', 'idx/election_archive.html'));
-const ARCH_ROWS = [...ARCH.matchAll(/<td data-label="Election Date">([^<]*)<\/td>\s*<td data-label="Election Name">([^<]*)<\/td>\s*<td data-label="Results">([\s\S]*?)<\/td>/g)].map(m => ({ date: clean(m[1]), name: clean(m[2]), html: m[3] }));
+const ARCH_ROWS = [...ARCH.matchAll(/<td data-label="Election Date">([^<]*)<\/td>\s*<td [^>]*data-label="Election Name">((?:[^<]|<br\s*\/?>)*)<\/td>\s*<td data-label="Results">([\s\S]*?)<\/td>/g)].map(m => ({ date: clean(m[1]), name: clean(m[2].replace(/<br\s*\/?>/g, ' ')), html: m[3] }));
 const elOf = frag => { const r = ARCH_ROWS.find(r => r.html.includes(frag)); if (!r) throw new Error('not in election archive: ' + frag); return r.name; };
 
 // ---------- contest classification ----------
@@ -59,7 +59,10 @@ function classify(title, eds) {
     if (/^LEVY COURT/.test(rest)) jur = 'Kent County';
     else if (/^(MAYOR|CITY |PRESIDENT OF CITY COUNCIL)/.test(rest)) jur = 'City of Wilmington';
     else if (eds && EDMAP) {
-      const c = new Set([...eds].map(e => EDMAP.county.get(e)));
+      // an election district missing from the 2020 report takes its representative district's county when every mapped
+      // election district of that representative district lies in one county
+      const byRd = e => { const s = new Set([...EDMAP.county].filter(([k]) => k.slice(0, 2) === e.slice(0, 2)).map(([, v]) => v)); return s.size === 1 ? [...s][0] : undefined; };
+      const c = new Set([...eds].map(e => EDMAP.county.get(e) || byRd(e)));
       if (c.size !== 1 || c.has(undefined)) throw new Error(`${t}: election districts span ${[...c].join(',')}`);
       jur = [...c][0];
     } else throw new Error('no jurisdiction for ' + t);
@@ -98,11 +101,9 @@ function resultsCsv(file, electionname) {
 }
 // sum unit rows into contests, add them, and compare with official totals (rows of { title, name, party, v })
 function importUnits({ y, el, status, rows, primary, src, official, offLabel, superseded = new Set(), sp = false }) {
-  const edsBy = new Map();
-  for (const r of rows) { const k = r.title.toUpperCase(); if (!edsBy.has(k)) edsBy.set(k, new Set()); if (r.ed) edsBy.get(k).add(r.ed); }
   const ours = new Map();
   for (const r of rows) {
-    const c = classify(r.title, edsBy.get(r.title.toUpperCase()));
+    const c = classify(r.title);
     const pr = primary ? partyName(r.party) : null;
     const k = ckey(c, pr) + '|' + r.name;
     ours.set(k, (ours.get(k) || 0) + r.v);
@@ -111,7 +112,7 @@ function importUnits({ y, el, status, rows, primary, src, official, offLabel, su
   }
   if (!official) return ours;
   const off = new Map();
-  for (const r of official) { const c = classify(r.title, edsBy.get(r.title.toUpperCase())); const k = ckey(c, primary ? partyName(r.party) : null) + '|' + r.name; off.set(k, (off.get(k) || 0) + r.v); }
+  for (const r of official) { const c = classify(r.title); const k = ckey(c, primary ? partyName(r.party) : null) + '|' + r.name; off.set(k, (off.get(k) || 0) + r.v); }
   for (const k of new Set([...ours.keys(), ...off.keys()])) check(`${y} ${el} ${k} vs ${offLabel}`, ours.has(k) ? ours.get(k) : null, off.has(k) ? off.get(k) : null);
   return ours;
 }
@@ -169,7 +170,9 @@ function txtElection({ y, dir, el, primary, sp = false }) {
       i += 2; continue;
     }
     if (!group) continue;
-    if (/^\d\d-\d\d$/.test(f[0])) { c.eds.add(f[0]); for (const g of group) g.e.v += num(f[g.col] || 0) || 0; }
+    // stwres prints the election district as ED-RD ("08-41" = election district 8 of representative district 41); the
+    // report pages print RD-ED ("Election District 41-08")
+    if (/^\d\d-\d\d$/.test(f[0])) { c.eds.add(f[0].slice(3) + '-' + f[0].slice(0, 2)); for (const g of group) g.e.v += num(f[g.col] || 0) || 0; }
     else if (f[0] === 'Cand Tot') { for (const g of group) g.e.candTot = num(f[g.col]); closed = true; }
   }
   const seen = {};
@@ -218,7 +221,7 @@ for (const [y, id, primary] of [[2020, 'PP2020', true], [2020, 'PR2020', true], 
 {
   const doc = 'GE2022_RD21_Recount_Official_Order.pdf', url = `${BASE}/elections/resultsarchive/elect22/elect22_general/${doc}`;
   get(st, url);
-  const src = addSrc(2022, 'Delaware Board of Canvass (New Castle County), Order: Recount pursuant to 15 Del. C. § 5702(e), State Representative District 21, November 14, 2022 (scanned; transcribed)', url);
+  const src = addSrc(2022, 'Delaware Board of Canvass (New Castle County), Order: Recount pursuant to 15 Del. C. sec. 5702(e), State Representative District 21, November 14, 2022 (scanned; transcribed)', url);
   const T = csv(text(path.join(RAW, st, 'transcribed', doc.replace(/\.pdf$/, '.csv')))).filter(r => r.length > 4).slice(1).map(r => ({ page: r[1], figure: r[2], name: r[3], v: num(r[4]) }));
   const el = elOf('/reports/GE2022.html'), html = id => `${BASE}/reports/${id}.html`;
   const match = n => { const sur = n.toUpperCase().split(' ').pop(); const m = rd21canvass.filter(x => x.name.toUpperCase().includes(sur)); if (m.length !== 1) throw new Error('RD21 name ' + n); return m[0]; };
@@ -249,8 +252,7 @@ for (const [y, id, primary] of [[2026, 'PR2026', true], [2026, 'GE2026', false]]
   importCheckOnly({ y, el, rows, primary, official: resultsCsv(get(st, od, 'opendata_4hbv-7brf_all.csv'), el), offLabel: 'open-data results CSV' });
 }
 function importCheckOnly({ y, el, rows, primary, official, offLabel }) {
-  const edsBy = new Map(); for (const r of rows) { const k = r.title.toUpperCase(); if (!edsBy.has(k)) edsBy.set(k, new Set()); edsBy.get(k).add(r.ed); }
-  const sum = (list) => { const m = new Map(); for (const r of list) { const c = classify(r.title, edsBy.get(r.title.toUpperCase())); const k = ckey(c, primary ? partyName(r.party) : null) + '|' + r.name; m.set(k, (m.get(k) || 0) + r.v); } return m; };
+  const sum =(list) => { const m = new Map(); for (const r of list) { const c = classify(r.title); const k = ckey(c, primary ? partyName(r.party) : null) + '|' + r.name; m.set(k, (m.get(k) || 0) + r.v); } return m; };
   const ours = sum(rows), off = sum(official);
   for (const k of new Set([...ours.keys(), ...off.keys()])) check(`${y} ${el} ${k} vs ${offLabel}`, ours.has(k) ? ours.get(k) : null, off.has(k) ? off.get(k) : null);
 }

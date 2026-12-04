@@ -20,8 +20,9 @@
 // in-kind expenditures likewise; candidate list totals = summary cumulative totals; latest report: beginning balance +
 // monetary contributions - monetary expenditures = stated ending balance.
 // Matching: the agency publishes no district for a candidate. A roster officeholder is linked on office + first and last
-// name, anchored on a unique match in the 2024 or 2026 general election cycle; earlier cycles are linked only when the
-// registration also gives the same town of residence as that anchor. Everything else ships with id null.
+// name (or the filed first name beginning with the roster's short form, Phil -> PHILIP), anchored on the 2024 and 2026
+// general election registrations (left unlinked if those give two different towns in one cycle); earlier cycles are
+// linked only when the registration gives the same town of residence. Everything else ships with id null.
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
@@ -77,13 +78,15 @@ function links(roster, regs) {
   const claims = new Map();
   for (const p of roster) {
     const { first, last } = nameKey(p), offs = OFFICE[p.office] || [];
-    const hits = regs.filter(c => offs.includes(c.office) && fold(c.lastName).split(' ').includes(last) && fold(c.firstName).split(' ')[0] === first);
+    // first name as filed, or the filed first name beginning with the roster's short form (Phil -> PHILIP)
+    const hits = regs.filter(c => { const f = fold(c.firstName).split(' ')[0]; return offs.includes(c.office) && fold(c.lastName).split(' ').includes(last) && (f === first || (first.length >= 3 && f.startsWith(first))); });
     const anchors = hits.filter(c => ANCHOR.test(c.electionCycle));
-    const towns = [...new Set(anchors.map(c => fold(c.town)))];
-    const perCycle = new Map(); for (const c of anchors) perCycle.set(c.electionCycle, (perCycle.get(c.electionCycle) || 0) + 1);
-    if (!anchors.length || towns.length !== 1 || !towns[0] || [...perCycle.values()].some(n => n > 1)) { notes.push(`${p.name} (${p.office}${p.district ? ' ' + p.district : ''}): ${anchors.length} 2024/2026 registrations by name and office, towns ${towns.join('/') || 'none'}`); continue; }
-    const cyc = new Map(); for (const c of hits.filter(c => fold(c.town) === towns[0])) (cyc.get(c.electionCycle) || cyc.set(c.electionCycle, []).get(c.electionCycle)).push(c);
-    for (const cs of cyc.values()) if (cs.length === 1) (claims.get(cs[0].registrationGuid) || claims.set(cs[0].registrationGuid, []).get(cs[0].registrationGuid)).push(p);
+    const towns = new Set(anchors.map(c => fold(c.town)).filter(Boolean));
+    // two different towns of residence in the same cycle under one name and office could be two people
+    const perCycle = new Map(); for (const c of anchors) if (fold(c.town)) (perCycle.get(c.electionCycle) || perCycle.set(c.electionCycle, new Set()).get(c.electionCycle)).add(fold(c.town));
+    if (!anchors.length || [...perCycle.values()].some(s => s.size > 1)) { notes.push(`${p.name} (${p.office}${p.district ? ' ' + p.district : ''}): ${anchors.length} 2024/2026 registrations by name and office${anchors.length ? ', different towns in one cycle' : ''}`); continue; }
+    // every 2024/2026 registration under that name and office, and earlier ones from the same town(s)
+    for (const c of hits.filter(c => ANCHOR.test(c.electionCycle) || towns.has(fold(c.town)))) (claims.get(c.registrationGuid) || claims.set(c.registrationGuid, []).get(c.registrationGuid)).push(p);
   }
   for (const [g, ps] of claims) if (ps.length === 1) byGuid.set(g, ps[0]); else notes.push(`registration ${g} matches ${ps.map(p => p.name).join(' / ')}: left unlinked`);
   return { byGuid, notes };
@@ -164,7 +167,7 @@ async function main() {
 
   const notes = [
     'The agency publishes no legislative district for a candidate registration; district is filled only for registrations linked to a current officeholder.',
-    'Officeholder links: office + first and last name, anchored on a unique 2024 or 2026 general election registration; earlier cycles linked only with the same town of residence.',
+    'Officeholder links: office + first and last name, anchored on the 2024 and 2026 general election registrations; earlier cycles linked only with the same town of residence.',
     'Contributors exclude the agency\'s "Under Threshold - Name Withheld" lump lines (still counted in raised). Loans are listed under the lender. The agency publishes no employer or occupation.',
     'cash = ending balance on the registration\'s latest filed report; null when no report is filed.',
   ];

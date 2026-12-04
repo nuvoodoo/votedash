@@ -118,29 +118,32 @@ function main() {
         const o = officeOf(officeSought); if (!o) continue;
         const k = [mecid, y, o.office, o.district].join('|');
         const r = recs.get(k) || recs.set(k, { mecid, y, committee, cand, party, o, status, dates: [] }).get(k);
-        r.dates.push(date);
+        r.dates.push(date.replace(/^(\d\d)\/(\d\d)\/(\d{4})$/, '$3-$1-$2'));
       }
     }
   }
 
-  // officeholders: same office (and district for the legislature), same surname, same first initial; one committee only
+  // officeholders: same office (and district for the legislature) and surname, and either the same first initial of the
+  // candidate's name as MEC files it or the officeholder's first name in the committee's name ("Kathy Steinhoff for the
+  // 45th" for candidate Mary Steinhoff); for a legislative seat, also the only candidate of that surname MEC lists for the
+  // seat. All matching records must be one person (same first and last name as filed, any number of committees).
   const roster = JSON.parse(fs.readFileSync(path.join(ROSTER, ST + '.json'), 'utf8'));
-  const link = new Map(), unlinked = [];
+  const person = r => { const c = norm(r.cand).split(' '); return c[0] + ' ' + c[c.length - 1]; };
+  const link = new Map(), unlinked = [], loose = [];
   for (const p of roster) {
     const t = norm(p.name).split(' '), first = t[0], last = t[t.length - 1];
-    const hits = new Set();
-    for (const r of recs.values()) {
-      if (r.o.kind !== p.office || (LEGIS[r.o.office] && r.o.district !== String(+p.district))) continue;
-      const c = norm(r.cand).split(' ');
-      if (c[c.length - 1] === last && c[0][0] === first[0]) hits.add(r.mecid);
-    }
-    if (hits.size === 1) link.set([...hits][0] + '|' + p.office + '|' + (p.district || ''), p);
-    else unlinked.push(`${p.name} (${p.office} ${p.district || ''}): ${hits.size ? hits.size + ' committees match' : 'no MEC committee for this office'}`);
+    const seat = [...recs.values()].filter(r => r.o.kind === p.office && (!LEGIS[r.o.office] || r.o.district === String(+p.district)) && norm(r.cand).split(' ').pop() === last);
+    const strict = seat.filter(r => norm(r.cand)[0] === first[0] || norm(r.committee).split(' ').includes(first));
+    let hits = strict;
+    if (!strict.length && LEGIS[p.office === 'lower' ? 'State Representative' : 'State Senator'] && new Set(seat.map(person)).size === 1) { hits = seat; loose.push(`${p.name} = ${seat[0].cand} (${p.office} ${p.district})`); }
+    const people = new Set(hits.map(person));
+    if (people.size === 1) for (const r of hits) link.set(r, p);
+    else unlinked.push(`${p.name} (${p.office} ${p.district || ''}): ${people.size ? [...people].join(' / ') + ' match' : 'no MEC committee for this office'}`);
   }
 
   const filers = [];
   for (const r of [...recs.values()].sort((a, b) => a.y - b.y || a.cand.localeCompare(b.cand))) {
-    const p = link.get(r.mecid + '|' + r.o.kind + '|' + (LEGIS[r.o.office] ? r.o.district : '')) || null;
+    const p = link.get(r) || null;
     filers.push({
       name: r.cand, office: r.o.office, district: r.o.district, party: r.party || null, committee: r.committee, id: p ? p.id : null,
       mecid: r.mecid, status: r.status === 'A' ? 'active' : r.status === 'T' ? 'terminated' : r.status,
@@ -149,6 +152,7 @@ function main() {
       src: { url: ELECTION, label: `MEC Candidates by Election, ${r.y} (MEC ID ${r.mecid})` },
     });
   }
+  if (loose.length) console.log('linked as the only candidate of that surname for the seat (' + loose.length + '):\n  ' + loose.join('\n  '));
   if (unlinked.length) console.log('officeholders not linked (' + unlinked.length + '):\n  ' + unlinked.join('\n  '));
   console.log('elections read:', elections.map(e => `${e.date}:${e.rows}`).join(' '));
   console.log('filer records:', filers.length, 'linked:', filers.filter(f => f.id).length, 'committees:', new Set(filers.map(f => f.mecid)).size);

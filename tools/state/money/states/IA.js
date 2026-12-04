@@ -9,7 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { RAW, get, pdf, num, write } = require('../lib');
+const { RAW, get, num, write } = require('../lib');
 
 const ST = 'IA';
 const API = 'https://webapp.iecdb.iowa.gov/api/';
@@ -42,11 +42,14 @@ function period(desc, year, due) {
   if (/^January 1 through December 31$/i.test(d) || /^Report due Jan\w* 19\w* (whole year )?for ALL (committees )?non-election year/i.test(d)) return [`${Y}-01-01`, `${Y}-12-31`, true];
   if (/^Jan(uary)? 1 through May 14$/i.test(d)) return [`${Y}-01-01`, `${Y}-05-14`, true];
   if (/^May 15 through Tuesday Preceding Primary$/i.test(d)) return due ? [`${Y}-05-15`, addDays(due, -3), true] : [null, null, false];
-  if (/^May 15 through July 14 OR Wed/i.test(d)) return [null, `${Y}-07-14`, true];
+  // "May 15 ... OR Wed. preceding primary ...": starts the day after the pre-primary report, never before May 15 (the 5th
+  // element is that earliest start)
+  if (/^May 15 through July 14 OR Wed/i.test(d)) return [null, `${Y}-07-14`, true, null, `${Y}-05-15`];
+  if (/^October 15 through December 31$/i.test(d)) return [`${Y}-10-15`, `${Y}-12-31`, true];
+  if (/^Oct\. 15 (OR|through) (Dec\. 31 or +)?Wed.*Dec\. 31$/i.test(d)) return [null, `${Y}-12-31`, true, null, `${Y}-10-15`];
   if (/^May 15 through July 14$/i.test(d)) return [`${Y}-05-15`, `${Y}-07-14`, true];
   if (/^July 15 through October 14$/i.test(d)) return [`${Y}-07-15`, `${Y}-10-14`, true];
   if (/^Oct\. 15 through Tuesday Preceding General$/i.test(d)) return due ? [`${Y}-10-15`, addDays(due, -3), true] : [null, null, false];
-  if (/^(Oct\. 15 (OR|through) Wed.*Dec\. 31|Oct\. 15 through Dec\. 31 or +Wed.*Dec\. 31|October 15 through December 31)$/i.test(d)) return [null, `${Y}-12-31`, true];
   // other (special-election and one-off) reports: the regular report due on the 19th of Jan/May/Jul/Oct covers through the
   // usual period end; any other special-election report covers through 5 days before its due date
   if (due) {
@@ -55,7 +58,9 @@ function period(desc, year, due) {
     if (m === '05-19') return [null, `${due.slice(0, 4)}-05-14`, true];
     if (m === '07-19' || m === '07-21') return [null, `${due.slice(0, 4)}-07-14`, true];
     if (m === '10-19' || m === '10-20') return [null, `${due.slice(0, 4)}-10-14`, true];
-    if (/Special Election|Special .*Election|before .*election|Prior to .*Election/i.test(d)) return [null, addDays(due, -5), true];
+    // pre-election special reports: the period end is not stated anywhere the Board publishes; the items listed on such
+    // reports do not follow one rule, so these get no itemized check (sure = false)
+    if (/Special Election|Special .*Election|before .*election|Prior to .*Election/i.test(d)) return [null, addDays(due, -5), false];
   }
   return [null, null, false];
 }
@@ -77,8 +82,16 @@ function periodOf(desc, year, due) {
 const AMT = /^\(?-?\$-?[\d,]+\.\d\d\)?$/;
 const amt = a => (/[-(]/.test(a) ? -1 : 1) * cents(a.replace(/[()$-]/g, ''));
 const LINES = { start: 'Cash On Hand At Start Of Period', A: 'Schedule A: Cash Contributions Total', F1: 'Schedule F1: Loans Received Total', H2: 'Schedule H2: Campaign Property Sales', sub: 'Sub-Total', B: 'Schedule B: Expenditure Total', F2: 'Schedule F2: Cash Loan Repayments', end: 'Cash on Hand at End of Period', E: 'Schedule E: In-Kind Contributions' };
+// page-1 text of a PDF (pdftotext), cached next to the PDF in RAW/IA/txt/{file}.{mode}.txt
+function page1(f, mode) {
+  const c = path.join(path.dirname(f), 'txt', path.basename(f) + '.' + mode + '.txt');
+  if (fs.existsSync(c)) return fs.readFileSync(c, 'utf8');
+  const t = execFileSync('pdftotext', ['-enc', 'UTF-8', '-' + mode, '-f', '1', '-l', '1', f, '-'], { encoding: 'utf8', windowsHide: true });
+  fs.mkdirSync(path.dirname(c), { recursive: true }); fs.writeFileSync(c, t);
+  return t;
+}
 function summary(f) {
-  const raw = execFileSync('pdftotext', ['-raw', '-f', '1', '-l', '1', f, '-'], { encoding: 'utf8', windowsHide: true });
+  const raw = page1(f, 'raw');
   const lines = raw.split(/\r?\n/).map(sp);
   const val = label => { const l = lines.find(x => x.startsWith(label + ' ') || x === label); if (!l) return undefined; const v = l.slice(label.length).trim(); return AMT.test(v) ? amt(v) : undefined; };
   const field = label => { const l = lines.find(x => x.startsWith(label)); return l ? sp(l.slice(label.length)) || null : null; };
@@ -90,7 +103,7 @@ function summary(f) {
   const due = mdy(field('Statutory Due Date') || '');
   const gi = lines.findIndex(x => x.startsWith('Generated On'));
   // the layout reading (positional)
-  const t = pdf(f, 1, 1), i = t.indexOf('Statement of Cash On Hand');
+  const t = page1(f, 'layout'), i = t.indexOf('Statement of Cash On Hand');
   const all = i < 0 ? [] : (t.slice(i).match(/\(?-?\$-?[\d,]+\.\d\d\)?/g) || []).map(amt);
   const pos = { start: all[0], A: all[1], F1: all[2], H2: all[3], sub: all[4], B: all[5], F2: all[6], end: all[7], E: all.length > 10 ? all[10] : undefined };
   const missing = Object.keys(LINES).filter(k => o[k] === undefined);
@@ -188,14 +201,22 @@ function main() {
   for (const code of codes) {
     const info = comm.get(code);
     const reps = reports.filter(r => r.committeeCode === code).map(r => {
-      const s = sum(r); const [a, b, sure, why] = periodOf(r.periodDescription, r.periodYear, s.due);
+      const s = sum(r); const [a, b, sure, why, floor] = periodOf(r.periodDescription, r.periodYear, s.due);
       if (why && +r.periodYear >= FIRST) notes.push(`${code}: ${why} — placed by the due date, no itemized check`);
-      return { r, s, y: +r.periodYear, start: a, end: b, sure, tag: `${r.periodYear} ${sp(r.periodDescription)}` };
+      return { r, s, y: +r.periodYear, start: a, end: b, sure, floor, tag: `${r.periodYear} ${sp(r.periodDescription)}` };
     });
     // report order: period end (or, when the period cannot be determined, the statutory due date)
     const key = x => x.end || (x.s.due ? addDays(x.s.due, -1) : `${x.y}-12-31`);
     reps.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
-    for (let i = 0; i < reps.length; i++) if (!reps[i].start && reps[i].end && i && reps[i - 1].end) reps[i].start = addDays(reps[i - 1].end, 1);
+    // "prior report + 1": a start taken from a report whose own end is uncertain is uncertain too
+    for (let i = 0; i < reps.length; i++) {
+      const x = reps[i]; if (x.start || !x.end) continue;
+      const after = i && reps[i - 1].end ? addDays(reps[i - 1].end, 1) : null;
+      // no listed report ending right before it: whether a pre-election report (not in the Board's list) came first is
+      // unknown, so the start is May 15 / Oct 15 at the earliest but uncertain
+      if (x.floor && (!after || after < x.floor)) { x.start = x.floor; x.sure = false; }
+      else if (after) { x.start = after; if (!reps[i - 1].sure) x.sure = false; }
+    }
     for (const x of reps) if (!x.end && x.y >= FIRST) { noPeriod++; notes.push(`${code} ${x.tag}: reporting period not determinable from the Board's description — totals kept, no itemized check`); }
 
     let con = null, exp = null;
@@ -225,7 +246,10 @@ function main() {
         const p = i ? mine[i - 1] : prev;
         checks.push({ who, what: `${x.tag}: start + Sch A + F1 + H2 = stated sub-total`, ours: s.start + s.A + s.F1 + s.H2, official: s.sub });
         checks.push({ who, what: `${x.tag}: sub-total - Sch B - F2 = stated ending cash`, ours: s.sub - s.B - s.F2, official: s.end });
-        if (p && p.s.n === 8) checks.push({ who, what: `${x.tag}: starting cash = prior report (${p.tag}) ending cash`, ours: s.start, official: p.s.end });
+        if (p && p.s.n === 8) {
+          const gap = p.end && x.start && addDays(p.end, 1) < x.start ? ` (no report on file for ${addDays(p.end, 1)}..${addDays(x.start, -1)})` : '';
+          checks.push({ who, what: `${x.tag}: starting cash = prior filed report (${p.tag}) ending cash${gap}`, ours: s.start, official: p.s.end });
+        }
         if (con && x.start && x.end && x.sure && s.E != null) {
           // the searchable database lists both cash (Schedule A) and in-kind (Schedule E) contributions
           checks.push({ who, what: `${x.tag}: itemized contributions ${x.start}..${x.end} = Sch A cash + Sch E in-kind totals`, ours: con.filter(c => c.d >= x.start && c.d <= x.end).reduce((a, c) => a + c.amt, 0), official: s.A + s.E });

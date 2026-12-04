@@ -139,15 +139,15 @@ function summary(html) {
 }
 
 // ---- archive and special elections ----
-const UA_GET = (url, name) => read(get(ST, url, name));
+const fetchText = (url, name) => read(get(ST, url, name));
 const lists = [
-  { page: 'ElectionRaces.asp', sp: false, frame: 'Index.asp' },
-  { page: 'SpecialRaces.asp', sp: true, frame: 'Specials.asp' },
+  { page: 'ElectionRaces.asp', sp: false },
+  { page: 'SpecialRaces.asp', sp: true }, // sp: the Division's "Special Election Results" list
 ];
 const elections = [];
 for (const l of lists) {
-  const h = UA_GET(`${BASE}${l.page}?ElectionDate=&DATAMODE=`, `list_${l.page.replace('.asp', '')}.html`);
-  for (const m of h.matchAll(/<option[^>]*value="?(\d+\/\d+\/(\d{4}))"?[^>]*>([^<]*)/gi)) if (+m[2] >= 2016) elections.push({ date: m[1], y: +m[2], label: m[3].trim(), sp: l.sp, page: l.page, frame: l.frame });
+  const h = fetchText(`${BASE}${l.page}?ElectionDate=&DATAMODE=`, `list_${l.page.replace('.asp', '')}.html`);
+  for (const m of h.matchAll(/<option[^>]*value="?(\d+\/\d+\/(\d{4}))"?[^>]*>([^<]*)/gi)) if (+m[2] >= 2016) elections.push({ date: m[1], y: +m[2], label: m[3].trim(), sp: l.sp, page: l.page });
 }
 
 for (const E of elections) {
@@ -157,7 +157,7 @@ for (const E of elections) {
   // rows the Division's party-races extract lists are the party primaries (and the nonpartisan primary races)
   const partyRows = new Set(csv(read(fY), '\t').slice(1).filter(r => r.length > 10).map(r => [1, 3, 5, 7, 8, 11, 12, 13].map(i => r[i].trim()).join('|')));
   // the office groups of this election, per party for archive primaries
-  const menu = UA_GET(`${BASE}${E.page}?ElectionDate=${E.date}&DATAMODE=`, `races_${tag}.html`);
+  const menu = fetchText(`${BASE}${E.page}?ElectionDate=${E.date}&DATAMODE=`, `races_${tag}.html`);
   const groups = [];
   for (const sec of menu.split(/SwitchRace\(this,/).slice(1)) { const p = sec.match(/^'[^']*','([^']*)'/)[1]; for (const o of sec.split('</SELECT>')[0].matchAll(/<option value="([A-Z0-9]{3})">/gi)) groups.push([o[1], p]); }
   for (const m of menu.matchAll(/SummaryRpt\.asp\?ElectionDate=[^&"]*&Race=([A-Z0-9]{3})/gi)) groups.push([m[1], '']);
@@ -165,7 +165,7 @@ for (const E of elections) {
   // special elections' menu links have no party; their primaries are also reported per party (&Party=REP / DEM)
   if (E.sp) for (const p of new Set([...partyRows].map(k => k.split('|')[0]))) for (const [race] of groups.filter(g => !g[1])) groups.push([race, p]);
   for (let i = groups.length - 1; i >= 0; i--) if (groups.findIndex(g => g[0] === groups[i][0] && g[1] === groups[i][1]) < i) groups.splice(i, 1);
-  const pages = groups.map(([race, party]) => { const url = `${BASE}SummaryRpt.asp?ElectionDate=${E.date}&Race=${race}${party ? '&Party=' + party : ''}&DATAMODE=`; return { url, html: UA_GET(url, `sum_${tag}_${race}${party ? '_' + party : ''}.html`) }; });
+  const pages = groups.map(([race, party]) => { const url = `${BASE}SummaryRpt.asp?ElectionDate=${E.date}&Race=${race}${party ? '&Party=' + party : ''}&DATAMODE=`; return { url, html: fetchText(url, `sum_${tag}_${race}${party ? '_' + party : ''}.html`) }; });
   const head = pages[0].html;
   // the election's name as the Division's election list gives it (the summary pages' own titles are not always the same:
   // e.g. the January 16, 2024 House 35 special general is titled "Primary Election" there)

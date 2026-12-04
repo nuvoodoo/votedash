@@ -149,7 +149,7 @@ const fmt = n => Number(n).toLocaleString('en-US');
 const OFFICE_RE = String.raw`Advisory\s+Neighborhood\s+Commissioner\s+[0-9\/]+[A-Z]\d\d|ANC\s+[0-9\/]+[A-Z]\d\d|[0-9\/]+[A-Z]\d\d|President\s+&\s+Vice\s+President|Presidential\s+Nominee\s+-\s+[A-Z]{3}|Ward\s+\d\s+Member\s+of\s+the\s+(?:State\s+Board\s+of\s+Education|(?:DC\s+)?Council)|Ward\s+\d\s+DC\s+Council\s+-\s+[A-Z]{3}|Delegate\s+to\s+US\s+House\s+of\s+Representatives\s+-\s+[A-Z]{3}|Mayor\s+-\s+[A-Z]{3}|Chairman\s+of\s+the\s+Council\s+-\s+[A-Z]{3}|MAYOR|CHAIR\s+OF\s+THE\s+COUNCIL|AT-LARGE\s+COUNCIL|US\s+REPRESENTATIVE`;
 const OFFICE_26 = String.raw`Delegate\s+to\s+the\s+U\.S\.\s+House\s+of\s+Representatives|Mayor\s+of\s+the\s+District\s+of\s+Columbia|Chairman\s+of\s+the\s+Council|At-Large\s+Member\s+of\s+the\s+Council|ANC\s+[0-9\/]+[A-Z]\d\d`;
 function readWriteIns(f) {
-  const lines = execFileSync('pdftotext', ['-table', f, '-'], { encoding: 'utf8', windowsHide: true }).replace(/\f/g, '\n').split(/\r?\n/).map(l => l.replace(/\s+$/, '')).filter(l => l.trim());
+  const lines = execFileSync('pdftotext', ['-table', '-enc', 'UTF-8', f, '-'], { encoding: 'utf8', windowsHide: true }).replace(/\f/g, '\n').replace(/\*\*/g, '').split(/\r?\n/).map(l => l.replace(/\s+$/, '')).filter(l => l.trim());
   const out = [], conts = [];
   const re1 = new RegExp(`^\\s*(${OFFICE_RE})\\s{2,}(.+)$`), re26 = new RegExp(`^\\s*(\\S.*?)\\s{2,}(${OFFICE_26})\\s{2,}(\\S.*?)(?:\\s{2,}(.*))?$`);
   const winners22 = /^CANDIDATE\s+PARTY\s+CONTEST/;
@@ -162,9 +162,15 @@ function readWriteIns(f) {
     if (m) { name = m[1]; office = m[2]; party = clean(m[3]) === 'N/A' ? '' : clean(m[3]); rest = m[4] || ''; }
     else if ((m = l.match(re1))) {
       office = m[1]; const r = m[2];
-      const k = r.search(/\s{2,}(There|This)\b|\s{2,}(\d+\+?|n\/a)$/);
+      // the office cell of a two-line row can print on the row's second line, without the name (2024 general:
+      // "Jason Young ... 3" then "Advisory Neighborhood Commissioner 4A07  there is no winner for this contest.")
+      if (/^[a-z]/.test(r.trim()) && out.length && !out[out.length - 1].office) { const p = out[out.length - 1]; p.office = clean(office); p.text = clean(p.text + ' ' + r); continue; }
+      // names hold at most two spaces in a row ("EVERETTE E. BURWELL,  JR."); three or more end the name cell
+      const k = r.search(/\s{3,}|\s{2,}(There|This)\b|\s{2,}(\d+\+?|n\/a)$/);
       name = k >= 0 ? r.slice(0, k) : r; rest = k >= 0 ? r.slice(k) : '';
-    } else { if (out.length && !/^(Office|Candidate's\s+Name|All\s+of|Note:|\*\*|District\s+of\s+Columbia|Write-In|Official|Certified|Unofficial|\d+\/\d+\/\d+|\d{4}\s)/i.test(l.trim())) conts.push({ i: out.length, t: clean(l) }); continue; }
+    } else if ((m = l.match(/^\s{20,}(\S.*?)(?:\s{3,}(\S.*?))?\s+(\d+\+?|n\/a)$/)) && !/^(There|This)\b/.test(m[1])) {
+      out.push({ office: '', name: clean(m[1]), party: '', count: /^\d+$/.test(m[3]) ? +m[3] : null, countText: m[3], text: clean(m[2] || '') }); continue;
+    } else { if (out.length && !/^(Office|Candidate's\s+Name|All\s+of|Note:|\*\*|District\s+of\s+Columbia|Write-In|Official|Certified|Unofficial|Complete\s+recount|\d+\/\d+\/\d+|\d{4}\s)/i.test(l.trim())) conts.push({ i: out.length, t: clean(l) }); continue; }
     const cm = rest.match(/\s(\d+\+?|n\/a)$/) || (rest.trim().match(/^(\d+\+?|n\/a)$/));
     const countText = cm ? cm[1] : '';
     const text = clean(cm ? rest.slice(0, rest.length - cm[1].length) : rest);
@@ -176,6 +182,11 @@ function readWriteIns(f) {
     const above = out[i - 1], below = out[i];
     const startsNew = /^(This|There)\b/.test(t) && !(above && above.text && !/\.$/.test(above.text));
     if (above && (!startsNew || !below)) above.text = clean(above.text + ' ' + t); else if (below) below.text = clean(t + ' ' + below.text);
+  }
+  // one outcome cell spanning two rows of the same contest (2024 general, 2F08)
+  for (let i = 1; i < out.length; i++) {
+    const p = out[i - 1], r = out[i];
+    if (/^[a-z]/.test(r.text) && p.office === r.office && p.text && !/\.$/.test(p.text)) p.text = r.text = clean(p.text + ' ' + r.text);
   }
   return out;
 }
@@ -230,12 +241,11 @@ for (const e of elections) {
   }
   const rcvSeats = new Map(rcv.map(({ s, r }) => [String(s.ContestNumber), r.seats]));
   // write-in candidate report (2022 on), grouped by contest
-  const wiBy = new Map(); let wiSrc = null, wiStatus = 'official';
+  const wiBy = new Map(); let wiStatus = 'official';
   if (info.WriteInCandidateFileName) {
     const url = SITE + '/Downloads/Reports/' + info.WriteInCandidateFileName;
     wiStatus = /unofficial/i.test(info.WriteInCandidateFileName) ? 'unofficial' : 'official';
-    wiSrc = { url, label: `DCBOE ${el} write-in candidate report${wiStatus === 'unofficial' ? ' (Unofficial Results)' : ''}` };
-    sources[y].push({ label: wiSrc.label, url });
+    sources[y].push({ label: `DCBOE ${el} write-in candidate report${wiStatus === 'unofficial' ? ' (Unofficial Results)' : ''}`, url });
     for (const r of readWriteIns(get(st, url))) {
       const k = wiKey(r.office, r.party, isPrimary);
       if (process.env.DC_WI) console.log(el, '|', k, '|', JSON.stringify(r));
@@ -323,7 +333,7 @@ for (const e of elections) {
       b.add({ y, el, status, o: cl.o, office: cl.office, d: cl.d, jur: cl.jur, sp, primary, mag, name: r.cand, party: cl.o === 'b' ? '' : candParty(r.party), votes: r.votes, writein: w, src });
     }
     if (useNamed) {
-      const add = (name, party, votes, writein) => b.add({ y, el, status, o: cl.o, office: cl.office, d: cl.d, jur: cl.jur, sp, primary, mag, name, party, votes, writein, src: wiSrc });
+      const add = (name, party, votes, writein) => b.add({ y, el, status, o: cl.o, office: cl.office, d: cl.d, jur: cl.jur, sp, primary, mag, name, party, votes, writein, src });
       for (const r of counted) add(r.name, r.party, r.count, false);
       add('Write-in', '', t.w - named, true);
     }

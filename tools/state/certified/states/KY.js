@@ -1,67 +1,246 @@
 ﻿'use strict';
-// Kentucky: State Board of Elections (elect.ky.gov). KY elects statewide executives in odd years; even years carry the
-// General Assembly. Source: the certified statewide results PDF of each year (county rows per district and a stated
-// "Total Votes" row). Check: every candidate's county sum against the stated "Total Votes".
-// Years left out:
-//   2018, 2022: the certified statewide PDFs are scanned images with no text layer (2022: 56 of the county precinct
-//     recaps are scanned images too, Butler and Larue are linked but not served, Rockcastle is a workbook).
-//   2026: no statewide certification posted; the county recaps are run on different dates (election night to
-//     Nov 18), come in several report layouts, and Breathitt and Rowan are not posted.
+// Kentucky: State Board of Elections (elect.ky.gov). Everything the Board publishes for 2016-2026 ships:
+//   - the certified statewide results PDFs of every general and primary (county rows per contest and a stated
+//     "Total Votes" row): federal, statewide executive (odd years; Governor and Lieutenant Governor run as a joint
+//     ticket, so LIEUTENANT GOVERNOR ships with the ticket's figures and the running mate's name), General Assembly,
+//     judicial, Commonwealth's Attorney and constitutional amendments;
+//   - the special-election certifications on the Board's Special Elections page and year pages;
+//   - the scanned certifications (2018 general and primary, 2019 general and primary, 2022 general, several
+//     specials), read page by page into RAW/KY/transcribed/*.csv (with the PDF page of every figure);
+//   - 2026 general: no statewide certification posted yet, so the county precinct recaps the Board posts
+//     (labeled "Official Results" by each county, run on different dates) ship as each county labels them.
+// Text PDFs are read by word position (PyMuPDF via python), because candidate names are printed as right-aligned
+// column headings (sometimes rotated) that plain text extraction scrambles.
+// Checks: every candidate's county sum against the stated "Total Votes" of the same document.
+// Named write-in candidates are counted in each contest's write-in total (w), as the lib does for every state.
+const fs = require('fs');
+const path = require('path');
 const { execFileSync } = require('child_process');
-const { get, builder, write, num } = require('../lib');
+const { RAW, get, csv, text, builder, write, num } = require('../lib');
 const st = 'KY';
 const E = 'https://elect.ky.gov';
-// pdftotext in reading order (the layout mode scatters these reports' columns); warnings on stderr ignored
-const raw = f => execFileSync('pdftotext', ['-raw', f, '-'], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-const b = builder(st), checks = [], sources = {};
+const b = builder(st), checks = [], sources = {}, notes = [];
 const sp = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
-const ORD = '(\\d+)(?:st|nd|rd|th)';
+const src_ = (y, label, url) => { (sources[y] ||= []).some(s => s.url === url && s.label === label) || sources[y].push({ label, url }); return { label, url }; };
 
-// ---------- certified statewide PDFs ----------
-const CERT = {
-  2016: [`${E}/results/2010-2019/Documents/2016%20General%20Election%20Results.pdf`, 'Official 2016 General Election Results'],
-  2020: [`${E}/results/2020-2029/Documents/2020%20General%20Election%20Results.pdf`, 'Official 2020 General Election Results (certified)'],
-  2024: [`${E}/results/2020-2029/Documents/2024%20General%20Election%20Certification%20as%20Amended%20on%20December%209th%202024.pdf`, '2024 General Election Certification as Amended on December 9th 2024'],
-};
-const PARTY = /Independent|Write-In|(?:[A-Z][a-z]+ )+?Party/g;
-for (const [y, [url, label]] of Object.entries(CERT)) {
-  const src = { url, label }; sources[y] = [{ label, url }];
-  const L = raw(get(st, url)).split(/\r?\n/).map(sp);
-  let n = 0;
-  for (let i = 0; i < L.length; i++) {
-    const m = (L[i] === 'State Senator' || L[i] === 'State Representative') && L[i + 1] && L[i + 1].match(new RegExp(`^${ORD} (Senatorial|Representative) District$`));
-    if (!m) continue;
-    const o = m[2] === 'Senatorial' ? 'u' : 'l', office = o === 'u' ? 'STATE SENATOR' : 'STATE REPRESENTATIVE', d = m[1];
-    const head = [], rows = []; let total = null, j = i + 2;
-    for (; j < L.length; j++) {
-      const s = L[j];
-      if (!s || /^Commonwealth of Kentucky .* General Election Results$/.test(s)) continue;
-      const r = s.match(/^([A-Za-z][A-Za-z .']*?) ((?:[\d,]+ )*[\d,]+)$/);
-      if (r) {
-        const v = r[2].split(' ').map(num);
-        if (r[1] === 'Total Votes') { total = v; break; }
-        rows.push([r[1], v]); continue;
-      }
-      if (rows.length) throw new Error(`${y} ${office} ${d}: unexpected line inside county rows: ${s}`);
-      head.push(s);
-    }
-    i = j;
-    if (!total) throw new Error(`${y} ${office} ${d}: no Total Votes row`);
-    const k = total.length;
-    if (rows.some(([, v]) => v.length !== k)) throw new Error(`${y} ${office} ${d}: ragged rows`);
-    const parties = head.filter(h => /^((?:[A-Z][a-z]+ )+Party|Independent|Write-In)( |$)/.test(h)).join(' ').match(PARTY) || [];
-    const names = head.filter(h => !/^((?:[A-Z][a-z]+ )+Party|Independent|Write-In)( |$)/.test(h));
-    if (names.length !== 2 * k) throw new Error(`${y} ${office} ${d}: ${names.length} name lines for ${k} candidates: ${JSON.stringify(head)}`);
-    if (parties.length && parties.length !== k) throw new Error(`${y} ${office} ${d}: ${parties.length} parties for ${k} candidates`);
-    for (let c = 0; c < k; c++) {
-      const name = names[2 * c] + ' ' + names[2 * c + 1], party = parties[c] || '', wi = party === 'Write-In';
-      let s = 0;
-      for (const [, v] of rows) { s += v[c]; b.add({ y: +y, o, office, d, name, party: wi ? '' : party, votes: v[c], writein: wi, src }); }
-      checks.push({ what: `${y} ${office} ${d} ${name}: counties vs Total Votes`, ours: s, official: total[c] });
-    }
-    n++;
+// ---------- words of a text PDF with their positions ----------
+// Horizontal text: one entry per word; rotated text (vertical column headings): one entry per text line (rot = 1).
+// Spaces narrower than 2pt inside rotated lines are letter-spacing artefacts ("Q UARLES"), not word breaks.
+const PY = `
+import sys, json, pymupdf
+d = pymupdf.open(sys.argv[1]); out = []
+for i in range(d.page_count):
+    W = []
+    for bl in d[i].get_text('rawdict')['blocks']:
+        for ln in bl.get('lines', []):
+            ch = [c for s in ln['spans'] for c in s['chars']]
+            if not ch: continue
+            if abs(ln['dir'][0] - 1) > 0.01:
+                t = ''.join(c['c'] for c in ch if not (c['c'] == ' ' and abs(c['bbox'][3] - c['bbox'][1]) < 2.0 and abs(c['bbox'][2] - c['bbox'][0]) > 4)).strip()
+                if t: W.append([ln['bbox'][0], ln['bbox'][1], ln['bbox'][2], ln['bbox'][3], ' '.join(t.split()), 1])
+                continue
+            cur = None
+            for c in ch:
+                if c['c'].isspace() or (cur and c['bbox'][0] - cur[2] > 3):
+                    if cur: W.append(cur); cur = None
+                    if c['c'].isspace(): continue
+                x0, y0, x1, y1 = c['bbox']
+                if cur is None: cur = [x0, y0, x1, y1, c['c'], 0]
+                else: cur[2] = max(cur[2], x1); cur[1] = min(cur[1], y0); cur[3] = max(cur[3], y1); cur[4] += c['c']
+            if cur: W.append(cur)
+    out.append([[round(w[0], 1), round(w[1], 1), round(w[2], 1), round(w[3], 1), w[4], w[5]] for w in W])
+sys.stdout.write(json.dumps(out))
+`;
+const pdfWords = f => JSON.parse(execFileSync('python', ['-I', '-c', PY, f], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }));
+
+const NUM = /^[\d,]+$/;
+const PARTYW = /^((?:[A-Z][a-z]+ )*?[A-Z][a-z]+ Party|Independent|Write-In|Nonpartisan)$/;
+const PARTYLINE = /^((?:[A-Z][a-z]+ )*?[A-Z][a-z]+ Party|Independent|Write-In|Nonpartisan)( ((?:[A-Z][a-z]+ )*?[A-Z][a-z]+ Party|Independent|Write-In|Nonpartisan))*$/;
+const SUB = /^(\d+(st|nd|rd|th) .*(District|Circuit|Division)|.*\bDivision|\(?Unexpired Term\)?|Family Court)$/i;
+const isHeader = t => /Secretary of State/.test(t) && /Commonwealth/.test(t) || /^Representative District Results$/.test(t);
+
+// Parse one certification PDF into contests: { page, office, subs, primary, cols: [{ name, mate, party }], rows, total }
+function parseCert(file, { primaryDoc = false } = {}) {
+  const pages = pdfWords(file);
+  // office titles this document announces ("For the office of" / the next line), plus the short form it uses
+  const offices = new Set(['US Representative', 'President and Vice President of the United States', 'President of the United States', 'United States Senator', 'United States Representative in Congress', 'State Senator', 'State Representative', 'Governor', 'Secretary of State', 'Attorney General', 'Auditor of Public Accounts', 'State Treasurer', 'Commissioner of Agriculture', 'Justice of the Supreme Court', 'Judge of the Court of Appeals', 'Circuit Judge', 'Circuit Judge Family Court', 'District Judge', "Commonwealth's Attorney"]);
+  for (const W of pages) {
+    const ls = lines(W.filter(w => !w[5]));
+    for (let i = 0; i < ls.length - 1; i++) if (ls[i].t === 'For the office of') offices.add(ls[i + 1].t);
   }
-  if (!n) throw new Error(y + ': no contests found');
+  const out = []; let open = null, pendingQ = null;
+  pages.forEach((W, pi) => {
+    const page = pi + 1;
+    // a section's cover lines ("For the office of ...") may share the page: keep what follows the last page header
+    let H = lines(W.filter(w => !w[5])); const hy = H.filter(l => isHeader(l.t)).map(l => l.yc).at(-1) ?? -1;
+    H = H.filter(l => l.yc > hy && !isHeader(l.t));
+    const R = W.filter(w => w[5] && (w[1] + w[3]) / 2 > hy);
+    if (!H.some(l => rowOf(l))) { // cover page, or a page carrying only a ballot question's text (its figures follow)
+      const q = H.map(l => l.t).filter(t => t !== 'For the office of'); const k = q.findIndex(t => /Are you in favor/.test(t));
+      if (k >= 0) pendingQ = sp(q.slice(k).join(' '));
+      return;
+    }
+    // blocks: head lines, then data rows
+    const blocks = []; let cur = null;
+    for (const l of H) {
+      const r = rowOf(l);
+      if (r) { if (!cur) blocks.push(cur = { head: [], rows: [] }); cur.rows.push(r); }
+      else { if (!cur || cur.rows.length) blocks.push(cur = { head: [], rows: [] }); cur.head.push(l); }
+    }
+    blocks.forEach((bk, bi) => {
+      if (!bk.rows.length) return; // trailing text without figures
+      const top = bi ? blocks[bi - 1].rows.at(-1).y : 0, bottom = bk.rows[0].y;
+      const rot = R.filter(w => w[1] > top && w[3] <= bottom + 2);
+      // columns: right edges of the figures
+      const xs = bk.rows.flatMap(r => r.nums.map(n => n.x1)).sort((a, c) => a - c), colX = [];
+      for (const x of xs) if (!colX.length || x - colX.at(-1) > 8) colX.push(x); else colX[colX.length - 1] = Math.max(colX.at(-1), x);
+      const colOf = x1 => { const c = colX.findIndex(cx => cx >= x1 - 4); return c; };
+      const rows = bk.rows.map(r => { const v = Array(colX.length).fill(null); for (const n of r.nums) { const c = colOf(n.x1); if (c < 0 || v[c] != null) throw new Error(`${file} p${page}: figure ${n.t} of ${r.label} does not fit the columns`); v[c] = num(n.t); } if (v.some(x => x == null)) throw new Error(`${file} p${page}: row ${r.label} lacks a figure: ${JSON.stringify(v)}`); return [r.label, v]; });
+      // head: titles, party lines, name lines
+      const head = bk.head.map(l => l.t); let i = 0;
+      let kind = 'cont', office = null, subs = [], qtext = null, primary = null;
+      if (head.length && offices.has(head[0])) { kind = 'office'; office = head[0]; i = 1; while (i < head.length && SUB.test(head[i])) subs.push(head[i++]); }
+      else if (head.length && PARTYLINE.test(head[0]) && head.some(h => /^(YES NO|NO YES)$/.test(h)) && pendingQ && (!open || open.total)) { kind = 'question'; qtext = qTitle(pendingQ); office = 'Constitutional Amendment'; }
+      else if (head.length && !PARTYLINE.test(head[0]) && head.some(h => /^(YES NO|NO YES)$/.test(h))) {
+        kind = 'question'; const q = []; while (i < head.length && !PARTYLINE.test(head[i]) && !/^(YES NO|NO YES)$/.test(head[i])) q.push(head[i++]);
+        qtext = qTitle(sp(q.join(' '))) || qTitle(pendingQ || ''); office = 'Constitutional Amendment';
+      }
+      const cols = colX.map(() => ({ lines: [], party: '' }));
+      const put = (c, t, y, w) => { if (c < 0) throw new Error(`${file} p${page}: heading word "${t}" right of every column`); cols[c].lines.push({ t, y, rot: w }); };
+      for (const l of bk.head.slice(i)) {
+        if (primaryDoc && PARTYLINE.test(l.t) && !l.t.includes(' Party ') && kind !== 'question') { primary = l.t; continue; }
+        if (PARTYLINE.test(l.t)) { // party labels over their columns
+          let k = 0; const ws = l.w;
+          while (k < ws.length) { let t = ws[k].t, e = ws[k]; while (!PARTYW.test(t) && k + 1 < ws.length) { e = ws[++k]; t += ' ' + e.t; } cols[colOf(e.x1)] && (cols[colOf(e.x1)].party = t); k++; }
+          continue;
+        }
+        if (kind === 'question' && /^(YES NO|NO YES)$/.test(l.t)) { for (const w of l.w) put(colOf(w.x1), w.t, l.y, 0); continue; }
+        for (const w of l.w) put(colOf(w.x1), w.t, l.y, 0);
+      }
+      for (const w of rot) { const c = colOf(w[2]); if (PARTYW.test(w[4])) { cols[c].party = w[4]; continue; } put(c, w[4], w[1], 1); }
+      // each column's name lines: horizontal words grouped by line; rotated lines in content-stream order
+      const names = cols.map(c => {
+        const hl = []; for (const w of c.lines.filter(w => !w.rot)) { const l = hl.find(l => Math.abs(l.y - w.y) < 3); if (l) l.t += ' ' + w.t; else hl.push({ y: w.y, t: w.t }); }
+        const L = [...hl.sort((a, c2) => a.y - c2.y).map(l => l.t), ...c.lines.filter(w => w.rot).map(w => w.t)], out2 = [];
+        for (const t of L) { const prev = out2.at(-1); if (prev != null && (prev.split('"').length % 2 === 0 || /^[A-Z]{1,3}$/.test(t) && !/^(II|III|IV|VI|JR|SR)$/.test(t) && /[A-Z]{6,}$/.test(prev))) out2[out2.length - 1] = prev + t; else out2.push(t); } // a word wrapped onto the next line
+        return { lines: out2, party: c.party };
+      });
+      const total = rows.find(r => r[0] === 'Total Votes'), body = rows.filter(r => r[0] !== 'Total Votes');
+      if (kind === 'cont') {
+        if (!open || open.total) throw new Error(`${file} p${page}: figures with no contest heading: ${JSON.stringify(head)}`);
+        if (open.names.length !== colX.length) throw new Error(`${file} p${page}: continuation has ${colX.length} columns, contest has ${open.names.length}`);
+        open.rows.push(...body); if (total) open.total = total[1];
+        return;
+      }
+      if (open && !open.total) throw new Error(`${file} p${open.page}: ${open.office} ${open.subs.join(' ')} has no Total Votes row`);
+      open = { page, office, subs, qtext, primary, names, rows: body, total: total ? total[1] : null }; pendingQ = null;
+      out.push(open);
+    });
+  });
+  if (open && !open.total) throw new Error(`${file}: last contest has no Total Votes row`);
+  return out.map(c => ({ ...c, cols: c.names.map(n => ({ ...n })) }));
+}
+// a ballot question's title: its question sentence as printed ("Are you in favor of ... ?")
+function qTitle(t) {
+  const i = t.search(/are you in favor/i); if (i < 0) return null;
+  const p = Math.max(t.lastIndexOf('. ', i), t.lastIndexOf('? ', i)), s = p < 0 ? 0 : p + 2, e = t.indexOf('?', i);
+  return sp(t.slice(s, e < 0 ? undefined : e + 1));
+}
+function lines(W) {
+  const ls = [];
+  for (const w of [...W].sort((a, c) => (a[1] + a[3]) / 2 - (c[1] + c[3]) / 2 || a[0] - c[0])) {
+    const yc = (w[1] + w[3]) / 2, l = ls.find(l => Math.abs(l.yc - yc) < 3);
+    const o = { x0: w[0], x1: w[2], y: w[1], t: w[4] };
+    if (l) l.w.push(o); else ls.push({ yc, y: w[1], w: [o] });
+  }
+  for (const l of ls) { l.w.sort((a, c) => a.x0 - c.x0); l.t = sp(l.w.map(w => w.t).join(' ')); }
+  return ls.sort((a, c) => a.yc - c.yc);
+}
+// a county (or Total Votes) row: one to three capitalized words, then only figures
+function rowOf(l) {
+  const k = l.w.findIndex(w => NUM.test(w.t));
+  if (k < 1 || l.w.slice(k).some(w => !NUM.test(w.t))) return null;
+  const lab = l.w.slice(0, k).map(w => w.t);
+  if (lab.length > 3 || lab.some(t => !/^[A-Z][A-Za-z.']*$/.test(t))) return null;
+  if (/^(January|February|March|April|May|June|July|August|September|October|November|December)$/i.test(lab[0])) return null; // a date line
+  return { label: lab.join(' '), nums: l.w.slice(k), y: l.y };
 }
 
-write(st, { authority: 'Kentucky State Board of Elections', sources, contests: b.contests(), checks });
+// ---------- contest identity ----------
+function classify(c) {
+  const O = c.office, S = c.subs.join(' | '), spT = /Unexpired Term/i.test(S);
+  const subs = c.subs.filter(s => !/^\(?Unexpired Term\)?$/i.test(s)).join(', ');
+  const n = (S.match(/(\d+)(?:st|nd|rd|th) (?:Senatorial|Representative|Congressional) District/i) || [])[1];
+  if (/^President/.test(O)) return { o: 'f', office: 'PRESIDENT', ticket: /Vice President/.test(O) };
+  if (O === 'United States Senator') return { o: 'f', office: 'UNITED STATES SENATOR', sp: spT };
+  if (/^(United States Representative in Congress|US Representative)$/.test(O)) return { o: 'f', office: 'UNITED STATES REPRESENTATIVE IN CONGRESS', d: n, sp: spT };
+  if (O === 'State Senator') return { o: 'u', office: 'STATE SENATOR', d: n, sp: spT };
+  if (O === 'State Representative') return { o: 'l', office: 'STATE REPRESENTATIVE', d: n, sp: spT };
+  if (O === 'Governor') return { o: 'x', office: 'GOVERNOR', ticket: true };
+  if (/^(Secretary of State|Attorney General|Auditor of Public Accounts|State Treasurer|Commissioner of Agriculture)$/.test(O)) return { o: 'x', office: O, sp: spT };
+  if (/^(Justice of the Supreme Court|Judge of the Court of Appeals|Circuit Judge|Circuit Judge Family Court|District Judge)$/.test(O)) return { o: 'c', office: O, d: subs || null, sp: spT };
+  if (O === "Commonwealth's Attorney") return { o: 'k', office: O, jur: subs, sp: spT };
+  if (O === 'Constitutional Amendment') return { o: 'b', office: O, d: c.qtext };
+  throw new Error('unclassified office ' + O + ' ' + S);
+}
+const partyName = p => (p || '').replace(/ Party$/, '');
+
+// add one parsed/transcribed contest: cols [{ name, mate, party }], rows [[county, [v...]]], total [v...]
+function addContest({ y, el, status = 'official', id, cols, rows, total, primary, src, what }) {
+  const k = cols.length;
+  for (let c = 0; c < k; c++) {
+    const { name, mate, party } = cols[c], wi = /^Write-In$/i.test(party);
+    let s = 0;
+    for (const [, v] of rows) {
+      s += v[c];
+      b.add({ y, el, status, o: id.o, office: id.office, d: id.d || null, jur: id.jur || null, sp: id.sp, primary, name, party: wi ? '' : partyName(party), votes: v[c], writein: wi, src });
+      if (id.ticket && id.office === 'GOVERNOR' && mate) b.add({ y, el, status, o: 'x', office: 'LIEUTENANT GOVERNOR', primary, name: mate, party: wi ? '' : partyName(party), votes: v[c], writein: wi, src });
+    }
+    if (total) checks.push({ what: `${y} ${el}: ${id.office}${id.d ? ' ' + id.d : ''}${id.jur ? ' ' + id.jur : ''}${primary ? ' (' + primary + ' primary)' : ''} ${name}: counties vs Total Votes`, ours: s, official: total[c] });
+  }
+}
+
+// columns' name lines -> { name, mate } per the ticket layout
+function colNames(c, id, file) {
+  return c.cols.map(({ lines: L, party }) => {
+    if (id.ticket && id.office === 'PRESIDENT') { if (L.length !== 2) throw new Error(`${file} p${c.page}: president column ${JSON.stringify(L)}`); return { name: L[0], mate: L[1], party }; }
+    if (id.ticket && id.office === 'GOVERNOR') {
+      if (L.length === 4) return { name: L[0] + ' ' + L[1], mate: L[2] + ' ' + L[3], party };
+      if (L.length === 2) return { name: L.join(' '), party }; // the 2023 primary certification prints the Governor candidates only
+      throw new Error(`${file} p${c.page}: governor column ${JSON.stringify(L)}`);
+    }
+    if (id.o === 'b') return { name: L.join(' '), party };
+    if (!L.length) throw new Error(`${file} p${c.page}: ${id.office} ${id.d || ''}: a column has no name`);
+    return { name: L.join(' '), party };
+  });
+}
+
+// ---------- 1. certified statewide text PDFs (generals and primaries) ----------
+const CERT = [
+  [2016, 'General', `${E}/results/2010-2019/Documents/2016%20General%20Election%20Results.pdf`, 'Official 2016 General Election Results'],
+  [2020, 'General', `${E}/results/2020-2029/Documents/2020%20General%20Election%20Results.pdf`, 'Official 2020 General Election Results (certified)'],
+  [2024, 'General', `${E}/results/2020-2029/Documents/2024%20General%20Election%20Certification%20as%20Amended%20on%20December%209th%202024.pdf`, '2024 General Election Certification as Amended on December 9th 2024'],
+  [2023, 'General', `${E}/results/2020-2029/Documents/Certification%20of%20Election%20Results%20for%202023%20General%20Election%20Final.pdf`, 'Certification of Election Results for 2023 General Election Final'],
+  [2016, 'Primary', `${E}/results/2010-2019/Documents/2016%20primary%20election%20results.pdf`, 'Official 2016 Primary Election Results'],
+  [2020, 'Primary', `${E}/results/2020-2029/Documents/2020%20Primary%20Election%20Results.pdf`, 'Official 2020 Primary Election Results (certified)'],
+  [2022, 'Primary', `${E}/results/2020-2029/Documents/2022%20Primary%20Election%20results.pdf`, 'Official 2022 Primary Election Results (certified)'],
+  [2023, 'Primary', `${E}/results/2020-2029/Documents/Certification%20of%20Election%20Results%20for%202023%20Primary.pdf`, 'Certification of Election Results for 2023 Primary'],
+  [2024, 'Primary', `${E}/results/2020-2029/Documents/2024%20Primary%20Results.pdf`, '2024 Primary Results - Official Certification'],
+  [2026, 'Primary', `${E}/Documents/2026%20Primary%20Certification%20of%20Vote%20Totals%20Final.pdf`, '2026 Primary Results - Official Certification'],
+];
+const DEBUG = process.env.KY_DEBUG;
+for (const [y, kind, url, label] of CERT) {
+  const name = decodeURIComponent(url.split('/').pop());
+  const f = fs.existsSync(path.join(RAW, st, name)) ? get(st, url) : get(st, url, 'docs/' + name);
+  const src = src_(y, label, url), el = `${y} ${kind} Election`;
+  const cs = parseCert(f, { primaryDoc: kind === 'Primary' });
+  for (const c of cs) {
+    const id = classify(c);
+    const primary = kind === 'Primary' ? (c.primary && !/Nonpartisan/i.test(c.primary) ? partyName(c.primary) : 'nonpartisan') : null;
+    const cols = colNames(c, id, name);
+    if (DEBUG) console.log(y, kind, 'p' + c.page, id.o, id.office, id.d || id.jur || '', primary || '', cols.map(x => `${x.name}${x.mate ? ' / ' + x.mate : ''} [${x.party}]`).join('; '));
+    addContest({ y, el, id, cols, rows: c.rows, total: c.total, primary, src });
+  }
+}
+
+write(st, { authority: 'Kentucky State Board of Elections', sources, contests: b.contests(), checks, notes });
