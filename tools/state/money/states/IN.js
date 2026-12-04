@@ -1,123 +1,279 @@
 'use strict';
-// Indiana — Indiana Election Division campaign finance site (campaignfinance.in.gov, no login).
-// Committee detail page: candidate, office and district as registered, and the committee's Financial Summary for its
-// current reporting cycle (beginning balance, total contributions, total expenditures, ending balance).
-// Finance History (the same page's "Finance History" view): the stated totals of every earlier reporting cycle.
-// Itemized contributions: the Division's bulk contribution downloads by year.
-// Period: Indiana's 2026 reporting cycle (Jan 1, 2026) through the end of the committee's latest report.
+// Indiana — Indiana Election Division campaign finance site (campaignfinance.in.gov/PublicSite, no login).
+//  * Committee Search (SearchPages/CommitteeSearch.aspx), committee type Candidate, one search per registration year,
+//    exported with the page's own CSV button: every candidate committee the Division has registered. The Division's
+//    system holds committees for state offices only (its office list: Governor, Lt. Governor, Secretary of State,
+//    Attorney General, Auditor/Comptroller, Treasurer, Clerk of the Supreme Court, Supt. of Public Instruction,
+//    State Senator, State Representative, Supreme Court, Court of Appeals, Tax Court).
+//  * Committee Detail (SearchPages/CommitteeDetail.aspx?OrgId=): candidate, party, district and office as registered,
+//    and the Financial Summary of the committee's current Reporting Cycle (beginning balance, total contributions,
+//    total expenditures, ending balance) with the period end date of its latest report.
+//  * Committee Financial Summary (SearchPages/CommitteeFinancialSummary.aspx?CaOrgId=; the detail page's "Finance
+//    History" button): the stated totals of every Reporting Cycle the committee has filed in.
+//  * Bulk data downloads (Docs/BulkDataDownloads/{year}_ContributionData.csv.zip and _ExpenditureData.csv.zip): every
+//    itemized contribution and expenditure, by transaction date.
+// One filer record per committee per Reporting Cycle (Indiana's cycle is the calendar year) from 2016 on.
+// raised/spent/cash = the cycle's stated total contributions, total expenditures and ending balance (the current cycle
+// from the committee detail page; it is checked against the Financial Summary page's figure for the same cycle).
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { RAW, get, unzip, csv, write } = require('../lib');
+const { RAW, get, unzip, write } = require('../lib');
 
 const ST = 'IN';
 const SITE = 'https://campaignfinance.in.gov/PublicSite/';
 const ROSTER = process.env.MONEY_ROSTER || path.join(process.env.TEMP || '', 'claude/s/359353218246/scratchpad/money/roster/IN.json');
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+const DIR = path.join(RAW, ST);
+const FIRST = 2016, LAST = new Date().getFullYear();
 
-const cents = v => { const s = String(v).trim(); const n = Math.abs(Number(s.replace(/[$,()\-]/g, ''))); return Math.round((/^\(|^-/.test(s) ? -n : n) * 100); };
-const text = h => h.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;?/g, ' ').replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/\s+/g, ' ');
+const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const cents = v => { const s = String(v).trim(); const n = Math.round(Math.abs(Number(s.replace(/[$,()\-\s]/g, ''))) * 100); if (!Number.isFinite(n)) throw new Error('bad amount ' + v); return /^\(|^-|^\$-/.test(s) ? -n : n; };
+const usd = c => c / 100;
+const text = h => h.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;?/g, ' ').replace(/&#160;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ');
+const dec = s => s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'");
 const mdy = s => { const m = /(\d+)\/(\d+)\/(\d{4})/.exec(s || ''); return m ? `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}` : null; };
 const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
 const SUFFIX = /^(JR|SR|II|III|IV)$/;
 const words = n => norm(n).split(' ').filter(x => x && !SUFFIX.test(x) && x.length > 1);
 
-// committee detail page (cached in RAW/IN/cmte/{id}.html)
-function page(id) {
-  const f = path.join(RAW, ST, 'cmte', id + '.html');
-  if (!fs.existsSync(f) || !fs.statSync(f).size) {
-    fs.mkdirSync(path.dirname(f), { recursive: true });
-    execFileSync('curl.exe', ['-s', '-f', '--max-time', '120', '-A', UA, '-o', f, `${SITE}SearchPages/CommitteeDetail.aspx?OrgId=${id}`], { windowsHide: true });
+// ---- polite fetching: one request at a time, a pause between requests, retries with backoff; pages cached in RAW/IN
+let lastNet = 0;
+function curl(args, f, ok) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const wait = attempt ? [0, 5000, 20000, 60000, 180000][attempt] : Math.max(0, 800 - (Date.now() - lastNet));
+    if (wait) sleep(wait);
+    lastNet = Date.now();
+    try { execFileSync('curl.exe', ['-s', '-f', '--max-time', '180', '-A', UA, ...args, '-o', f + '.part'], { windowsHide: true }); } catch (e) { continue; }
+    if (fs.existsSync(f + '.part') && ok(fs.readFileSync(f + '.part', 'utf8'))) { fs.renameSync(f + '.part', f); return true; }
   }
-  const h = fs.readFileSync(f, 'utf8'), t = text(h);
-  const g = re => { const m = re.exec(t); return m ? m[1].trim() : null; };
+  if (fs.existsSync(f + '.part')) fs.unlinkSync(f + '.part');
+  return false;
+}
+function page(rel, name, ok) {
+  const f = path.join(DIR, name);
+  if (fs.existsSync(f) && fs.statSync(f).size && ok(fs.readFileSync(f, 'utf8'))) return fs.readFileSync(f, 'utf8');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  if (!curl([SITE + rel], f, ok)) return null;
+  return fs.readFileSync(f, 'utf8');
+}
+
+// ---- every candidate committee: Committee Search by registration date, exported as CSV
+function searchCsv(b, e, { office = '-32768', party = '-32768', cname = '' } = {}) {
+  const name = `search/reg-${b.replace(/\//g, '-')}_${e.replace(/\//g, '-')}${office !== '-32768' ? '-o' + office : ''}${party !== '-32768' ? '-p' + party : ''}${cname ? '-n' + cname : ''}.csv`;
+  const f = path.join(DIR, name);
+  if (fs.existsSync(f) && fs.statSync(f).size) return fs.readFileSync(f, 'utf8');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  const url = `${SITE}SearchPages/CommitteeSearch.aspx?results=true&CommitteeName=${encodeURIComponent(cname)}&NameSearchType=1&CommitteeType=1&FileNumber=&Purpose=&PurposeType=1&ContributionFromAmount=-32768&ContributionToAmount=-32768&ExpenditureFromAmount=-32768&ExpenditureToAmount=-32768&SearchLifetimeTotals=0&CommitteePartySelectedValue=${party}&CommitteeOfficeSelectedValue=${office}&CommitteeDistrictNumber=&RegDateBegin=${encodeURIComponent(b)}&RegDateEnd=${encodeURIComponent(e)}&Exploratory=`;
+  const jar = path.join(DIR, 'search/jar.txt'), res = path.join(DIR, 'search/results.html'), body = path.join(DIR, 'search/body.txt');
+  if (fs.existsSync(jar)) fs.unlinkSync(jar); // a fresh session per search (the site keeps the previous search's results in the session)
+  if (!curl(['-c', jar, '-b', jar, url], res, h => /matching record|too many|No committees|no records/i.test(text(h)))) throw new Error('committee search failed ' + b);
+  const t = text(fs.readFileSync(res, 'utf8'));
+  if (/too many committees/i.test(t)) return null;
+  if (!/matching record/.test(t)) { fs.writeFileSync(f, '"CommitteeName","CommitteeID","CommitteeType","DateRegistered","StatusDesc","IsCandidateComm"\r\n'); return fs.readFileSync(f, 'utf8'); }
+  const h = fs.readFileSync(res, 'utf8');
+  fs.writeFileSync(body, [...h.matchAll(/<input type="hidden" name="([^"]+)" id="[^"]*" value="([^"]*)"/g)].map(m => encodeURIComponent(m[1]) + '=' + encodeURIComponent(dec(m[2]))).concat(['_ctl0%3AContent%3AucExport%3AibtnCSV.x=10', '_ctl0%3AContent%3AucExport%3AibtnCSV.y=10']).join('&'));
+  if (!curl(['-c', jar, '-b', jar, '--data-binary', '@' + body, '-H', 'Content-Type: application/x-www-form-urlencoded', url], f, s => s.startsWith('"CommitteeName"'))) throw new Error('committee search export failed ' + b);
+  const n = +/(\d+) matching record/.exec(t)[1], got = qcsv(fs.readFileSync(f, 'utf8')).length - 1;
+  if (n !== got) throw new Error(`committee search ${b}..${e}: ${n} matching records but the export has ${got}`);
+  return fs.readFileSync(f, 'utf8');
+}
+function committees() {
+  const all = new Map();
+  const take = c => { const r = qcsv(c); const h = r[0]; for (const x of r.slice(1)) { const o = Object.fromEntries(h.map((k, i) => [k, x[i]])); all.set(o.CommitteeID, o); } };
+  const s = d => `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()}`;
+  const range = (b, e) => { // b, e as Date; end exclusive (searches use midnight boundaries, overlapping ids are merged)
+    const c = searchCsv(s(b), s(e));
+    if (c != null) return take(c);
+    const mid = new Date((b.getTime() + e.getTime()) / 2); mid.setHours(0, 0, 0, 0);
+    if (mid > b) { range(b, mid); range(mid, e); return; }
+    // one registration day with too many committees for one search: search that day by office (then party, then the
+    // name's first character), and separately by the name's first character alone (committees without an office)
+    const OFFICES = ['3', '10', '9', '7', '6', '8', '4', '5', '2', '1', '11', '12', '13'], PARTIES = ['1', '2', '3', '4', '5', '6', '7', '8'], CH = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'];
+    const dims = [['office', OFFICES], ['party', PARTIES], ['cname', CH]];
+    const deep = (flt, i) => { const x = searchCsv(s(b), s(e), flt); if (x != null) return take(x); if (i >= dims.length) throw new Error('too many committees on ' + s(b) + ' ' + JSON.stringify(flt)); for (const v of dims[i][1]) deep({ ...flt, [dims[i][0]]: v }, i + 1); };
+    for (const o of OFFICES) deep({ office: o }, 1);
+    for (const ch of CH) deep({ cname: ch }, 3);
+  };
+  for (let y = 1970; y <= LAST; y++) range(new Date(y, 0, 1), new Date(y + 1, 0, 1));
+  return all;
+}
+// plain quoted CSV (the Division's search export)
+function qcsv(s) {
+  const rows = []; let row = [], cur = '', q = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (q) { if (ch === '"') { if (s[i + 1] === '"') { cur += '"'; i++; } else if (s[i + 1] === ',' || s[i + 1] === '\r' || s[i + 1] === '\n' || i + 1 === s.length) q = false; else cur += ch; } else cur += ch; }
+    else if (ch === '"' && cur === '') q = true; else if (ch === ',') { row.push(cur); cur = ''; }
+    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && s[i + 1] === '\n') i++; row.push(cur); rows.push(row); row = []; cur = ''; }
+    else cur += ch;
+  }
+  if (cur || row.length) { row.push(cur); rows.push(row); }
+  return rows.filter(r => r.length > 1 || r[0]);
+}
+
+// ---- committee detail and financial summary pages
+const isDetail = h => /Committee Type:/.test(text(h));
+const isSummary = h => /File Number:/.test(text(h)) && /Lifetime Summary|Election Summary|Reporting Cycle/.test(text(h));
+const AMT = '(\\(?-?\\$-?[\\d,]+\\.\\d\\d\\)?)';
+function detail(id) {
+  const h = page(`SearchPages/CommitteeDetail.aspx?OrgId=${id}`, `cmte/${id}.html`, isDetail);
+  if (!h) return null;
+  // the page's labelled fields (span ids)
+  const g = k => { const m = new RegExp(`<span[^>]*id="_ctl0_Content_${k}"[^>]*>([\\s\\S]*?)</span>`).exec(h); return m ? text(m[1]).trim() || null : null; };
+  const cyc = /^(\d{4})/.exec(g('lblElectionCycleName') || '');
+  const amts = ['lblBeginningBalance_EC', 'lblTotalExp_EC', 'lblTotalCont_EC', 'lblEndingBalance_EC'].map(g);
   return {
-    h, t,
-    type: g(/Committee Type:\s*(.*?)\s+Name:/), name: g(/ Name:\s*(.*?)\s+Abbrev Name:/), cand: g(/Candidate:\s*(.*?)\s+County:/),
-    district: g(/District:\s*(.*?)\s+Office:/), office: g(/Office:\s*(.*?)\s+Bank or Other/),
-    asOf: g(/This data is current as of:\s*(.*?)\s+Period end date:/), end: mdy(g(/Period end date:\s*([\d/]+)/)), cycle: g(/Reporting Cycle:\s*(\d{4})/),
-    beg: g(/Beginning Balance:\s*(\(?-?\$[\d,.]+\)?)/), exp: g(/Less Total Expenditures:\s*(\(?-?\$[\d,.]+\)?)/),
-    con: g(/Plus Total Contributions:\s*(\(?-?\$[\d,.]+\)?)/), endBal: g(/Ending Balance:\s*(\(?-?\$[\d,.]+\)?)/),
+    id: g('lblCommitteeID'), type: g('lblCommitteeType'), name: g('lblCommName'), party: g('lblCommParty'), status: g('lblCommStatus'),
+    org: mdy(g('lblCommDateOrganized')), disband: mdy(g('lblCommDateTerminated')), cand: g('lblCandidateName'), district: g('lblDistrict'), office: g('lblCandidateOffice'),
+    asOf: g('lblFilingName'), end: mdy(g('lblFilingPeriodEndDate')), filed: mdy(g('lblFilingFiledDate')),
+    cur: cyc && amts.every(Boolean) ? { cycle: +cyc[1], beg: cents(amts[0]), exp: cents(amts[1]), con: cents(amts[2]), end: cents(amts[3]) } : null,
   };
 }
-// the page's Finance History view (an ASP.NET postback of the committee page), cached in RAW/IN/cmte/{id}-history.html
-function history(id, h) {
-  const f = path.join(RAW, ST, 'cmte', id + '-history.html');
-  if (!fs.existsSync(f) || !fs.statSync(f).size) {
-    const args = ['-s', '-f', '--max-time', '120', '-A', UA, '-o', f];
-    for (const m of h.matchAll(/<input type="hidden" name="([^"]+)" id="[^"]*" value="([^"]*)"/g)) args.push('--data-urlencode', `${m[1]}=${m[2].replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'")}`);
-    args.push('--data-urlencode', '_ctl0:Content:btnPastElections=Finance History', `${SITE}SearchPages/CommitteeDetail.aspx?OrgId=${id}`);
-    execFileSync('curl.exe', args, { windowsHide: true });
-  }
-  const t = text(fs.readFileSync(f, 'utf8'));
+function summary(id) {
+  const h = page(`SearchPages/CommitteeFinancialSummary.aspx?CaOrgId=${id}`, `cmte/${id}-summary.html`, isSummary);
+  if (!h) return null;
+  const t = text(h);
   const out = [];
-  for (const m of t.matchAll(/Reporting Cycle:\s*(\d{4})[^$]*?Beginning Balance:\s*(\(?-?\$[\d,.]+\)?)\s*Less Total Expenditures:\s*(\(?-?\$[\d,.]+\)?)\s*Plus Total Contributions:\s*(\(?-?\$[\d,.]+\)?)\s*Ending Balance:\s*(\(?-?\$[\d,.]+\)?)/g))
-    out.push({ cycle: m[1], beg: cents(m[2]), exp: cents(m[3]), con: cents(m[4]), end: cents(m[5]) });
+  const re = new RegExp(`Reporting Cycle:\\s*(\\d{4})\\s*(.*?)\\s*Beginning Balance:\\s*${AMT}\\s*Less Total Expenditures:\\s*${AMT}\\s*Plus Total Contributions:\\s*${AMT}\\s*Ending Balance:\\s*${AMT}\\s*Debts Owed By Balance:\\s*${AMT}\\s*Debts Owed To Balance:\\s*${AMT}`, 'g');
+  for (const m of t.matchAll(re)) out.push({ cycle: +m[1], label: m[2], beg: cents(m[3]), exp: cents(m[4]), con: cents(m[5]), end: cents(m[6]), debtBy: cents(m[7]), debtTo: cents(m[8]) });
+  const n = (t.match(/Reporting Cycle:/g) || []).length;
+  if (n !== out.length) throw new Error(`financial summary ${id}: ${n} cycles on the page, ${out.length} read`);
   return out;
 }
 
-const OFFICE = { upper: 'State Senator', lower: 'State Representative', Governor: 'Governor', 'Lieutenant Governor': 'Lieutenant Governor', 'Secretary of State': 'Secretary of State', 'Attorney General': 'Attorney General', 'Treasurer of State': 'Treasurer of State', 'State Comptroller (constitutional Auditor of State)': 'Auditor of State' };
-// receipts that are not contributions (debts, loans) are left out of the contribution sums
+// ---- bulk files. The Division's CSV is irregular: most records quote every field (with quotes inside fields left
+// undoubled), some quote nothing (an empty field then appears as a lone "), and free-text fields can hold line breaks.
+// A record starts at a line beginning with FileNumber,CommitteeType.
+const START = /^"?\d+"?,"?(Candidate|Regular Party|Political Action|Legislative Caucus)"?,/;
+function bulk(kind, y) {
+  const zip = get(ST, `${SITE}Docs/BulkDataDownloads/${y}_${kind}Data.csv.zip`);
+  const f = unzip(zip, `x${kind[0]}${y}`).find(p => /\.csv$/i.test(p));
+  const lines = new TextDecoder('windows-1252').decode(fs.readFileSync(f)).split(/\r\n/);
+  const h = lines[0].replace(/^"|"$/g, '').split('","');
+  const recs = [];
+  for (const l of lines.slice(1)) { if (START.test(l)) recs.push(l); else if (recs.length) recs[recs.length - 1] += '\n' + l; else if (l) throw new Error('text before first record'); }
+  const rows = [], bad = [];
+  for (const r0 of recs) {
+    const r = r0.replace(/\n+$/, '');
+    let x = null;
+    if (r.startsWith('"') && r.endsWith('"')) { x = r.slice(1, -1).split('","'); if (x.length !== h.length) x = null; }
+    if (!x && !r.startsWith('"')) { x = r.split(',').map(v => v === '"' ? '' : v); if (x.length !== h.length) x = null; }
+    if (!x) { x = qcsv(r)[0]; if (!x || x.length !== h.length) x = null; }
+    if (!x) { bad.push(r); continue; }
+    rows.push(Object.fromEntries(h.map((k, i) => [k, x[i].trim()])));
+  }
+  return { rows, bad };
+}
+
+const STATEWIDE = { 'Secretary of State': ['SECRETARY OF STATE'], 'Lieutenant Governor': ['LT. GOVERNOR', 'LIEUTENANT GOVERNOR'], Governor: ['GOVERNOR'], 'Attorney General': ['ATTORNEY GENERAL'], 'Treasurer of State': ['STATE TREASURER', 'TREASURER OF STATE'], 'State Comptroller (constitutional Auditor of State)': ['STATE AUDITOR', 'AUDITOR OF STATE', 'STATE COMPTROLLER'] };
+const rosterOffice = o => o.office === 'upper' ? ['STATE SENATOR'] : o.office === 'lower' ? ['STATE REPRESENTATIVE'] : STATEWIDE[o.office] || [];
+
+// receipt types counted as contributions (see the evidence in the notes); the rest are listed per filer
 const CONTRIB = new Set(['Direct', 'Unitemized', 'In-Kind', 'Interest', 'Misc']);
-const KIND = { Individual: 'individual', 'Political Action Committee': 'committee', 'Political Action': 'committee', Corporation: 'other', 'Labor Organization': 'other', 'Other Organization': 'other' };
 
 function main() {
   const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8'));
-  // contributions 2025-26 (bulk download), and every candidate committee that received any
-  const rows = [];
-  for (const y of ['2025', '2026']) {
-    const [f] = unzip(get(ST, `${SITE}Docs/BulkDataDownloads/${y}_ContributionData.csv.zip`), 'x' + y).filter(p => p.endsWith(`${y}_ContributionData.csv`));
-    const r = csv(fs.readFileSync(f, 'utf8')); const h = r[0];
-    if (r.slice(1).some(x => x.length !== h.length)) throw new Error(`${y} contributions: rows with a field count other than ${h.length}`);
-    for (const x of r.slice(1)) rows.push(Object.fromEntries(h.map((k, i) => [k, x[i]])));
-  }
-  const ids = [...new Set(rows.filter(r => r.CommitteeType === 'Candidate').map(r => r.FileNumber))];
-  const cm = new Map(ids.map(id => [id, page(id)]));
-  const filers = [], checks = [], notes = [];
-  for (const o of roster) {
-    const off = OFFICE[o.office]; if (!off) { notes.push(`${o.name}: office ${o.office} not mapped`); continue; }
-    const w = words(o.name), last = w[w.length - 1], first = w[0];
-    const hits = ids.filter(id => { const p = cm.get(id); if (!p || p.office !== off) return false;
-      if (['upper', 'lower'].includes(o.office) && String(+p.district) !== String(+o.district)) return false;
-      const cw = words(p.cand); return cw.includes(last) || norm(p.cand).endsWith(norm(o.name).split(' ').slice(1).join(' ')); });
-    if (!hits.length) { notes.push(`${o.name} (${o.office} ${o.district || ''}): no candidate committee with 2025-26 contributions for this office`); continue; }
-    if (hits.length > 1) { notes.push(`${o.name}: ${hits.length} committees (${hits.join(', ')}) — left out`); continue; }
-    const id = hits[0], p = cm.get(id);
-    if (!words(p.cand).some(x => x === first || x.startsWith(first) || first.startsWith(x))) notes.push(`${o.name}: committee ${id} candidate "${p.cand}" (matched on last name + office + district)`);
-    if (p.cycle !== '2026' || !p.end || !p.beg || !p.con || !p.exp || !p.endBal) { notes.push(`${o.name}: committee ${id} has no 2026 reporting-cycle summary (latest: ${p.asOf || 'none'}) — left out`); continue; }
-    const fh = history(id, p.h);
-    const prior = fh.find(x => x.cycle === '2025');
-    const beg = cents(p.beg), con = cents(p.con), exp = cents(p.exp), end = cents(p.endBal);
-    checks.push({ who: o.id, what: `2026 cycle (through ${p.asOf}): beginning balance + contributions - expenditures = stated ending balance`, ours: beg + con - exp, official: end });
-    if (prior) checks.push({ who: o.id, what: `2026 cycle beginning balance = 2025 cycle ending balance (Finance History)`, ours: beg, official: prior.end });
-    const mine = rows.filter(r => r.FileNumber === id && r.ContributionDate.slice(0, 10) >= '2026-01-01' && r.ContributionDate.slice(0, 10) <= p.end);
-    const odd = [...new Set(mine.filter(r => !CONTRIB.has(r.Type)).map(r => r.Type))];
-    const con2 = mine.filter(r => CONTRIB.has(r.Type));
-    checks.push({ who: o.id, what: `2026 cycle: contributions in the bulk download dated 2026-01-01..${p.end} = stated total contributions${odd.length ? ` (not counted: ${odd.join(', ')})` : ''}`, ours: con2.reduce((a, r) => a + cents(r.Amount), 0), official: con });
-    const tot = {}, kinds = {};
-    for (const r of con2) {
-      const a = cents(r.Amount); if (r.Type === 'Unitemized' || r.Type === 'Interest' || a <= 0) continue;
-      const n = r.Name.replace(/\s+/g, ' ').trim(); if (!n) continue;
-      const k = n.toUpperCase(); (tot[k] = tot[k] || [n, 0])[1] += a;
-      const kd = KIND[r.ContributorType] || 'other'; kinds[kd] = (kinds[kd] || 0) + a;
+  const notes = [];
+  // committees
+  const cm = committees();
+  console.log(cm.size, 'candidate committees registered');
+  // bulk files
+  const con = new Map(), exp = new Map(); let nCon = 0, nExp = 0;
+  const add = (m, r, k) => { const a = m.get(r.FileNumber) || []; a.push(r); m.set(r.FileNumber, a); };
+  for (let y = FIRST; y <= LAST; y++) {
+    for (const [kind, m] of [['Contribution', con], ['Expenditure', exp]]) {
+      const { rows, bad } = bulk(kind, y);
+      for (const r of rows) if (r.CommitteeType === 'Candidate') add(m, r);
+      if (kind === 'Contribution') nCon += rows.length; else nExp += rows.length;
+      if (bad.length) notes.push(`${y} ${kind.toLowerCase()} file: ${bad.length} record(s) could not be split into the file's ${kind === 'Contribution' ? 17 : 18} columns and are not attached: ${bad.slice(0, 3).map(b => JSON.stringify(b.slice(0, 160))).join(' | ')}`);
     }
-    filers.push({
-      name: o.name, office: o.office, district: o.district || null, party: o.party, committee: p.name, id: o.id, from: '2026-01-01', to: p.end,
-      raised: con / 100, spent: exp / 100, cash: end / 100,
-      top: Object.values(tot).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([n, v]) => [n, v / 100]),
-      kinds: Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, v / 100])),
-      src: { url: `${SITE}SearchPages/CommitteeDetail.aspx?OrgId=${id}`, label: `Indiana campaign finance — ${p.name} (file ${id}), 2026 reporting cycle through ${p.asOf}` },
-    });
   }
-  for (const n of notes) console.log('  note:', n);
+  console.log('bulk rows', nCon, 'contributions', nExp, 'expenditures');
+  for (const id of new Set([...con.keys(), ...exp.keys()])) if (!cm.has(id)) cm.set(id, { CommitteeID: id, CommitteeName: (con.get(id) || exp.get(id))[0].Committee, fromBulk: true });
+  // pages: every committee that is not known to have disbanded before 2016 (the detail page states the disband date)
+  const ids = [...cm.keys()].sort((a, b) => a - b);
+  let k = 0;
+  const filers = [], checks = [], missing = [];
+  for (const id of ids) {
+    if (++k % 100 === 0) console.log('committee', k, 'of', ids.length);
+    const d = detail(id);
+    if (!d) { missing.push(id + ' (detail page)'); continue; }
+    if (d.disband && d.disband < `${FIRST}-01-01` && !con.has(id) && !exp.has(id)) continue;
+    const cyc = summary(id);
+    if (!cyc) { missing.push(id + ' (financial summary page)'); continue; }
+    const mine = cyc.filter(c => c.cycle >= FIRST);
+    if (!mine.length) continue;
+    const name = d.cand || cm.get(id).CommitteeName;
+    // officeholder link: same office, same district, roster surname among the candidate's names and first name agreeing
+    const cw = words(d.cand), off = String(d.office || '').toUpperCase();
+    const hits = roster.filter(o => rosterOffice(o).includes(off) && (!['upper', 'lower'].includes(o.office) || String(+d.district) === String(+o.district)) && (() => {
+      const w = words(o.name), last = w[w.length - 1], first = w[0];
+      return cw.includes(last) && cw.some(x => x === first || (x.length > 1 && (x.startsWith(first) || first.startsWith(x))));
+    })());
+    const rid = hits.length === 1 ? hits[0].id : null;
+    if (hits.length > 1) notes.push(`committee ${id} (${d.cand}): ${hits.length} officeholders match — left unlinked`);
+    const who = rid || name;
+    const C = con.get(id) || [], E = exp.get(id) || [];
+    const sorted = [...cyc].sort((a, b) => a.cycle - b.cycle);
+    for (const c of mine) {
+      const y = c.cycle, isCur = d.cur && d.cur.cycle === y;
+      const tag = `${y} reporting cycle, ${d.name || cm.get(id).CommitteeName} (file ${id})`;
+      const fig = isCur ? d.cur : c;
+      const from = `${y}-01-01` < (d.org || '') ? d.org : `${y}-01-01`;
+      let to = isCur && d.end ? d.end : `${y}-12-31`;
+      if (!isCur && d.disband && d.disband < to && d.disband >= from) to = d.disband;
+      // checks
+      checks.push({ who, what: `${tag}: beginning balance + contributions - expenditures = stated ending balance (Financial Summary)`, ours: usd(c.beg + c.con - c.exp), official: usd(c.end) });
+      const prev = sorted[sorted.indexOf(c) - 1];
+      if (prev) checks.push({ who, what: `${tag}: beginning balance = ending balance of the ${prev.cycle} reporting cycle (Financial Summary)`, ours: usd(c.beg), official: usd(prev.end) });
+      if (isCur) for (const [f, l] of [['beg', 'beginning balance'], ['con', 'total contributions'], ['exp', 'total expenditures'], ['end', 'ending balance']])
+        checks.push({ who, what: `${tag}: committee page ${l} (through ${d.asOf}) = Financial Summary page ${l}`, ours: usd(d.cur[f]), official: usd(c[f]) });
+      const inC = C.filter(r => r.ContributionDate.slice(0, 10) >= from && r.ContributionDate.slice(0, 10) <= to);
+      const inE = E.filter(r => r.Expenditure_Date.slice(0, 10) >= from && r.Expenditure_Date.slice(0, 10) <= to);
+      const counted = inC.filter(r => CONTRIB.has(r.Type)), other = inC.filter(r => !CONTRIB.has(r.Type));
+      const otherTypes = [...new Set(other.map(r => r.Type))];
+      checks.push({ who, what: `${tag}: contributions in the bulk download dated ${from}..${to} (${[...CONTRIB].join(', ')}) = stated total contributions${otherTypes.length ? `; not counted: ${otherTypes.join(', ')}` : ''}`, ours: usd(counted.reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.con) });
+      checks.push({ who, what: `${tag}: expenditures in the bulk download dated ${from}..${to} = stated total expenditures`, ours: usd(inE.reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.exp) });
+      // every contributor (receipts of the counted types), summed by name + city/state as filed
+      const cmap = new Map();
+      for (const r of counted) {
+        const nm = r.Name.replace(/\s+/g, ' ') || `(${r.Type})`, place = [r.City, r.State].filter(Boolean).join(', ');
+        const key = nm.toUpperCase() + '|' + place.toUpperCase();
+        const e = cmap.get(key) || [nm, 0, 0, place, '']; e[1] += cents(r.Amount); e[2]++; if (r.Occupation) e[4] = r.Occupation; cmap.set(key, e);
+      }
+      const contributors = [...cmap.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], e[3], e[4]]);
+      const pmap = new Map();
+      for (const r of inE) {
+        const nm = r.Name.replace(/\s+/g, ' ') || `(${r.ExpenditureCode})`;
+        const e = pmap.get(nm.toUpperCase()) || [nm, 0, 0, r.Purpose || r.ExpenditureCode]; e[1] += cents(r.Amount); e[2]++; pmap.set(nm.toUpperCase(), e);
+      }
+      const payees = [...pmap.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], e[3]]);
+      const receipts = {}; for (const r of other) receipts[r.Type] = usd((receipts[r.Type] ? Math.round(receipts[r.Type] * 100) : 0) + cents(r.Amount));
+      filers.push({
+        name, office: d.office, district: d.district, party: d.party, committee: d.name || cm.get(id).CommitteeName, file: id, id: rid,
+        cycle: String(y), cycleLabel: c.label || undefined, from, to, current: isCur || undefined, asOf: isCur ? d.asOf : undefined,
+        raised: usd(fig.con), spent: usd(fig.exp), cash: usd(fig.end), beginning: usd(fig.beg), debtsOwedBy: usd(c.debtBy), debtsOwedTo: usd(c.debtTo),
+        top: contributors.filter(x => x[1] > 0 && !/^\(/.test(x[0])).slice(0, 10).map(x => [x[0], x[1]]), contributors, payees,
+        otherReceipts: Object.keys(receipts).length ? receipts : undefined,
+        status: d.status, src: { url: `${SITE}SearchPages/CommitteeFinancialSummary.aspx?CaOrgId=${id}`, label: `Indiana Election Division — ${d.name || cm.get(id).CommitteeName} (file ${id}), ${y} reporting cycle` },
+      });
+    }
+  }
+  if (missing.length) notes.push(`pages the site did not return after retries (left out): ${missing.join(', ')}`);
+  for (const n of notes) console.log('note:', n);
+  console.log(filers.length, 'filer records;', filers.filter(f => f.id).length, 'linked;', new Set(filers.filter(f => f.id).map(f => f.id)).size, 'officeholders');
   write(ST, {
     authority: 'Indiana Election Division',
-    cycle: '2026 reporting cycle',
+    cycle: `Every Indiana reporting cycle (calendar year) from ${FIRST} through ${LAST}`,
     sources: [
-      { label: 'Indiana campaign finance — committee detail and finance history', url: `${SITE}SearchPages/CommitteeSearch.aspx` },
-      { label: 'Indiana campaign finance — bulk contribution data downloads', url: `${SITE}Reports/DataDownload.aspx` },
+      { label: 'Committee Search (candidate committees, CSV export)', url: `${SITE}SearchPages/CommitteeSearch.aspx` },
+      { label: 'Committee Detail and Financial Summary (per committee)', url: `${SITE}SearchPages/CommitteeDetail.aspx` },
+      { label: 'Bulk contribution and expenditure data downloads', url: `${SITE}Reporting/DataDownload.aspx` },
     ],
-    filers, checks,
+    filers, checks, notes,
   });
 }
-main();
+
+module.exports = { bulk, detail, summary, committees, qcsv, cents };
+if (require.main === module) main();

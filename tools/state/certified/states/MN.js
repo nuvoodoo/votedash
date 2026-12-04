@@ -1,63 +1,129 @@
 'use strict';
-// Minnesota: Secretary of State results files (semicolon-delimited, no header), certified by the State Canvassing Board.
-// Columns: State;County;Precinct;OfficeId;OfficeName;District;CandOrder;Candidate;;;Party;PctsRep;PctsTot;Votes;Pct;TotalVotes
-// Legislature from the district files (LegislativeByDistrict.txt = House, stsenate.txt = Senate); statewide executive
-// offices from allracesbyprecinct.txt. Checks: each district contest's summed rows = the file's TotalVotes column; each
-// legislative candidate's district-file votes = the sum of that candidate's rows in the precinct file (second official
-// file); each statewide contest's summed rows = the sum of the precinct file's per-precinct TotalVotes.
+// Minnesota: Secretary of State results files (semicolon-delimited, no header) on electionresultsfiles.sos.mn.gov/{date}/,
+// certified by the State Canvassing Board (state/federal/judicial) and the local canvassing boards (local contests).
+// Columns: State;County;Precinct;OfficeId;OfficeName;District;CandOrder;Candidate;Suffix;Incumbent;Party;PctsRep;PctsTot;
+//          Votes;Pct;TotalVotes
+// The results site (electionresults.sos.mn.gov) is behind a captcha; the files host answers directly. Election dates and
+// file names were found by asking the files host for every date 2016-2026 (see DATES): each date's directory is listed
+// with the files it holds.
+//   allracesbyprecinct.txt  federal, state, judicial, county races and questions by precinct (summed here)
+//   local.txt               city / township races and questions (contest totals)
+//   SDRaceQuestions.txt, sdrace.txt  school district races and questions (contest totals)
+//   hospital.txt            hospital district races (contest totals)
+//   uspres/ussenate/ushouse/LegislativeByDistrict/stsenate/judicial/judicialdst/cntyRaces.txt  district totals, used to
+//                           check the precinct sums
+// Election kind by date: November = general; the second Tuesday in August = the state primary (partisan contests by party,
+// primary = the party code as printed; nonpartisan contests primary = 'nonpartisan'); any other date = special election.
+// "Special Election for ..." in an office name marks a special (sp). "(Elect N)" in a name is its seat count (mag).
+// The 2026 general files are shipped as the state posts them; they carry no certification flag of their own.
 const { get, text, builder, write } = require('../lib');
 const st = 'MN';
 const BASE = 'https://electionresultsfiles.sos.mn.gov/';
-const YEARS = { 2016: '20161108', 2018: '20181106', 2020: '20201103', 2022: '20221108', 2024: '20241105', 2026: '20261103' };
-// no contest is flagged special: the official files' office names (e.g. "State Senator District 13") do not say so
-const EXEC = { 'Governor & Lt Governor': 'GOVERNOR', 'Secretary of State': 'SECRETARY OF STATE', 'State Auditor': 'STATE AUDITOR', 'Attorney General': 'ATTORNEY GENERAL' };
+const DATES = require('./MN-dates.json'); // { "20241105": ["allracesbyprecinct.txt", ...], ... } found by probing the host
+const DISTRICT_FILES = ['uspres.txt', 'ussenate.txt', 'ushouse.txt', 'LegislativeByDistrict.txt', 'stsenate.txt', 'judicial.txt', 'judicialdst.txt', 'cntyRaces.txt'];
+const CONTEST_FILES = ['local.txt', 'SDRaceQuestions.txt', 'sdrace.txt', 'hospital.txt'];
 
-const b = builder(st), checks = [], sources = {};
+const b = builder(st), checks = [], sources = {}, notes = [];
 // plain split: the files carry no quoting, and names with a stray " (nicknames) would derail a quote-aware parser
 const rows = f => text(f).split(/\r?\n/).map(l => l.split(';')).filter(r => r.length >= 16);
 const isWI = r => r[10] === 'WI' || /^WRITE-IN/i.test(r[7]);
-// joint Governor & Lt Governor ticket printed "A and B": the Lt Governor is not listed separately, keep the Governor
-const gov = n => n.split(/ and /)[0];
+const COUNTY_LEVEL = /^(Special Election for )?(County |Soil and Water|COUNTY QUESTION|Sheriff|Attorney|Auditor|Recorder|Treasurer|Surveyor|Coroner)/i;
 
-for (const [y, dir] of Object.entries(YEARS)) {
-  const Y = +y; sources[y] = [];
-  const precUrl = BASE + dir + '/allracesbyprecinct.txt';
-  const prec = rows(get(st, precUrl, dir + '/allracesbyprecinct.txt'));
-  const precSrc = { url: precUrl, label: `Minnesota SoS ${y} General Election results, all races by precinct` };
-  // precinct-file sums per legislative candidate, keyed by office id + candidate
-  const precCand = new Map();
-  for (const r of prec) if (/^State (Representative|Senator) District/.test(r[4])) { const k = r[4] + '|' + r[7]; precCand.set(k, (precCand.get(k) || 0) + +r[13]); }
+// classify an office name as printed
+function cls(name, district) {
+  let sp = false, n = name.trim();
+  if (/^Special Election for /i.test(n)) { sp = true; n = n.replace(/^Special Election for /i, ''); }
+  const mag = (n.match(/\(Elect (\d+)\)/i) || [])[1];
+  let m;
+  if (/^U\.S\. President/i.test(n)) return { o: 'f', office: n, d: null, sp };
+  if (/^U\.S\. Senator/i.test(n)) return { o: 'f', office: 'U.S. Senator', d: null, sp: sp || /special/i.test(n) };
+  if ((m = n.match(/^U\.S\. Representative District (\d+)/i))) return { o: 'f', office: 'U.S. Representative', d: m[1], sp };
+  if ((m = n.match(/^State Senator District (\w+)/i))) return { o: 'u', office: 'STATE SENATOR', d: m[1], sp };
+  if ((m = n.match(/^State Representative District (\w+)/i))) return { o: 'l', office: 'STATE REPRESENTATIVE', d: m[1], sp };
+  if (/^Governor & Lt Governor$/i.test(n)) return { o: 'x', office: 'GOVERNOR', d: null, sp, joint: true };
+  if (/^Governor$/i.test(n)) return { o: 'x', office: 'GOVERNOR', d: null, sp };
+  if (/^(Lieutenant|Lt\.?) Governor$/i.test(n)) return { o: 'x', office: 'LIEUTENANT GOVERNOR', d: null, sp };
+  if (/^(Secretary of State|State Auditor|Attorney General)$/i.test(n)) return { o: 'x', office: n, d: null, sp };
+  if (/^(Chief Justice|Associate Justice|Judge)\b/i.test(n)) return { o: 'c', office: n.replace(/\s+\d+$/, ''), d: n, sp };
+  if (/QUESTION|AMENDMENT/i.test(n)) return { o: 'b', office: n.replace(/\s+\d+\b.*$/, '').replace(/ QUESTION.*$/i, ' QUESTION'), d: n, sp };
+  return { o: 'k', office: n, d: district || null, sp, mag: mag ? +mag : undefined };
+}
 
-  for (const [file, o, lbl] of [['LegislativeByDistrict.txt', 'l', 'State Representative by district'], ['stsenate.txt', 'u', 'State Senator by district']]) {
-    const url = BASE + dir + '/' + file;
-    const src = { url, label: `Minnesota SoS ${y} General Election results, ${lbl}` };
-    const rs = rows(get(st, url, dir + '/' + file)); if (!rs.length) continue;
+for (const [date, files] of Object.entries(DATES)) {
+  const y = +date.slice(0, 4), md = date.slice(4), ds = `${date.slice(0, 4)}-${md.slice(0, 2)}-${md.slice(2)}`;
+  const aug = md.startsWith('08'), nov = md.startsWith('11');
+  const el = nov ? `${ds} General Election` : aug ? `${ds} Primary Election` : `${ds} Special Election`;
+  const kind = nov ? 'general' : aug ? 'primary' : 'special';
+  sources[y] = sources[y] || [];
+  const url = f => BASE + date + '/' + f, file = f => get(st, url(f), date + '/' + f);
+  const primaryOf = r => kind === 'primary' ? (r[10] && r[10] !== 'NP' && r[10] !== 'WI' ? r[10] : 'nonpartisan') : null;
+  const add = (r, src, c, votes) => {
+    const base = { y, el, o: c.o, office: c.office, d: c.d, sp: c.sp || kind === 'special', primary: primaryOf(r), mag: c.mag, src, votes, writein: isWI(r), party: r[10] };
+    if (c.o === 'k' && COUNTY_LEVEL.test(r[4]) && r[1]) base.jur = `County ${r[1]}`;
+    if (c.joint && !isWI(r)) {
+      const [g, lt] = r[7].split(/ and /);
+      b.add({ ...base, name: g.trim() });
+      if (lt) b.add({ ...base, office: 'LIEUTENANT GOVERNOR', name: lt.trim() });
+    } else b.add({ ...base, name: r[7] });
+  };
+  const contestKey = r => [r[3], r[4], r[5], COUNTY_LEVEL.test(r[4]) ? r[1] : ''].join('|');
+
+  // ---- all races by precinct: summed
+  const ours = new Map(); // contestKey|candidate -> votes
+  if (files.includes('allracesbyprecinct.txt')) {
+    const src = { url: url('allracesbyprecinct.txt'), label: `Minnesota SoS ${el} results, all races by precinct` };
     sources[y].push(src);
-    const stated = new Map(), ours = new Map();
-    for (const r of rs) {
-      const office = o === 'u' ? 'STATE SENATOR' : 'STATE REPRESENTATIVE';
-      b.add({ y: Y, o, office, d: r[5], name: r[7], party: r[10], votes: r[13], writein: isWI(r), src });
-      const k = r[4];
-      if (stated.has(k) && stated.get(k) !== +r[15]) throw new Error('TotalVotes differs within ' + k);
-      stated.set(k, +r[15]); ours.set(k, (ours.get(k) || 0) + +r[13]);
-      checks.push({ what: `${y} ${r[4]} ${r[7]}: district file vs precinct file`, ours: +r[13], official: precCand.get(r[4] + '|' + r[7]) });
+    const prec = rows(file('allracesbyprecinct.txt'));
+    const sum = new Map(), statedTot = new Map(), firstRow = new Map();
+    for (const r of prec) {
+      const ck = contestKey(r), k = ck + '|' + r[7] + '|' + r[10];
+      sum.set(k, (sum.get(k) || 0) + +r[13]); if (!firstRow.has(k)) firstRow.set(k, r);
+      if (kind !== 'primary') statedTot.set(ck + '|' + r[1] + '|' + r[2], [ck, +r[15]]);
     }
-    for (const [k, v] of stated) checks.push({ what: `${y} ${k} total votes`, ours: ours.get(k), official: v });
+    const byContest = new Map();
+    for (const [k, v] of sum) {
+      const r = firstRow.get(k), c = cls(r[4], r[5]);
+      add(r, src, c, v);
+      ours.set(k, v);
+      const ck = contestKey(r);
+      byContest.set(ck, (byContest.get(ck) || 0) + v);
+    }
+    // general/special: the per-precinct TotalVotes (stated) summed vs the candidate rows summed, per contest (in a
+    // primary TotalVotes counts all parties' ballots together, so no such check there)
+    if (kind !== 'primary') {
+      const totBy = new Map(); for (const [ck, v] of statedTot.values()) totBy.set(ck, (totBy.get(ck) || 0) + v);
+      for (const [ck, v] of byContest) checks.push({ what: `${y} ${el} ${ck.split('|')[1]} ${ck.split('|')[2]}: candidate rows summed vs precinct TotalVotes summed`, ours: v, official: totBy.get(ck) });
+    }
   }
-
-  // statewide executive offices (precinct file)
-  const stated = new Map(), ours = new Map();
-  for (const r of prec) {
-    const office = EXEC[r[4]]; if (!office) continue;
-    b.add({ y: Y, o: 'x', office, d: null, name: office === 'GOVERNOR' ? gov(r[7]) : r[7], party: r[10], votes: r[13], writein: isWI(r), src: precSrc });
-    const pk = r[1] + '|' + r[2] + '|' + office;
-    stated.set(pk, +r[15]); ours.set(office, (ours.get(office) || 0) + +r[13]);
+  // ---- district totals: checks of the precinct sums
+  for (const f of DISTRICT_FILES) {
+    if (!files.includes(f) || !ours.size) continue;
+    const rs = rows(file(f)); if (!rs.length) continue;
+    sources[y].push({ url: url(f), label: `Minnesota SoS ${el} results, ${f}` });
+    for (const r of rs) {
+      const k = contestKey(r) + '|' + r[7] + '|' + r[10];
+      checks.push({ what: `${y} ${el} ${r[4]} ${r[5]} ${r[7]}: ${f} vs precinct file summed`, ours: ours.has(k) ? ours.get(k) : 'missing', official: +r[13] });
+    }
   }
-  if (ours.size) {
-    sources[y].push(precSrc);
-    const tot = new Map(); for (const [k, v] of stated) { const off = k.split('|')[2]; tot.set(off, (tot.get(off) || 0) + v); }
-    for (const [off, v] of ours) checks.push({ what: `${y} ${off}: summed rows vs summed precinct TotalVotes`, ours: v, official: tot.get(off) });
+  // ---- contest-total files (local, school, hospital)
+  const seen = new Set();
+  for (const f of CONTEST_FILES) {
+    if (!files.includes(f)) continue;
+    const rs = rows(file(f)); if (!rs.length) continue;
+    const src = { url: url(f), label: `Minnesota SoS ${el} results, ${f}` };
+    sources[y].push(src);
+    const tot = new Map(), sum = new Map(), mine = new Set();
+    for (const r of rs) {
+      const ck = [r[3], r[4], r[5]].join('|');
+      if (seen.has(ck)) continue; // sdrace.txt repeats the races of SDRaceQuestions.txt
+      mine.add(ck);
+      add(r, src, cls(r[4], r[5]), r[13]);
+      const tk = ck + '|' + (kind === 'primary' ? r[10] : '');
+      sum.set(tk, (sum.get(tk) || 0) + +r[13]); tot.set(tk, +r[15]);
+    }
+    for (const ck of mine) seen.add(ck);
+    if (kind !== 'primary') for (const [tk, v] of sum) checks.push({ what: `${y} ${el} ${tk.split('|')[1]}: candidate rows summed vs TotalVotes (${f})`, ours: v, official: tot.get(tk) });
   }
 }
 
-write(st, { authority: 'Minnesota Secretary of State (results certified by the State Canvassing Board)', sources, contests: b.contests(), checks });
+write(st, { authority: 'Minnesota Secretary of State (results certified by the State Canvassing Board and local canvassing boards)', sources, contests: b.contests(), checks, notes });

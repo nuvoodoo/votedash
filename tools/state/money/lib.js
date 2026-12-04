@@ -29,7 +29,9 @@ function write(st, { authority, cycle, sources, filers, checks, notes = [] }) {
   for (const f of filers) { const k = f.id || f.name; const mine = bad.filter(c => c.who === k); if (mine.length) f.issues = mine.map(c => ({ what: c.what, ours: c.ours, official: c.official })); }
   const out = { state: st, authority, cycle, built: new Date().toISOString().slice(0, 10), sources, checks: { n: checks.length, failed: bad }, notes, filers, dropped: [] };
   fs.mkdirSync(DATA, { recursive: true });
-  fs.writeFileSync(path.join(DATA, st + '.json'), JSON.stringify(out));
+  // gzipped: a big state's full contributor lists run past 100 MB as plain JSON
+  fs.writeFileSync(path.join(DATA, st + '.json.gz'), require('zlib').gzipSync(JSON.stringify(out), { level: 9 }));
+  fs.rmSync(path.join(DATA, st + '.json'), { force: true });
   console.log(st, filers.length, 'filers;', checks.length, 'checks,', bad.length, 'failed', bad.slice(0, 5).map(b => `${b.who} ${b.what}: ours ${b.ours} vs official ${b.official}`).join('; '));
   return out;
 }

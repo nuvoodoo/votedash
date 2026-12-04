@@ -1,155 +1,294 @@
 'use strict';
-// Nebraska: Secretary of State / Board of State Canvassers. The official canvass book for each general election ("Official
-// Report of the Board of State Canvassers"): per contest a Total row and one row per county. Data = the Total row; check =
-// sum of the county rows vs the Total row, for every candidate. 2026 is also checked against the official results site's
-// district totals (electionresults.nebraska.gov, "Official Results").
-// The Legislature is unicameral and nonpartisan (o:'j'); statewide executive offices are on the ballot in 2018, 2022, 2026.
+// Nebraska: Secretary of State / Board of State Canvassers. Every contest in the official canvass books ("Official Report of
+// the Board of State Canvassers") for the general elections 2016-2026, the May primaries 2016-2026 and the June 28, 2022
+// special election (1st Congressional District): federal, statewide executive, Public Service Commission, Legislature
+// (unicameral, nonpartisan: o 'j'), State Board of Education, Regents, judicial retention, community colleges, the
+// Learning Community, natural resources / public power / reclamation districts, MUD, educational service units and
+// ballot measures. Per contest the book prints a Total row and one row per county; data = the Total row; check = the sum
+// of the county rows vs the Total row, for every candidate. 2026 is also checked against the official results site.
+// sp (special / short term): "Remainder of Term" in the contest heading, a "Two Year Term" legislative seat (the
+// existing rule: a two-year term fills a vacancy), or a printed "N Year Term" shorter than the longest term the books print
+// for the same office (e.g. NRD "Subdistrict 4 - Two Year Term" next to "Subdistrict 4 - Four Year Term"; U.S. Senate 2024
+// "Two Year Term" next to "Six Year Term"). mag: "(Two Elected)", "Three Elected" etc. as printed in the book.
+// State Board of Education, Regents and PSC are coded 'x' (state offices elected by district).
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { get, builder, write, num } = require('../lib');
 const st = 'NE';
 const D = 'https://sos.nebraska.gov/sites/default/files/doc/elections/';
-const BOOKS = {
-  2016: ['2016/2016-canvass-book.pdf', 'Official Results of Nebraska General Election November 8, 2016 (Revised Official Report of the Board of State Canvassers)'],
-  2018: ['2018/2018-general-election-official-results.pdf', 'Official Report of the Board of State Canvassers, General Election November 6, 2018'],
-  2020: ['2020/2020-General-Canvass-Book.pdf', 'Official Report of the Nebraska Board of State Canvassers, General Election November 3, 2020'],
-  2022: ['2022/2022%20General%20Canvass%20Book.pdf', 'Official Report of the Nebraska Board of State Canvassers, General Election November 8, 2022'],
-  2024: ['2024/2024%20General%20Canvass%20Book.pdf', 'The Nebraska Board of State Canvassers Official Report, General Election November 5, 2024'],
-  2026: ['2026/2026_General_Canvass_Book.pdf', 'The Nebraska Board of State Canvassers Official Report, General Election November 3, 2026'],
-};
-const EXEC = { 'Governor and Lieutenant Governor': 'GOVERNOR', 'Secretary of State': 'SECRETARY OF STATE', 'State Treasurer': 'STATE TREASURER', 'Attorney General': 'ATTORNEY GENERAL', 'Auditor of Public Accounts': 'AUDITOR OF PUBLIC ACCOUNTS' };
+const BOOKS = [
+  [2016, 'g', '2016/2016-canvass-book.pdf', 'Official Results of Nebraska General Election November 8, 2016 (Revised Official Report of the Board of State Canvassers)'],
+  [2018, 'g', '2018/2018-general-election-official-results.pdf', 'Official Report of the Board of State Canvassers, General Election November 6, 2018'],
+  [2020, 'g', '2020/2020-General-Canvass-Book.pdf', 'Official Report of the Nebraska Board of State Canvassers, General Election November 3, 2020'],
+  [2022, 'g', '2022/2022%20General%20Canvass%20Book.pdf', 'Official Report of the Nebraska Board of State Canvassers, General Election November 8, 2022'],
+  [2024, 'g', '2024/2024%20General%20Canvass%20Book.pdf', 'The Nebraska Board of State Canvassers Official Report, General Election November 5, 2024'],
+  [2026, 'g', '2026/2026_General_Canvass_Book.pdf', 'The Nebraska Board of State Canvassers Official Report, General Election November 3, 2026'],
+  [2018, 'p', '2018/2018-canvass-book.pdf', 'Official Report of the Board of State Canvassers, Primary Election May 15, 2018'],
+  [2020, 'p', '2020/2020%20Primary%20Canvass%20Book.pdf', 'Official Report of the Nebraska Board of State Canvassers, Primary Election May 12, 2020'],
+  [2022, 'p', '2022/2022%20Primary%20Canvass%20Book.pdf', 'Official Report of the Nebraska Board of State Canvassers, Primary Election May 10, 2022'],
+  [2024, 'p', '2024/2024%20Primary%20Canvass%20Book.pdf', 'Official Report of the Nebraska Board of State Canvassers, Primary Election May 14, 2024'],
+  [2026, 'p', '2026/2026_Primary_Canvass_Book.pdf', 'Official Report of the Nebraska Board of State Canvassers, Primary Election May 12, 2026'],
+  [2022, 's', '2022/Special-Election/2022%20Special%20CG1%20Canvass%20Book.pdf', 'Official Report of the Nebraska Board of State Canvassers, Special Election - 1st Congressional District, June 28, 2022'],
+];
+const EL = { g: 'General Election', p: 'Primary Election', s: 'Special Election - 1st Congressional District' };
 const sp = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
-const NUMS = /^((?:[\d,]+\s*)+)$/;
+const isNum = t => /^[\d,]+$/.test(t) && /\d/.test(t);
+const WORDN = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15 };
+const wn = w => WORDN[String(w).toLowerCase()] || +w || null;
+const esc = w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const DBG = process.env.NEDBG ? [] : null;
+const pdftext = (f, mode) => execFileSync('pdftotext', [mode, f, '-'], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true });
 
-// names printed on one line ("Seth Derner   Beau Ballard"): the column layout of the same text (pdftotext -table) keeps the gap
-// between names wider than the gaps inside them; find a run of n cells that spells the line exactly
-let TABLE = [];
-function fromTable(P, n) {
-  const words = P.split(' '), re = new RegExp(words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(\\s+)'));
-  for (const l of TABLE) {
-    const m = l.match(re); if (!m) continue;
-    const gaps = m.slice(1).map((g, i) => ({ i, w: g.length })).sort((a, b) => b.w - a.w);
-    if (n > 1 && gaps[n - 2].w === (gaps[n - 1] || { w: -1 }).w) continue;   // no clear widest gaps
-    const cut = new Set(gaps.slice(0, n - 1).map(g => g.i)), out = []; let cur = [words[0]];
-    for (let i = 1; i < words.length; i++) { if (cut.has(i - 1)) { out.push(cur.join(' ')); cur = []; } cur.push(words[i]); }
-    out.push(cur.join(' '));
-    return out.map(name => ({ name }));
+// the 93 counties: the row labels of every book's "Number of Registered Voters" table
+const COUNTIES = new Set();
+function countiesFrom(L) {
+  const s = L.findIndex(l => /^Number of Registered Voters$/.test(l)), e = L.findIndex((l, i) => i > s && /^Total Voting\b/.test(l));
+  for (const l of L.slice(s + 1, e)) for (const m of l.matchAll(/(?:^| )([A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+)?) (?:\(\d+ precincts\) )?[\d,]+ [\d,]+ [\d,]+/g)) if (!/^(Statewide|Total|County|Registered)/.test(m[1])) COUNTIES.add(m[1]);
+}
+const isCounty = l => COUNTIES.has(l.replace(/\s*\(\d+ precincts?\)$/, ''));
+// county rows on one line (two side-by-side columns in some books): [{ label, v }] or null
+function rowsOf(line, n) {
+  const t = line.split(' '), out = []; let i = 0;
+  while (i < t.length) {
+    let j = i; while (j < t.length && !isNum(t[j])) j++;
+    if (j === i || j + n > t.length) return null;
+    const label = t.slice(i, j).join(' '); if (!isCounty(label)) return null;
+    const v = t.slice(j, j + n); if (!v.every(isNum)) return null;
+    out.push({ label, v: v.map(num) }); i = j + n;
+  }
+  return out.length ? out : null;
+}
+
+// ---- heading lines
+const OFFICE = [
+  [/^President (and Vice President )?of the United States$/, () => ({ k: 'pres' })],
+  [/^Member of the United States Senate\b(.*)$/, m => ({ k: 'ussen', rest: m[1] })],
+  [/^Member of the U\.? ?S\.? House of Representatives$/, () => ({ k: 'ushouse' })],
+  [/^Governor( and Lieutenant Governor)?$/, () => ({ k: 'x', office: 'GOVERNOR' })],
+  [/^(Secretary of State|State Treasurer|Attorney General|Auditor of Public Accounts)$/, m => ({ k: 'x', office: m[1].toUpperCase() })],
+  [/^Public Service Commissioner$/, () => ({ k: 'xd', office: 'PUBLIC SERVICE COMMISSIONER' })],
+  [/^Member of the Legislature$/, () => ({ k: 'leg' })],
+  [/^Member of the State Board of Education$/, () => ({ k: 'xd', office: 'MEMBER OF THE STATE BOARD OF EDUCATION' })],
+  [/^Member of the Board of Regents of the University of Nebraska$/, () => ({ k: 'xd', office: 'MEMBER OF THE BOARD OF REGENTS OF THE UNIVERSITY OF NEBRASKA' })],
+  [/^(Chief Justice of the Supreme Court|Justice of the Supreme Court|Judge of the .+|Separate Juvenile Court)$/, m => ({ k: 'c', office: m[1] === 'Separate Juvenile Court' ? 'JUDGE OF THE SEPARATE JUVENILE COURT' : m[1].toUpperCase() })],
+  [/^Member of (?:the )?Board of Governors (.+ Community College)$/, m => ({ k: 'k', office: 'MEMBER OF THE BOARD OF GOVERNORS ' + m[1].toUpperCase(), jur: m[1] })],
+  [/^((?:Central|Metropolitan|Mid[- ]Plains|Northeast|Southeast|Western) Community College)$/, m => ({ k: 'k', office: 'MEMBER OF THE BOARD OF GOVERNORS ' + m[1].replace('Mid Plains', 'Mid-Plains').toUpperCase(), jur: m[1].replace('Mid Plains', 'Mid-Plains') })],
+  [/^Member of the (Douglas-Sarpy Learning Community) Coordinating Council$/, m => ({ k: 'k', office: 'MEMBER OF THE DOUGLAS-SARPY LEARNING COMMUNITY COORDINATING COUNCIL', jur: m[1] })],
+  [/^(?:Director )?(.+ Natural Resources District)$/, m => ({ k: 'k', office: 'DIRECTOR ' + m[1].toUpperCase(), jur: m[1] })],
+  [/^(Metropolitan Utilities District of Omaha)$/, m => ({ k: 'k', office: 'DIRECTOR ' + m[1].toUpperCase(), jur: m[1] })],
+  [/^(?:Director )?(.+ (?:Public Power|Power and Irrigation)(?: and Irrigation)? District)(?: Rock)?$/, m => ({ k: 'k', office: 'DIRECTOR ' + m[1].toUpperCase(), jur: m[1] })],
+  [/^(?:Director )?(.+ Reclamation District)$/, m => ({ k: 'k', office: 'DIRECTOR ' + m[1].toUpperCase(), jur: m[1] })],
+  [/^(Educational Service Unit No\. ?\d+)$/, m => ({ k: 'k', office: 'MEMBER OF THE BOARD, ' + m[1].toUpperCase(), jur: m[1] })],
+  [/^((Proposed Amendment) No\. ?\d+|(Initiative Measure) (?:No\. ?)?\d+|(Referendum)(?: Measure| No\.) ?\d+)\b ?(.*)$/, m => ({ k: 'b', office: (m[2] || m[3] || m[4]).toUpperCase(), d: m[1], rest: m[5] })],
+];
+const IGNORE = /^(Federal Offices|Statewide Constitutional Offices|State Offices|Judicial Retention|Community Colleges?( Districts)?|Natural Resources Districts|Public Power Districts.*|Reclamation Districts|Educational Service Units|Referendum Ordered By Petition of the People|(Six|Four|Two) Year Term|Retention in Office.*|Term Length:.*|"Vote For".*|Elected per Office.*|Term Start.*|Statutory Reference.*|Nominees per Office.*|Constitutional Amendments?|Initiative Measures?|Ballot Measures?|.*did not make a nomination)$/;
+function classify(l) {
+  let m;
+  if ((m = l.match(/^\((.+?) - Continued\)$/))) { const o = office(m[1]); return o ? { t: 'office', o, keep: true } : { t: 'ignore' }; }
+  if (/^Results by Congressional District$/.test(l)) return { t: 'bycd' };
+  if ((m = l.match(/^(.+?) Party Nomination\b/))) return { t: 'party', party: m[1] };
+  const o = office(l); if (o) return { t: 'office', o };
+  if ((m = l.match(/^((?:Congressional |Legislative )?District|Subdistrict|Subdivision|Ward)\s+0*(\d+|[A-Z]\b|[A-Z][a-z]+)\b(.*)$/)) && (/^\d+$|^[A-Z]$/.test(m[2]) || WORDN[m[2].toLowerCase()]))
+    return { t: 'sub', kind: m[1], n: /^\d+$/.test(m[2]) ? String(+m[2]) : WORDN[m[2].toLowerCase()] ? String(WORDN[m[2].toLowerCase()]) : m[2], ...subRest(m[3]) };
+  if ((m = l.match(/^(At[- ]Large|(?:[A-Z][a-z]+ )+Subdivision)\b(.*)$/))) return { t: 'sub', kind: m[1].replace('At-Large', 'At Large'), n: null, ...subRest(m[2]) };
+  if ((m = l.match(/^((?:Chief )?Justice|Judge)\s+(?!of\b)(.+?)((?:\s+(?:Yes|No))*)$/))) return { t: 'judge', name: m[1] + ' ' + m[2], rest: sp(m[3]) };
+  if ((m = l.match(/\b(One|Two|Three|Four|Five|Six|Seven) Elected\b/))) return { t: 'mag', mag: wn(m[1]) };
+  if ((m = l.match(/^(County|Candidate)\b ?(.*)$/))) return { t: 'marker', rest: m[2] };
+  if (IGNORE.test(l)) return { t: 'ignore' };
+  return { t: 'text' };
+}
+function office(l) { for (const [re, f] of OFFICE) { const m = l.match(re); if (m) return f(m); } return null; }
+// what follows a district label: "- Two Year Term", "- Remainder of Term", "(Two Elected)", "(Cont.)", "(U.S. House ...)", or a
+// candidate's name (2016 books print "District 01 Dan Watermeier")
+function subRest(r) {
+  let m, term = null, rem = false, mag = null;
+  if ((m = r.match(/\b(\w+) Year Term\b/))) term = wn(m[1]);
+  if (/Remainder of Term|Unexpired/i.test(r)) rem = true;
+  if ((m = r.match(/\b(\w+) Elected\b/))) mag = wn(m[1]);
+  const rest = sp(r.replace(/\s*-\s*(\w+ Year Term|Remainder of Term)/gi, '').replace(/\([^)]*\)/g, ''));
+  return { term, rem, mag, rest };
+}
+
+// ---- candidate names over the columns of a Total row
+const PARTYW = /^(Republican|Democratic|Libertarian|By Petition|Legal Marijuana NOW|Nonpartisan|Nebraska Working People|America First)$/;
+const WRITEIN = /^(Write[- ]?In|Scatterings?)( (Write[- ]?In|Scatterings?))?$/i;
+let TABLE = [], TOT = [], tcur = 0;
+const tused = new Set();
+// place the header words in the column layout (pdftotext -table): find this block's Total row there, take each word's
+// position in the lines above it and give it to the nearest number column; consecutive words of one column = one name
+function byTable(words, nums) {
+  const re = new RegExp('(?:^|\\s)(?:Statewide |District )?Total\\s+' + nums.map(x => esc(x)).join('\\s+') + '(?![\\d,])');
+  const hits = TOT.filter(i => !tused.has(i) && re.test(TABLE[i])).sort((a, b) => Math.abs(a - tcur) - Math.abs(b - tcur) || a - b);
+  for (const r of hits) {
+    const line = TABLE[r], mt = line.match(re), x0 = mt.index + mt[0].indexOf('Total');
+    const cols = []; let p = x0 + 5;
+    for (const x of nums) { const k = line.indexOf(x, p); cols.push(k + x.length / 2); p = k + x.length; }
+    const after = line.slice(p).search(/\S/), xR = after >= 0 ? p + after - 1 : Infinity;
+    const region = []; for (let i = r - 1; i >= Math.max(0, r - 16); i--) region.unshift(i);
+    const used = new Set(), pos = [];
+    for (const w of words) {
+      let hit = null;
+      for (const i of region) {
+        for (const m of TABLE[i].matchAll(new RegExp('(?<=^|\\s)' + esc(w) + '(?=\\s|$)', 'g'))) {
+          const key = i + ':' + m.index;
+          if (m.index >= x0 - 3 && m.index < xR && !used.has(key)) { hit = { key, c: m.index + w.length / 2 }; break; }
+        }
+        if (hit) break;
+      }
+      if (!hit) { pos.length = 0; break; }
+      used.add(hit.key); pos.push(hit.c);
+    }
+    if (pos.length !== words.length) continue;
+    const col = pos.map(c => cols.reduce((bi, cc, i) => Math.abs(cc - c) < Math.abs(cols[bi] - c) ? i : bi, 0));
+    const out = []; let last = -1;
+    for (let i = 0; i < words.length; i++) {
+      if (col[i] !== last) { if (col[i] < last) { out.length = 0; break; } out.push([]); last = col[i]; }
+      out[out.length - 1].push(words[i]);
+    }
+    if (out.length === nums.length) { tused.add(r); tcur = r; return out.map(g => g.join(' ')); }
   }
   return null;
 }
-// name pieces that are neither one line per candidate nor first/last-name pairs: place each piece at its horizontal position in
-// the column layout of the district's block (pdftotext -table) and group the pieces into n columns of nearest position
-let LEG0 = 0;
-function byColumn(pieces, n, d) {
-  const esc = w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const hr = new RegExp(`District\\s+0*${d}(?!\\d)`);
-  let r = -1; for (let i = LEG0; i < TABLE.length; i++) if (hr.test(TABLE[i])) { r = i; break; }
-  if (r < 0) return null;
-  const xd = TABLE[r].search(hr), nx = TABLE[r].slice(xd + 10).search(/District\s+\d/), x2 = nx >= 0 ? xd + 10 + nx : Infinity;
-  const region = TABLE.slice(Math.max(0, r - 3), r + 7);
-  const sub = [];
-  for (const p of pieces) {
-    const re = new RegExp(p.split(' ').map(esc).join('\\s+'), 'g');
-    let hit = null;
-    for (const l of region) { for (const m of l.matchAll(re)) if (m.index >= xd - 15 && m.index < x2 - 2) { hit = m; break; } if (hit) break; }
-    if (!hit) return null;
-    let x = hit.index; for (const part of hit[0].split(/(\s+)/)) { if (/^\s+$/.test(part)) { x += part.length; continue; } sub.push({ t: part, x, gap: 0 }); x += part.length; }
-  }
-  if (sub.length < n) return null;
-  // the widest gaps first: when exactly n-1 gaps of 3+ spaces separate words on the same line, they separate the names
-  for (let i = 1; i < sub.length; i++) sub[i].gap = sub[i].x - (sub[i - 1].x + sub[i - 1].t.length);
-  const wide = sub.filter((s, i) => i && s.gap >= 3).length;
-  if (wide === n - 1 && pieces.length === 1) {
-    const out = []; let cur = [];
-    for (const s of sub) { if (s.gap >= 3 && cur.length) { out.push(cur.join(' ')); cur = []; } cur.push(s.t); }
-    out.push(cur.join(' ')); return out.map(name => ({ name }));
-  }
-  // contiguous partition of sub into n groups with the smallest total horizontal spread
-  let best = null;
-  const rec = (i, k, acc, cost) => {
-    if (k === n) { if (i === sub.length && (!best || cost < best.cost)) best = { cost, acc }; return; }
-    for (let j = i + 1; j <= sub.length - (n - k - 1); j++) { const g = sub.slice(i, j), xs = g.map(s => s.x); rec(j, k + 1, [...acc, g], cost + Math.max(...xs) - Math.min(...xs)); }
-  };
-  rec(0, 0, [], 0);
-  return best && best.acc.map(g => ({ name: g.map(s => s.t).join(' ') }));
-}
-// one contest block: name pieces, Total row, county rows -> { cand: [{ name, party, total, sum }] }
-function block(lines, statewide, d) {
-  const ti = lines.findIndex(l => /^Total(\s+[\d,]+)+$/.test(l));
-  if (ti < 0) throw new Error('no Total row in ' + JSON.stringify(lines.slice(0, 8)));
-  const tot = lines[ti].split(/\s+/).slice(1).map(num), n = tot.length;
-  const pieces = lines.slice(0, ti).map(l => sp(l.replace(/^(Legislative )?District \d+/i, '').replace(/^County\b/, ''))).filter(Boolean);
-  let names;
-  if (statewide) {                                   // "Name", "& Running Mate", "(Party)" ... "Write-In", "Scatterings"
-    names = []; let cur = [];
-    for (const p of pieces) {
-      if (/^\(.*\)$/.test(p)) { names.push({ name: cur[0], party: p.slice(1, -1) }); cur = []; }
-      else if (/^Write-In$/i.test(p)) { names.push({ name: 'Write-In Scattering', party: '' }); cur = []; }
-      else if (/^Scatterings?$/i.test(p) && !cur.length) continue;
-      else cur.push(p);
+function names(pieces, nums, info) {
+  const n = nums.length;
+  // a party in parentheses may wrap onto the next line: "(Legal Marijuana" "NOW)"
+  const P = []; for (let i = 0; i < pieces.length; i++) { let p = pieces[i]; if (/\(/.test(p) && !/\)/.test(p)) while (i + 1 < pieces.length && !/\)/.test(p)) p += ' ' + pieces[++i]; P.push(p); }
+  const toks = P.join(' ').split(' ');
+  if (toks.every(t => /^(Yes|No|For|Against|Retain|Repeal)$/.test(t))) return toks.slice(0, n).map(t => ({ name: t }));
+  const isParty = p => /^\(.+\)$/.test(p) || PARTYW.test(p);
+  if (P.some(isParty)) {
+    const out = []; let cur = [], wi = false;
+    for (const p of P) {
+      if (isParty(p)) { out.push({ name: cur.join(' '), party: p.replace(/^\(|\)$/g, '') }); cur = []; wi = false; }
+      else if (WRITEIN.test(p)) { if (cur.length) { out.push({ name: cur.join(' ') }); cur = []; } if (!wi) out.push({ name: 'Write-In Scattering', writein: true }); wi = true; }
+      else { cur.push(p); wi = false; }
     }
-    if (cur.length) names.push({ name: cur.join(' '), party: '' });
-  } else if (pieces.length === 2 * n) names = Array.from({ length: n }, (_, i) => ({ name: pieces[2 * i] + ' ' + pieces[2 * i + 1] }));
-  else if (pieces.length === n) names = pieces.map(p => ({ name: p }));
-  else names = byColumn(pieces, n, d) || fromTable(pieces.join(' '), n);
-  if (!names || names.length !== n) return { err: `${n} totals, name pieces ${JSON.stringify(pieces)}` };
-  const sums = tot.map(() => 0); let rows = 0;
-  for (const l of lines.slice(ti + 1)) {
-    const m = l.match(/^([A-Za-z][A-Za-z .']*?)\s+((?:[\d,]+\s*)+)$/);
-    if (!m) throw new Error('unparsed county row ' + l);
-    const v = m[2].trim().split(/\s+/).map(num);
-    if (v.length !== n) throw new Error(`county row with ${v.length} of ${n} columns: ${l}`);
-    v.forEach((x, i) => sums[i] += x); rows++;
+    if (cur.length) out.push({ name: cur.join(' ') });
+    return out.length === n ? out : null;
   }
-  return { rows, cand: names.map((c, i) => ({ name: sp(c.name), party: c.party || '', total: tot[i], sum: sums[i] })) };
+  // write-in column(s) at the end
+  let tail = 0; while (P.length && WRITEIN.test(P[P.length - 1 - tail] || '')) tail++;
+  const wi = tail ? [{ name: 'Write-In Scattering', writein: true }] : [], Q = P.slice(0, P.length - tail), m = n - wi.length;
+  if (m === 1 && Q.length) return [{ name: Q.join(' ') }, ...wi];
+  const t = byTable(Q.join(' ').split(' '), nums.slice(0, m));
+  if (t) return [...t.map(name => ({ name })), ...wi];
+  info.fallback = true;
+  if (Q.length === m) return [...Q.map(name => ({ name })), ...wi];
+  if (Q.length === 2 * m) return [...Array.from({ length: m }, (_, i) => ({ name: Q[2 * i] + ' ' + Q[2 * i + 1] })), ...wi];
+  return null;
 }
 
-const b = builder(st), checks = [], sources = {};
-for (const [y0, [p, label]] of Object.entries(BOOKS)) {
-  const y = +y0, url = D + p, src = { url, label };
-  sources[y] = [{ url, label }];
-  const file = get(st, url, decodeURIComponent(p.split('/').pop()));
-  const raw = execFileSync('pdftotext', ['-raw', file, '-'], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true });
-  TABLE = execFileSync('pdftotext', ['-table', file, '-'], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true }).split(/\r?\n/);
-  LEG0 = TABLE.findIndex(l => /^\s*Member\s+of\s+the\s+Legislature\s*$/.test(l));
-  const L = raw.split(/\r?\n/).map(sp).map(l => l.replace(/^(Statewide|District) Total\b/, 'Total')).filter(l => l && !/^(General\s+Election\b.*)?Page \| ?\d+$/i.test(l) && !/^General Election - \w+ \d+, \d{4}( Page \| \d+)?$/.test(l));
-  // sections: a heading line followed by contest blocks
-  let sec = null, cur = null; const blocks = [];
-  const flush = () => { if (cur) blocks.push(cur); cur = null; };
-  for (let i = 0; i < L.length; i++) {
+// ---- one canvass book -> blocks { ctx, pieces, nums, rows }
+function parseBook(file) {
+  const L = pdftext(file, '-raw').split(/\r?\n/).map(sp).map(l => l.replace(/^(Statewide|District) Total\b/, 'Total'))
+    .filter(l => l && !/^((General|Primary|Special) Election\b.*)?Page \| ?\d+$/i.test(l) && !/^(General|Primary|Special) Election - \w+ \d+, \d{4}$/.test(l));
+  TABLE = pdftext(file, '-table').split(/\r?\n/); TOT = TABLE.map((l, i) => /Total\s+[\d,]/.test(l) ? i : -1).filter(i => i >= 0); tcur = 0; tused.clear();
+  countiesFrom(L);
+  const s = L.findIndex(l => l === 'Federal Offices'); let e = L.findIndex((l, i) => i > s && /^Historical Tabulation\b/.test(l));
+  if (s < 0) throw new Error('no Federal Offices in ' + file);
+  if (e < 0) e = L.length;
+  const blocks = []; let cur = null, buf = [];
+  const ctx = { o: null, sub: null, judge: null, party: null, mag: null, bycd: false };
+  for (let i = s; i < e; i++) {
     const l = L[i];
-    // a contest continued on the next page repeats its heading "(Cont.)" and its candidate header: skip to the next county row
-    // (a second column of county rows on the same page repeats the "County" candidate header the same way)
-    if (/\(Cont\.?\)$/i.test(l) || (/^County\b/.test(l) && cur && cur.sec === 'x')) { if (cur && cur.lines.some(x => /^Total(\s+[\d,]+)+$/.test(x))) { while (i + 1 < L.length && !/^[A-Za-z][A-Za-z .']*\s+[\d,]+(\s+[\d,]+)*$/.test(L[i + 1])) i++; } continue; }
-    if (/^Member of the Legislature$/.test(l)) { flush(); sec = 'leg'; continue; }
-    if (EXEC[l] && /^County\b/.test(L[i + 1] || '')) { flush(); sec = 'x'; cur = { sec, office: EXEC[l], lines: [] }; continue; }
-    if (sec === 'leg' && /^(Legislative )?District \d+\b/i.test(l)) { flush(); cur = { sec, d: String(+l.match(/District (\d+)/i)[1]), sp: /(Two|2) Year Term/i.test(l), lines: [l.replace(/\s*-\s*(Two|2) Year Term.*$/i, '')] }; continue; }  // a two-year term fills a vacancy
-    if (!cur) continue;
-    // the end of a section: a heading that is neither a name piece nor a row (next office, "Term Length", etc.)
-    if (/^(Member of|Board of|Term Length|Judicial Retention|Statewide|Representative in Congress|United States|Chief Justice|Constitutional|Initiative|Legislative Resolution|Public Service Commissioner|Nebraska State Board|Natural Resources|Community College)/.test(l) && !EXEC[l]) { flush(); sec = null; continue; }
-    if (cur.sec === 'x' && EXEC[l]) { flush(); i--; continue; }
-    cur.lines.push(l);
-  }
-  flush();
-  let nb = 0;
-  for (const bl of blocks) {
-    // a block's county rows end where a non-row line follows them (the next block or heading)
-    const ti = bl.lines.findIndex(l => /^Total(\s+[\d,]+)+$/.test(l));
-    if (ti < 0) throw new Error(`${y} block without a Total row: ${JSON.stringify(bl).slice(0, 300)}`);
-    let end = bl.lines.length; for (let j = ti + 1; j < bl.lines.length; j++) if (!/\s[\d,]+$/.test(bl.lines[j])) { end = j; break; }
-    const r = block(bl.lines.slice(0, end), bl.sec === 'x', bl.d);
-    const what = bl.sec === 'x' ? `${y} ${bl.office}` : `${y} LEGISLATURE District ${bl.d}`;
-    if (r.err) throw new Error(`${what}: ${r.err}`);
-    for (const c of r.cand) {
-      checks.push({ what: `${what} ${c.name}: sum of ${r.rows} counties vs stated Total`, ours: c.sum, official: c.total });
-      const writein = /write-?in|scatter/i.test(c.name);
-      b.add({ y, o: bl.sec === 'x' ? 'x' : 'j', office: bl.sec === 'x' ? bl.office : 'MEMBER OF THE LEGISLATURE', d: bl.sec === 'x' ? null : bl.d, sp: !!bl.sp,
-        name: (bl.sec === 'x' && bl.office === 'GOVERNOR' ? c.name.replace(/\s*&.*$/, '') : c.name).replace(/(\w)- (?=\w)/g, '$1-'), party: bl.sec === 'x' ? c.party : 'Nonpartisan', votes: c.total, writein, src });
+    const rows = cur && rowsOf(l, cur.nums.length);
+    if (rows) { buf = []; cur.rows.push(...rows); continue; }       // county rows (a header repeated on a continued page is dropped)
+    if (/^Total( [\d,]+)+$/.test(l)) {
+      if (DBG) DBG.push('##### ' + file.split(/[\\/]/).pop());
+      const pieces = header(buf, ctx);
+      if (DBG) DBG.push('TOTAL  ' + l);
+      cur = { ...ctx, sub: ctx.sub && { ...ctx.sub }, pieces, nums: l.split(' ').slice(1), rows: [] };
+      ctx.mag = null;
+      blocks.push(cur); buf = []; continue;
     }
-    nb++;
+    buf.push(l);
   }
-  console.error(`  ${y}: ${nb} contests (${blocks.filter(x => x.sec === 'x').length} statewide)`);
+  return blocks;
 }
+// interpret the lines before a Total row: headings update ctx; the lines after the last heading are the candidates
+function header(buf, ctx) {
+  const B = [];
+  for (let i = 0; i < buf.length; i++) {
+    let l = buf[i];
+    if (/^Member of (the )?Board of Governors$/.test(l) && buf[i + 1]) l += ' ' + buf[++i];
+    else if (/(Natural Resources|Public Power|Public Power and|Power and Irrigation|Reclamation)$/.test(l) && /^District\b/.test(buf[i + 1] || '')) l += ' ' + buf[++i];
+    B.push(l);
+  }
+  let pieces = [];
+  for (const l of B) {
+    const c = classify(l);
+    if (DBG) DBG.push(c.t.padEnd(7) + l);
+    if (c.t === 'office') { ctx.o = c.o; ctx.sub = null; ctx.judge = null; if (!c.keep) { ctx.party = null; ctx.bycd = false; ctx.mag = null; } pieces = c.o.rest ? [c.o.rest] : []; if (c.o.k === 'ussen') { const r = subRest(c.o.rest || ''); ctx.sub = { kind: null, n: null, term: r.term, rem: r.rem }; pieces = []; } }
+    else if (c.t === 'sub') { ctx.sub = c; ctx.judge = null; if (c.mag) ctx.mag = c.mag; pieces = c.rest ? [c.rest] : []; }
+    else if (c.t === 'judge') { ctx.judge = c.name; pieces = c.rest ? [c.rest] : []; }
+    else if (c.t === 'party') { ctx.party = c.party; pieces = []; }
+    else if (c.t === 'mag') { ctx.mag = c.mag; pieces = []; }
+    else if (c.t === 'bycd') { ctx.bycd = true; pieces = []; }
+    else if (c.t === 'marker') pieces = c.rest ? [c.rest] : [];
+    else if (c.t === 'ignore') pieces = [];
+    else pieces.push(l);
+  }
+  return pieces;
+}
+
+const b = builder(st), checks = [], sources = {}, notes = [], fallbacks = [], seen = new Map(), maxTerm = new Map();
+const all = [], errors = [];
+for (const [y, kind, p, label] of BOOKS) {
+  const url = D + p, src = { url, label };
+  (sources[y] = sources[y] || []).push({ url, label });
+  const file = get(st, url, decodeURIComponent(p.split('/').pop()));
+  const blocks = parseBook(file);
+  for (const bl of blocks) { bl.y = y; bl.kind = kind; bl.src = src; all.push(bl); if (bl.sub && bl.sub.term && bl.o) { const k = offKey(bl); maxTerm.set(k, Math.max(maxTerm.get(k) || 0, bl.sub.term)); } }
+  console.error(`  ${y} ${EL[kind]}: ${blocks.length} contests`);
+}
+function offKey(bl) { return bl.o.k + '|' + (bl.o.office || '') + '|' + (bl.o.jur || ''); }
+
+for (const bl of all) {
+  const { y, kind, o: O, src } = bl, el = `${y} ${EL[kind]}`;
+  if (!O) { errors.push(`${el}: a contest before any office heading: ${JSON.stringify(bl.pieces)}`); continue; }
+  const info = {}, cand = names(bl.pieces, bl.nums, info);
+  const sub = bl.sub || {};
+  const dnum = sub.n || null, dlabel = sub.kind ? sp(sub.kind + (sub.n ? ' ' + sub.n : '')) : null;
+  let o, office, d = null, jur = null;
+  switch (O.k) {
+    case 'pres': o = 'f'; office = bl.bycd ? 'PRESIDENT BY CONGRESSIONAL DISTRICT' : 'PRESIDENT'; d = bl.bycd ? dnum : null; break;
+    case 'ussen': o = 'f'; office = 'UNITED STATES SENATOR'; break;
+    case 'ushouse': o = 'f'; office = 'UNITED STATES REPRESENTATIVE'; d = dnum; break;
+    case 'x': o = 'x'; office = O.office; break;
+    case 'xd': o = 'x'; office = O.office; d = dnum; break;
+    case 'leg': o = 'j'; office = 'MEMBER OF THE LEGISLATURE'; d = dnum; break;
+    case 'c': o = 'c'; office = O.office; d = [dlabel, bl.judge].filter(Boolean).join(' - ') || null; break;
+    case 'k': o = 'k'; office = O.office; jur = O.jur; d = dlabel; break;
+    case 'b': o = 'b'; office = O.office; d = O.d; break;
+  }
+  const what = `${y} ${kind === 'g' ? '' : EL[kind] + ' '}${office}${d ? ' ' + d : ''}${jur && o !== 'k' ? '' : ''}${bl.party ? ' (' + bl.party + ')' : ''}${sub.term ? ' ' + sub.term + '-year' : ''}`;
+  if (!cand) { errors.push(`${what}: ${bl.nums.length} totals, name pieces ${JSON.stringify(bl.pieces)}`); continue; }
+  if (info.fallback) fallbacks.push(`${what}: ${JSON.stringify(bl.pieces)} -> ${JSON.stringify(cand.map(c => c.name))}`);
+  const term = sub.term, mt = maxTerm.get(offKey(bl)) || 0;
+  const isSp = !!(sub.rem || (O.k === 'leg' && term === 2) || (term && term < mt));
+  const primary = kind === 'p' ? (bl.party || 'nonpartisan') : null;
+  const key = [el, o, office, d, jur, isSp, primary].join('|');
+  if (seen.has(key)) { errors.push(`${what}: two contests with the same heading ${JSON.stringify(bl.pieces)}`); continue; }
+  seen.set(key, 1);
+  const sums = bl.nums.map(() => 0);
+  for (const r of bl.rows) r.v.forEach((x, i) => sums[i] += x);
+  cand.forEach((c, i) => {
+    const total = num(bl.nums[i]);
+    checks.push({ what: `${what} ${c.name}: sum of ${bl.rows.length} counties vs stated Total`, ours: sums[i], official: total });
+    let name = sp(c.name).replace(/(\w)- (?=\w)/g, '$1-'), party = c.party || (bl.party || (O.k === 'leg' ? 'Nonpartisan' : ''));
+    const base = { y, el, o, office, d, jur, sp: isSp, primary, mag: bl.mag || 1, votes: total, writein: !!c.writein, src };
+    if (/&/.test(name)) {
+      const [a, lg] = name.split(/\s*&\s*/);
+      if (office === 'GOVERNOR') b.add({ ...base, office: 'LIEUTENANT GOVERNOR', name: lg, party });
+      name = a;
+    }
+    b.add({ ...base, name, party });
+  });
+}
+if (COUNTIES.size !== 93) throw new Error(`${COUNTIES.size} county names in the registered-voter tables: ${[...COUNTIES].join(', ')}`);
+if (DBG) fs.writeFileSync(process.env.NEDBG, DBG.join('\n'));
+if (errors.length) { console.error(errors.join('\n')); throw new Error(errors.length + ' contests not read'); }
+if (fallbacks.length) console.error('  names by line count (no column match):\n   ' + fallbacks.join('\n   '));
 
 // 2026: the official results site's district totals for the Legislature
 {
@@ -157,7 +296,7 @@ for (const [y0, [p, label]] of Object.entries(BOOKS)) {
   sources[2026].push({ url, label: 'Official Results, General Election November 3, 2026 - Legislature (electionresults.nebraska.gov)' });
   const s = fs.readFileSync(get(st, url, '2026-leg.html'), 'utf8').replace(/<script[\s\S]*?<\/script>/g, ' ').replace(/<style[\s\S]*?<\/style>/g, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ');
   if (!/Official Results/.test(s)) throw new Error('2026 legislature page not marked Official Results');
-  const ours = new Map(b.contests().filter(c => c.y === 2026 && c.o === 'j').map(c => [c.d, c]));
+  const ours = new Map(b.contests().filter(c => c.y === 2026 && c.o === 'j' && !c.primary).map(c => [c.d, c]));
   let n = 0;
   for (const m of s.matchAll(/Member of the Legislature - (?:2 Year Term - )?District (\d+)(.*?)total votes ([\d,]+)/gi)) {
     const c = ours.get(String(+m[1]));
@@ -167,4 +306,4 @@ for (const [y0, [p, label]] of Object.entries(BOOKS)) {
   console.error(`  2026: ${n} districts on the results site`);
 }
 
-write(st, { authority: 'Nebraska Secretary of State / Board of State Canvassers', sources, contests: b.contests(), checks });
+write(st, { authority: 'Nebraska Secretary of State / Board of State Canvassers', sources, contests: b.contests(), checks, notes });

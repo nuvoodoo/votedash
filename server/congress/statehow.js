@@ -22,7 +22,7 @@ const base = st => `/state/${st.toLowerCase()}`;
 const num = n => Number(n).toLocaleString('en-US');
 const yrs = n => n ? `${n} year${n === 1 ? '' : 's'}` : '';
 const INIT = { none: 'No citizen initiative.', statutory: 'Citizens can propose laws.', constitutional: 'Citizens can propose constitutional amendments.', both: 'Citizens can propose laws and constitutional amendments.' };
-const FT = { 'full-time': 'a full-time legislature', hybrid: 'a hybrid legislature, between full-time and part-time', 'part-time': 'a part-time, citizen legislature' };
+const FT = { 'full-time': 'a full-time legislature', hybrid: 'a hybrid legislature, between full-time and part-time', 'part-time': 'a part-time, citizen legislature', 'full-time lite': 'what the National Conference of State Legislatures classes as a "full-time lite" legislature', 'part-time lite': 'what the National Conference of State Legislatures classes as a "part-time lite" legislature' };
 
 function page(st) {
   const h = HW[st]; const name = D.STATES[st]; if (!h || !name) return null;

@@ -99,12 +99,12 @@ function office(o) {
       };
     }).sort((x, y) => (x.from || '') < (y.from || '') ? -1 : 1);
     for (const [i, x] of rows.entries()) {
-      const tag = `${c.officeName} ${cyc} ${x.name}`;
+      const tag = `[campaign ${c.campaignId}] ${c.officeName} ${cyc} ${x.name}`;
       if (x.start == null || x.inc == null) { notes.push(`${c.name} ${tag}: report summary not published`); continue; }
       checks.push({ who, what: `${tag}: starting balance + income - expenditures = ending balance`, ours: r2(x.start + x.inc - x.exp), official: r2(x.end) });
       checks.push({ who, what: `${tag}: itemized contributions = Cash + In-kind + Debt Setoff + Personal Contributions lines`, ours: r2(x.items.reduce((s, d) => s + d.amount, 0)), official: r2(x.contribLines) });
       checks.push({ who, what: `${tag}: itemized expenditures = Expenditures + Returned + In-Kind Expenditures lines`, ours: r2(x.paid.reduce((s, d) => s + d.amount, 0)), official: r2(x.expLines) });
-      if (i && rows[i - 1].end != null) checks.push({ who, what: `${c.officeName} ${cyc} ${rows[i - 1].name} ending balance = ${x.name} starting balance`, ours: r2(rows[i - 1].end), official: r2(x.start) });
+      if (i && rows[i - 1].end != null) checks.push({ who, what: `[campaign ${c.campaignId}] ${c.officeName} ${cyc} ${rows[i - 1].name} ending balance = ${x.name} starting balance`, ours: r2(rows[i - 1].end), official: r2(x.start) });
     }
     const ok = rows.filter(x => x.start != null && x.inc != null);
     const sum = (arr, key, val, extra) => {
@@ -126,10 +126,14 @@ function office(o) {
   });
   filers.sort((a, b) => (a.office + a.district + a.cycle + a.name).localeCompare(b.office + b.district + b.cycle + b.name));
   console.log(notes.length + ' notes'); console.log(notes.slice(0, 20).join('\n'));
-  L.write(ST, {
+  const out = L.write(ST, {
     authority: 'South Carolina State Ethics Commission',
     cycle: 'election years 2016–2030 (one record per campaign)',
     sources: [{ label: 'SC Ethics Filing: public campaign disclosure reports', url: PUB }],
     filers, checks, notes,
   });
+  // write() attaches failing checks by id/name, shared by one person's campaigns in different elections (and by namesakes):
+  // keep on each filer only the checks tagged with its own campaign
+  for (const f of out.filers) if (f.issues) { f.issues = f.issues.filter(i => i.what.startsWith(`[campaign ${f.campaign_id}] `)); if (!f.issues.length) delete f.issues; }
+  fs.writeFileSync(path.join(__dirname, '..', 'data', ST + '.json'), JSON.stringify(out));
 })();

@@ -4,3 +4,4 @@ tools/node_modules/
 *.env
 .DS_Store
 server/congress/data/state-bills/
+tools/state/money/data/*.json

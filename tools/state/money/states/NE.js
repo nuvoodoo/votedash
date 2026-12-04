@@ -83,7 +83,9 @@ async function search() {
 const orgUrl = id => `${PS}/SearchPages/OrganizationDetail.aspx?OrganizationID=${id}`;
 const cell = s => html2text(s);
 function filingRows(html) {
-  const t = html.slice(html.indexOf('id="ctl00_Content_dgdFilingHistory"'));
+  // the Filing History grid only (the "Filings Due" grid that follows it lists reports not yet filed)
+  let t = html.slice(html.indexOf('id="ctl00_Content_dgdFilingHistory"'));
+  const due = t.indexOf('id="ctl00_Content_dgdFilingsDue"'); if (due > 0) t = t.slice(0, due);
   return [...t.matchAll(/<tr class="Grid(?:Alternating)?Item">([\s\S]*?)<\/tr>/g)].map(m => {
     const td = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(x => x[1]);
     const ctl = /dgdFilingHistory\$(ctl\d+)\$lnkFilingHist/.exec(m[1]);
@@ -149,12 +151,166 @@ function statement(f) {
   return { v, pdfBegin: per && iso(per[1]), pdfEnd: per && iso(per[2]), pdfCandidate: cand ? cand[1].replace(/\s+/g, ' ').trim() : '' };
 }
 
-module.exports = { req, fields, postback, search, statements, statement, cached, DIR, PS, B, html2text, cents, iso, words, norm };
-if (require.main === module) (async () => {
-  const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8'));
-  for (const p of roster.slice(0, +process.argv[2] || 3)) {
-    const w = words(p.name); const rows = (await search(w[w.length - 1])).filter(r => words(r.cand).includes(w[w.length - 1]));
-    console.log(p.name, p.office, p.district, rows.map(r => r.org + ' ' + r.office + ' ' + r.district).join('; '));
-    for (const r of rows.filter(r => r.office === 'STATE LEGISLATURE' && r.district === String(p.district))) for (const s of await statements(r.org)) console.log('  ', s.desc, s.begin, s.end, s.filingID, s.version, JSON.stringify(s.v), s.pdfBegin, s.pdfEnd, s.pdfCandidate);
+// ---- bulk extracts (quoted CSV whose fields may hold line breaks) -------------------------------------------------
+function* extract(f) {
+  const t = fs.readFileSync(f, 'utf8').replace(/^﻿/, '');
+  const lines = t.split('\r\n'); const head = lines[0].slice(1, -1).split('","');
+  let acc = null;
+  for (const l of lines.slice(1)) {
+    acc = acc === null ? l : acc + '\n' + l;
+    const parts = acc.startsWith('"') && acc.endsWith('"') && acc.length > 1 ? acc.slice(1, -1).split('","') : [];
+    if (parts.length === head.length) { yield Object.fromEntries(head.map((h, i) => [h, parts[i]])); acc = null; }
+    else if (parts.length > head.length) throw new Error(`${f}: a row has ${parts.length} fields: ${acc.slice(0, 200)}`);
   }
-})().catch(e => { console.error(e); process.exit(1); });
+  if (acc && acc.trim()) throw new Error(`${f}: unterminated row at the end: ${acc.slice(0, 200)}`);
+}
+const YEARS = [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026];
+const KIND = t => /^Individual$/i.test(t) ? 'individual' : /Self/i.test(t) ? 'self' : /Party/i.test(t) ? 'party' : /Committee|PAC/i.test(t) ? 'committee' : 'other';
+const AGG = /WHO HAVE CONTRIBUTED|WHO WERE PAID|CALENDAR YEAR <|^OTHERS \(NON-INDIVIDUALS\)/i; // the filer's lump line for small givers/payees
+const add = (map, key, amt, extra) => { const e = map.get(key) || { a: 0, n: 0, ...extra, p: new Set() }; e.a += amt; e.n++; if (extra && extra.purpose) e.p.add(extra.purpose); map.set(key, e); };
+const OFFICE = { 'STATE LEGISLATURE': 'legislature', GOVERNOR: 'Governor', 'LIEUTENANT GOVERNOR': 'Lieutenant Governor', 'ATTORNEY GENERAL': 'Attorney General', 'SECRETARY OF STATE': 'Secretary of State', 'STATE TREASURER': 'State Treasurer', 'AUDITOR OF PUBLIC ACCOUNTS': 'Auditor of Public Accounts', 'PUBLIC SERVICE COMMISSION': 'Public Service Commission', 'STATE BOARD OF EDUCATION': 'State Board of Education' };
+const officeOf = o => OFFICE[o] || (/^BOARD OF REGENTS/.test(o) ? 'Board of Regents' : o);
+const NICK = { BOB: 'ROBERT', ROB: 'ROBERT', BEN: 'BENJAMIN', DAVE: 'DAVID', DAN: 'DANIEL', STAN: 'STANLEY', MIKE: 'MICHAEL', JIM: 'JAMES', TOM: 'THOMAS', JOE: 'JOSEPH', FRED: 'FREDERICK', BRAD: 'BRADLEY' };
+
+async function main() {
+  const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8'));
+  const sources = [
+    { label: 'NADC FirstTuesday candidate search (State jurisdiction) and committee filing histories', url: CAND_SEARCH },
+    { label: 'NADC Campaign Statements (Form B-1), as rendered by the public site', url: `${PS}/SearchPages/OrganizationDetail.aspx` },
+    { label: 'NADC bulk data: Contributions and Loans / Expenditures extracts by filing year, 2021-2026', url: `${PS}/DataDownload.aspx` },
+    { label: 'NADC bulk data download from the previous system (FORMB1, FORMB1AB, FORMB1D, FORMA1CAND; last loaded 2022-07-11)', url: 'https://www.nebraska.gov/nadc_data/nadc_data.zip' },
+  ];
+  const checks = [], recs = new Map(), notes = [];
+  const rec = (key, year, base) => { const k = key + '|' + year; if (!recs.has(k)) recs.set(k, { ...base, cycle: String(year), st: [], contrib: new Map(), pay: new Map(), kinds: { individual: 0, committee: 0, party: 0, self: 0, other: 0 } }); return recs.get(k); };
+
+  // ---- 2021 on: FirstTuesday committees and statements
+  const rows = await search();
+  const orgs = new Map(); for (const r of rows) if (r.jur === 'NEBRASKA' && !orgs.has(r.org)) orgs.set(r.org, r);
+  let n = 0;
+  for (const [org, r] of orgs) {
+    const base = { key: 'org' + org, name: r.cand, office: officeOf(r.office), district: r.district || null, party: null, committee: r.committee, org, src: { url: orgUrl(org), label: `NADC committee page: ${r.committee} (entity ${org})` } };
+    for (const s of await statements(org)) { const y = +s.begin.slice(0, 4); if (y >= 2021) rec(base.key, y, base).st.push({ ...s, sys: 'new' }); }
+    if (++n % 25 === 0) console.log('statements:', n, 'of', orgs.size, 'committees');
+  }
+  const bases = new Map([...recs.values()].map(r => [r.org, r]));
+  for (const y of [2021, 2022, 2023, 2024, 2025, 2026]) {
+    const c = L.unzip(L.get(ST, `${PS}/Docs/BulkDataDownloads/${y}_ContributionLoanExtract.csv.zip`, `${y}_ContributionLoanExtract.csv.zip`))[0];
+    for (const x of extract(c)) {
+      const b = bases.get(x['Org ID']); if (!b || !/^(Monetary|In-Kind Contribution|Pledge|Earmarked Monetary|Earmarked In-Kind)$/.test(x['Receipt Transaction/Contribution Type'])) continue;
+      const yr = +(iso(x['Receipt Date']) || '0').slice(0, 4); if (yr < 2021) continue;
+      const r = rec(b.key, yr, b), amt = cents(x['Receipt Amount']);
+      const nm = [x['Contributor or Source Name (Individual Last Name)'], [x['First Name'], x['Middle Name'], x.Suffix].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+      add(r.contrib, nm, amt, { where: [x.City, x.State].filter(v => v && v !== '.').join(', '), work: [x.Employer, x.Occupation].filter(Boolean).join(' / ') });
+      r.kinds[KIND(x['Contributor or Transaction Source Type'])] += amt;
+    }
+    const e = L.unzip(L.get(ST, `${PS}/Docs/BulkDataDownloads/${y}_ExpenditureExtract.csv.zip`, `${y}_ExpenditureExtract.csv.zip`))[0];
+    for (const x of extract(e)) {
+      const b = bases.get(x['Org ID']); if (!b) continue;
+      const yr = +(iso(x['Expenditure Date']) || '0').slice(0, 4); if (yr < 2021) continue;
+      const nm = [x['Payee or Recipient or In-Kind Contributor Name'], [x['First Name'], x['Middle Name'], x.Suffix].filter(Boolean).join(' ')].filter(Boolean).join(', ') || x['Expenditure Transaction Type'];
+      add(rec(b.key, yr, b).pay, nm, cents(x['Expenditure Amount']), { purpose: x.Description || x['Expenditure Transaction Type'] });
+    }
+  }
+
+  // ---- 2016-2020: the previous system's bulk download
+  const leg = L.unzip(L.get(ST, 'https://www.nebraska.gov/nadc_data/nadc_data.zip', 'legacy/nadc_data.zip'));
+  const rd = name => fs.readFileSync(leg.find(f => f.toLowerCase().endsWith('/' + name) || f.toLowerCase().endsWith('\\' + name)), 'latin1').split(/\r?\n/).filter(Boolean).map(l => l.split('|'));
+  const md = s => iso(s) || '';
+  const cand = new Map(); for (const r of rd('forma1cand.txt').slice(1)) { const p = cand.get(r[0]); if (!p || md(r[1]) > md(p[1])) cand.set(r[0], r); }
+  const STATE_OFF = /^(LEGISLATURE|GOVERNOR|LIEUTENANT GOVERNOR|SECRETARY OF STATE|ATTORNEY GENERAL|STATE TREASURER|AUDITOR OF PUBLIC ACCOUNTS|PUBLIC SERVICE COMMISSION|BOARD OF REGENTS|STATE BOARD OF EDUCATION)$/;
+  const legB1 = new Map();
+  for (const r of rd('formb1.txt').slice(1)) {
+    if (r[2] !== 'C') continue; const y = +md(r[16]).slice(0, 4); if (y < 2016 || y > 2020) continue;
+    const k = r[6] + '|' + md(r[16]) + '|' + md(r[17]); const p = legB1.get(k);
+    if (!p || md(r[9]) > md(p[9]) || (md(r[9]) === md(p[9]) && md(r[7]) > md(p[7]))) legB1.set(k, r); // an amended statement replaces the earlier one
+  }
+  const F = ['1', '2A', '2B', '2C', '3', '4A', '4B', '5', '6', '7A', '7B', '7C', '7D', '8A', '8B', '8C', '8D', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27'];
+  const legBase = new Map(); let noOffice = 0;
+  for (const r of legB1.values()) {
+    const c = cand.get(r[6]); const desc = c ? c[9].trim() : '';
+    if (!STATE_OFF.test(desc)) { if (!c) noOffice++; continue; }
+    const base = legBase.get(r[6]) || { key: 'leg' + r[6], name: `${c[4].trim()} ${c[5].trim() ? c[5].trim() + ' ' : ''}${c[3].trim()}`.replace(/\s+/g, ' '), office: desc === 'LEGISLATURE' ? 'legislature' : officeOf(desc), district: /^\d+$/.test(c[8].trim()) ? String(+c[8].trim()) : null, party: null, committee: r[0].trim(), legacyId: r[6], src: { url: 'https://www.nebraska.gov/nadc_data/nadc_data.zip', label: `NADC bulk data (previous system): committee ${r[6]} ${r[0].trim()}` } };
+    legBase.set(r[6], base);
+    const v = Object.fromEntries(F.map((f, i) => [f, Math.round(Number(r[18 + i] || 0) * 100)]));
+    rec(base.key, +md(r[16]).slice(0, 4), base).st.push({ sys: 'old', desc: `statement received ${r[9]} (filing type ${r[13]}, nature ${r[14]})`, begin: md(r[16]), end: md(r[17]), v });
+  }
+  if (noOffice) notes.push(`${noOffice} statements (2016-2020) of candidate committees with no office in FORMA1CAND could not be placed as state or local and are not included`);
+  const seenAB = new Set();
+  for (const r of rd('formb1ab.txt').slice(1)) {
+    const b = legBase.get(r[1]); if (!b) continue; const y = +md(r[5]).slice(0, 4); if (y < 2016 || y > 2020) continue;
+    const k = [r[1], r[4], r[5], r[6], r[7], r[8], r[9], r[12]].join('|'); if (seenAB.has(k)) continue; seenAB.add(k); // the same line repeated on an amended statement
+    const amt = Math.round((Number(r[6]) + Number(r[7]) + Number(r[8])) * 100);
+    const nm = r[12].trim() || [r[9].trim(), [r[10].trim(), r[11].trim()].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+    const rr = rec(b.key, y, b); add(rr.contrib, nm, amt, { where: [r[14].trim(), r[15].trim()].filter(Boolean).join(', '), work: '' });
+    rr.kinds[{ I: 'individual', R: 'party', M: 'committee', P: 'committee', Q: 'committee' }[r[3]] || 'other'] += amt;
+  }
+  const seenD = new Set();
+  for (const r of rd('formb1d.txt').slice(1)) {
+    const b = legBase.get(r[1]); if (!b) continue; const y = +md(r[6]).slice(0, 4); if (y < 2016 || y > 2020) continue;
+    const k = [r[1], r[3], r[5], r[6], r[7], r[8]].join('|'); if (seenD.has(k)) continue; seenD.add(k);
+    add(rec(b.key, y, b).pay, r[3].trim(), Math.round((Number(r[7]) + Number(r[8])) * 100), { purpose: r[5].trim() });
+  }
+
+  // ---- records, checks, links
+  const filers = [];
+  const W = s => words(s);
+  for (const r of recs.values()) {
+    const st = r.st.sort((a, b) => a.begin.localeCompare(b.begin) || a.end.localeCompare(b.end));
+    const tag = s => `${r.committee} ${r.cycle}: ${s.desc} ${s.begin}..${s.end}`;
+    const who = r.key + '|' + r.cycle;
+    let prev = null;
+    for (const s of st) {
+      const v = s.v, c = (what, ours, off) => checks.push({ who, what: `${tag(s)}: ${what}`, ours: $(ours), official: $(off) });
+      if (s.sys === 'new') {
+        c('Line 2(A+B+C) + 3 + 4 = total cash received', v['2A'] + v['2B'] + v['2C'] + v['3'] + v['4'], v.TC);
+        c('Line 9 = Line 6 + total in-kind + total unpaid pledges', v['6'] + v['7T'] + v['8T'], v['9']);
+        c('Line 10 = Line 1 + Line 9', v['1'] + v['9'], v['10']);
+        c('Line 17 = Line 13 + Line 16', v['13'] + v['16'], v['17']);
+        c('Line 25 = Line 20 + 21 + 22 − 24', v['20'] + v['21'] + v['22'] - v['24'], v['25']);
+        c('Line 27 (cash on hand at close) = Line 25 + Line 26', v['25'] + v['26'], v['27']);
+        if (prev) { c('Line 20 (cash at beginning) = previous statement Line 27', v['20'], prev.v['27']); c('Line 1 = previous statement Line 10', v['1'], prev.v['10']); }
+      } else {
+        c('Field 4B (total cash received) = 2A + 2B + 2C + 3 + 4A', v['2A'] + v['2B'] + v['2C'] + v['3'] + v['4A'], v['4B']);
+        c('Field 9 = Field 6 + 7D + 8D', v['6'] + v['7D'] + v['8D'], v['9']);
+        c('Field 10 = Field 1 + Field 9', v['1'] + v['9'], v['10']);
+        c('Field 17 = Field 13 + Field 16', v['13'] + v['16'], v['17']);
+        c('Field 25 (cash on hand at close) = Field 18 + 19 + 20 − 22 + 24', v['18'] + v['19'] + v['20'] - v['22'] + v['24'], v['25']);
+        if (prev) { c('Field 18 (cash at beginning) = previous statement Field 25', v['18'], prev.v['25']); c('Field 1 = previous statement Field 10', v['1'], prev.v['10']); }
+      }
+      prev = s;
+    }
+    const last = st[st.length - 1];
+    const sum = k => st.reduce((a, s) => a + s.v[k], 0);
+    const list = [...r.contrib].sort((a, b) => b[1].a - a[1].a);
+    filers.push({
+      name: r.name, office: r.office, district: r.district, party: r.party, committee: r.committee, id: null, who, cycle: r.cycle,
+      from: st.length ? st[0].begin : null, to: st.length ? last.end : null,
+      raised: st.length ? $(sum('9')) : null, spent: st.length ? $(sum('16')) : null, cash: st.length ? $(last.sys === 'new' ? last.v['27'] : last.v['25']) : null,
+      statements: st.length,
+      top: list.filter(([k]) => !AGG.test(k)).slice(0, 10).map(([k, e]) => [k, $(e.a)]),
+      contributors: list.map(([k, e]) => [k, $(e.a), e.n, e.where || '', e.work || '']),
+      payees: [...r.pay].sort((a, b) => b[1].a - a[1].a).map(([k, e]) => [k, $(e.a), e.n, [...e.p].slice(0, 5).join('; ')]),
+      kinds: Object.fromEntries(Object.entries(r.kinds).map(([k, v]) => [k, $(v)])),
+      src: r.src,
+    });
+  }
+  // officeholders: same office (and district) and the same first and last name
+  const linked = new Map();
+  for (const p of roster) {
+    const w = W(p.name), last = w[w.length - 1], first = w[0];
+    const off = p.office === 'legislature' ? 'legislature' : p.office;
+    const hits = new Set(filers.filter(f => f.office === off && (off !== 'legislature' || String(f.district) === String(p.district)) && W(f.name).includes(last) && [first, NICK[first]].includes(W(f.name)[0])).map(f => f.who.split('|')[0]));
+    if (hits.size >= 1) for (const f of filers) if (hits.has(f.who.split('|')[0])) { f.id = p.id; linked.set(p.id, (linked.get(p.id) || 0) + 1); }
+  }
+  const unlinked = roster.filter(p => !linked.has(p.id)).map(p => `${p.name} (${p.office} ${p.district || ''})`);
+  if (unlinked.length) notes.push('officeholders with no committee record matched by name and office/district: ' + unlinked.join('; '));
+  console.log('records', filers.length, 'linked officeholders', linked.size, 'of', roster.length, '; unlinked:', unlinked.join('; '));
+  // the lib keys a filer's discrepancies by id (else name); give each record's checks that key
+  const byWho = new Map(filers.map(f => [f.who, f]));
+  for (const c of checks) { const f = byWho.get(c.who); c.who = f.id || f.name; }
+  for (const f of filers) delete f.who;
+  L.write(ST, { authority: 'Nebraska Accountability and Disclosure Commission (NADC)', cycle: 'election years 2016-2026 (calendar years)', sources, filers, checks, notes });
+}
+
+module.exports = { req, fields, postback, search, statements, statement, cached, DIR, PS, B, html2text, cents, iso, words, norm };
+if (require.main === module) main().catch(e => { console.error(e); process.exit(1); });

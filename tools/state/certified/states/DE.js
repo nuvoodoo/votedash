@@ -1,112 +1,338 @@
 'use strict';
-// Delaware Department of Elections: official general-election results.
-// 2016, 2018: "Official Election Results; Statewide Results By Election District" (stwres.txt, semicolon report, one row
-//   per election district per office). Checks: each candidate's summed total against the report's own "Cand Tot" row and
-//   against the official office summary (election.txt) of the same election.
-// 2020-2024: official report page GE{y}.html, "By Election District" tables. Checks: each candidate's summed total against
-//   the official results CSV GE{y}.csv (per-candidate totals per office).
-// 2026 left out: the department's results page is still headed "Unofficial Results" (no official report page yet).
-const { get, text, csv, num, builder, write } = require('../lib');
-const st = 'DE';
-const b = builder(st), checks = [], sources = {};
-const EXEC = /^(GOVERNOR|LIEUTENANT GOVERNOR|INSURANCE COMMISSIONER|ATTORNEY GENERAL|STATE TREASURER|AUDITOR OF ACCOUNTS)$/;
-const clean = s => String(s || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim();
-function classify(office) {
-  const n = clean(office).toUpperCase();
-  if (EXEC.test(n)) return { o: 'x', office: n, d: null };
-  let m = n.match(/^STATE SENATOR DISTRICT (\d+)$/); if (m) return { o: 'u', office: 'STATE SENATOR', d: m[1] };
-  m = n.match(/^STATE REPRESENTATIVE DISTRICT (\d+)$/); if (m) return { o: 'l', office: 'STATE REPRESENTATIVE', d: m[1] };
-  return null;
-}
-const key = c => `${c.o}|${c.office}|${c.d}`;
-// Contests whose canvass figures were superseded by a recount published only as a scanned court order (no text layer):
-// left out rather than shown with the pre-recount numbers. 2022 State Representative District 21: Board of Canvass order
-// GE2022_RD21_Recount_Official_Order.pdf (hand recount, certificate issued 11/14/2022).
-const SUPERSEDED = new Set(['2022|l|STATE REPRESENTATIVE|21']);
-const classifyY = (y, office) => { const c = classify(office); return c && !SUPERSEDED.has(y + '|' + key(c)) ? c : null; };
+// Delaware Department of Elections: every result the department publishes for 2016-2026, every contest in each file.
+// Elections are discovered from the department's own index pages (election_archive.html, results.html) and named as
+// the archive's "Election Name" column prints them.
+// - 2016, 2018 generals and primaries, 2016 presidential primary, 2016-2017 special elections: "Statewide Results By
+//   Election District" (stwres.txt, semicolon report) summed per candidate; full names, parties and the office order
+//   from the same election's office summary (election.txt). Checks: each candidate's summed total against the report's
+//   own "Cand Tot" row and against the office summary.
+// - 2020-2024 generals and primaries, 2020 presidential primary: report pages /reports/{ID}.html, "By Election District"
+//   tables. Checks: candidate totals against the department's results CSV /reports/{ID}.csv.
+// - 2026 general and primary: the results pages' own data files /results/enr/Election_ByElectionDistrict_ID_{ID}.json,
+//   status as the data labels it ("Results Type"). Checks: against Election_StatewideResults_ID_{ID}.json and the
+//   department's open-data results CSV (data.delaware.gov 4hbv-7brf).
+// - 2022-2025 special elections: the department's official results PDFs (text) / a scanned PDF transcribed to CSV.
+// - 2022 State Representative District 21: Board of Canvass recount order (scanned PDF, transcribed) supersedes the
+//   canvass figures in the report page.
+// - School board elections and school referenda: the department's school results PDFs (see the SCHOOL section).
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const { RAW, get, text, csv, num, builder, write } = require('../lib');
+const st = 'DE', BASE = 'https://elections.delaware.gov';
+const b = builder(st), checks = [], sources = {}, notes = [];
+const clean = s => String(s == null ? '' : s).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+const addSrc = (y, label, url) => { const a = sources[y] ||= []; if (!a.some(s => s.url === url && s.label === label)) a.push({ label, url }); return { url, label }; };
+const check = (what, ours, official) => checks.push({ what, ours, official });
+// "DEMOCRATIC PARTY" / "Democratic Party" / "Democratic" -> "Democratic" (the primary's party as printed, without "Party")
+const partyName = p => clean(p).replace(/\s+party$/i, '').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
 
-// ---------- 2016, 2018: stwres.txt + election.txt ----------
-for (const y of [2016, 2018]) {
-  const base = `https://elections.delaware.gov/elections/resultsarchive/elect${String(y).slice(2)}/elect${String(y).slice(2)}_general/data/`;
-  const src = { url: base + 'stwres.txt', label: `Delaware Department of Elections, ${y} General Election Official Results, Statewide Results By Election District` };
-  sources[y] = [{ label: src.label, url: src.url }, { label: `Delaware Department of Elections, ${y} General Election Official Results (office summary)`, url: base + 'election.txt' }];
-  const lines = text(get(st, src.url, `${y}_stwres.txt`)).split(/\r?\n/);
-  // office summary: office -> [{ name, party, total }] in printed order
-  const summary = {}; let cur = null, party = '';
-  for (const l of text(get(st, base + 'election.txt', `${y}_election.txt`)).split(/\r?\n/)) {
-    const f = l.split(';').map(s => s.trim());
-    if (/Districts Reported/.test(f[1] || '')) { cur = summary[f[0]] = []; continue; }
-    if (!cur) continue;
-    if (f.length >= 5 && f[1] === '' && /PARTY|^[A-Z ]+$/.test(f[0]) && !f[2]) { party = f[0]; continue; }
-    if (f.length >= 5 && /^\d+$/.test(f[3])) cur.push({ name: f[0], party, total: +f[3] });
+// ---------- election names, as the department's archive prints them ----------
+const ARCH = text(get(st, BASE + '/elections/election_archive.html', 'idx/election_archive.html'));
+const ARCH_ROWS = [...ARCH.matchAll(/<td data-label="Election Date">([^<]*)<\/td>\s*<td data-label="Election Name">([^<]*)<\/td>\s*<td data-label="Results">([\s\S]*?)<\/td>/g)].map(m => ({ date: clean(m[1]), name: clean(m[2]), html: m[3] }));
+const elOf = frag => { const r = ARCH_ROWS.find(r => r.html.includes(frag)); if (!r) throw new Error('not in election archive: ' + frag); return r.name; };
+
+// ---------- contest classification ----------
+const EXEC = /^(GOVERNOR|LIEUTENANT GOVERNOR|INSURANCE COMMISSIONER|ATTORNEY GENERAL|STATE TREASURER|AUDITOR OF ACCOUNTS)$/;
+const PREFIX = [[/^(NCC|NC|NEW CASTLE COUNTY)\s+/, 'New Castle County'], [/^(KC|KENT COUNTY)\s+/, 'Kent County'], [/^(SC|SUSSEX COUNTY)\s+/, 'Sussex County'], [/^(WILM CITY|WILMINGTON CITY|CITY OF WILMINGTON)\s+/, 'City of Wilmington']];
+// Seats: the department's results page (results.html, "Undervotes" note) prints "Wilmington City Council At Large, where a
+// voter may vote for up to three (3) candidates". Verified against the page below.
+const RESULTS_PAGE = text(get(st, BASE + '/results/', 'idx/results.html'));
+if (!/Wilmington City Council At Large, where a voter may vote for up to three \(3\) candidates/.test(RESULTS_PAGE)) throw new Error('results.html at-large seat note changed');
+let EDMAP = null; // election district (2011 plan, used 2012-2020) -> county / Wilmington, built from the 2020 general report
+function classify(title, eds) {
+  const t = clean(title).toUpperCase(); let m;
+  if (/^PRESIDENT( AND VICE PRESIDENT)?$|^(UNITED STATES SENATOR|U\.S\. SENATOR)$|^(U\.S\. )?REPRESENTATIVE IN CONGRESS$/.test(t)) return { o: 'f', office: t, d: null };
+  if (EXEC.test(t)) return { o: 'x', office: t, d: null };
+  if ((m = /^STATE SENATOR DISTRICT (\d+)$/.exec(t))) return { o: 'u', office: 'STATE SENATOR', d: m[1] };
+  if ((m = /^STATE REPRESENTATIVE DISTRICT (\d+)$/.exec(t))) return { o: 'l', office: 'STATE REPRESENTATIVE', d: m[1] };
+  // county and City of Wilmington offices (k)
+  let jur = null, rest = t;
+  for (const [re, j] of PREFIX) if (re.test(t)) { jur = j; rest = t.replace(re, ''); break; }
+  if (jur && jur !== 'City of Wilmington' && /^(COUNCIL|EXECUTIVE)\b/.test(rest)) rest = 'COUNTY ' + rest;
+  if (jur === 'City of Wilmington' && /^(COUNCIL|TREASURER)\b/.test(rest)) rest = 'CITY ' + rest;
+  rest = rest.replace(/\s+(MEMBER\s+)?AT[ -]LARGE$/, ' AT-LARGE').replace(/^(\d+)(ST|ND|RD|TH) LEVY COURT DISTRICT$/, 'LEVY COURT DISTRICT $1');
+  let d = null; if ((m = /^(.*) DISTRICT (\d+)$/.exec(rest))) { rest = m[1]; d = m[2]; }
+  if (!jur) {
+    // Levy Court is Kent County's: the department's own 2022/2024 general reports print "KC Levy Court ..." /
+    // "Kent County Levy Court ..."; Mayor/City offices are the City of Wilmington's ("Wilm City ...", "City of Wilmington ...").
+    if (/^LEVY COURT/.test(rest)) jur = 'Kent County';
+    else if (/^(MAYOR|CITY |PRESIDENT OF CITY COUNCIL)/.test(rest)) jur = 'City of Wilmington';
+    else if (eds && EDMAP) {
+      const c = new Set([...eds].map(e => EDMAP.county.get(e)));
+      if (c.size !== 1 || c.has(undefined)) throw new Error(`${t}: election districts span ${[...c].join(',')}`);
+      jur = [...c][0];
+    } else throw new Error('no jurisdiction for ' + t);
   }
-  const ours = {}; // key -> { c, office, cand: [{ hdr, party, v }], candTot: [..] }
-  let office = null, cands = null, e = null;
+  if (jur === 'City of Wilmington' && eds && EDMAP && [...eds].some(e => !EDMAP.wilm.has(e))) throw new Error(`${t}: districts outside Wilmington`);
+  return { o: 'k', office: rest, d, jur, mag: rest === 'CITY COUNCIL AT-LARGE' && jur === 'City of Wilmington' ? 3 : 1 };
+}
+const ckey = (c, primary) => [c.o, c.office, c.d, c.jur, primary].join('|');
+
+// ---------- report pages (/reports/{ID}.html): "By Election District" tables ----------
+function htmlReport(file) {
+  const h = text(file);
+  const a = h.indexOf('id="byelectiondist"'); if (a < 0) throw new Error('no byelectiondist in ' + file);
+  const ends = ['id="bycounty"', 'id="bycountyw"', 'id="statewide"', 'id="byrepdist"'].map(x => h.indexOf(x, a + 10)).filter(x => x > a);
+  const part = h.slice(a, ends.length ? Math.min(...ends) : undefined);
+  const rows = []; let title = null, party = null, ed = null;
+  for (const m of part.matchAll(/<h3 class="contest-title[^"]*">([^<]*)<\/h3>|<h4 class="electiondistrict-title[^"]*">([^<]*)<\/h4>|<h4 class="party-Name[^"]*">([^<]*)<\/h4>|<table[^>]*>([\s\S]*?)<\/table>/g)) {
+    if (m[1] != null) { title = clean(m[1]); party = null; ed = null; continue; }
+    if (m[2] != null) { ed = (/(\d\d-\d\d)/.exec(m[2]) || [])[1]; party = null; if (!ed) throw new Error('ed title ' + m[2]); continue; }
+    if (m[3] != null) { party = clean(m[3]); continue; }
+    const th = [...m[4].matchAll(/<th>([^<]*)<\/th>/g)].map(x => clean(x[1]));
+    const iN = th.indexOf('Candidate'), iP = th.indexOf('Party'), iT = th.indexOf('Total Votes');
+    if (iN < 0 || iT < 0) throw new Error(`${file}: table header ${th.join('|')}`);
+    for (const r of m[4].matchAll(/<tr>\s*(<td[\s\S]*?)<\/tr>/g)) {
+      const td = [...r[1].matchAll(/<td[^>]*>([^<]*)<\/td>/g)].map(x => x[1]);
+      rows.push({ title, ed, name: clean(td[iN]), party: iP >= 0 ? clean(td[iP]) : party, v: num(td[iT]) });
+    }
+  }
+  return rows;
+}
+// the department's results CSV: office, candidatename, partyname, totalvotessum
+function resultsCsv(file, electionname) {
+  const rows = csv(text(file)), hd = rows[0], I = k => hd.indexOf(k);
+  return rows.slice(1).filter(r => r.length >= hd.length && (!electionname || r[I('electionname')] === electionname))
+    .map(r => ({ title: clean(r[I('office')]), name: clean(r[I('candidatename')]), party: clean(r[I('partyname')]), v: num(r[I('totalvotessum')]) }));
+}
+// sum unit rows into contests, add them, and compare with official totals (rows of { title, name, party, v })
+function importUnits({ y, el, status, rows, primary, src, official, offLabel, superseded = new Set(), sp = false }) {
+  const edsBy = new Map();
+  for (const r of rows) { const k = r.title.toUpperCase(); if (!edsBy.has(k)) edsBy.set(k, new Set()); if (r.ed) edsBy.get(k).add(r.ed); }
+  const ours = new Map();
+  for (const r of rows) {
+    const c = classify(r.title, edsBy.get(r.title.toUpperCase()));
+    const pr = primary ? partyName(r.party) : null;
+    const k = ckey(c, pr) + '|' + r.name;
+    ours.set(k, (ours.get(k) || 0) + r.v);
+    if (superseded.has(ckey(c, pr))) continue;
+    b.add({ y, el, status, o: c.o, office: c.office, d: c.d, jur: c.jur, mag: c.mag, sp, primary: pr, name: r.name, party: r.party, votes: r.v, src });
+  }
+  if (!official) return ours;
+  const off = new Map();
+  for (const r of official) { const c = classify(r.title, edsBy.get(r.title.toUpperCase())); const k = ckey(c, primary ? partyName(r.party) : null) + '|' + r.name; off.set(k, (off.get(k) || 0) + r.v); }
+  for (const k of new Set([...ours.keys(), ...off.keys()])) check(`${y} ${el} ${k} vs ${offLabel}`, ours.has(k) ? ours.get(k) : null, off.has(k) ? off.get(k) : null);
+  return ours;
+}
+
+// ---------- ED map from the 2020 general report (2011 election-district plan) ----------
+{
+  const rows = htmlReport(get(st, BASE + '/reports/GE2020.html'));
+  const county = new Map(), wilm = new Set();
+  const CW = { 'NCC CLERK OF THE PEACE': 'New Castle County', 'KC CLERK OF THE PEACE': 'Kent County', 'SC CLERK OF THE PEACE': 'Sussex County' };
+  for (const r of rows) {
+    const t = r.title.toUpperCase();
+    if (CW[t]) { if (county.has(r.ed) && county.get(r.ed) !== CW[t]) throw new Error('ED in two counties ' + r.ed); county.set(r.ed, CW[t]); }
+    if (t === 'WILM CITY MAYOR') wilm.add(r.ed);
+  }
+  EDMAP = { county, wilm };
+}
+
+// ---------- stwres.txt + election.txt elections (2016-2018) ----------
+function txtElection({ y, dir, el, primary, sp = false }) {
+  const base = `${BASE}/elections/resultsarchive/elect${String(y).slice(2)}/${dir}/data/`;
+  const pre = dir.startsWith(`elect${String(y).slice(2)}_general`) ? `${y}_` : `${dir}_`;
+  const src = addSrc(y, `Delaware Department of Elections, ${el}, Official Results, Statewide Results By Election District`, base + 'stwres.txt');
+  addSrc(y, `Delaware Department of Elections, ${el}, Official Results by office`, base + 'election.txt');
+  const sumTxt = text(get(st, base + 'election.txt', pre + 'election.txt'));
+  if (!/Official Results/.test(sumTxt)) throw new Error(el + ': not labeled official');
+  // office summary in printed order: [{ office, cands: [{ name, party, total }] }]
+  const summary = []; let cur = null, party = '';
+  for (const l of sumTxt.split(/\r?\n/)) {
+    const f = l.split(';').map(s => s.trim());
+    if (/Districts Reported/.test(f[1] || '')) { summary.push(cur = { office: f[0], cands: [] }); party = ''; continue; }
+    if (!cur) continue;
+    if (f.length >= 5 && f[1] === '' && !f[2] && /^[A-Z .'-]+$/.test(f[0])) { party = f[0]; continue; }
+    if (f.length >= 5 && /^\d+$/.test(f[3])) cur.cands.push({ name: f[0], party, total: +f[3] });
+  }
+  // stwres: contests in order; each RD block = title line + header(s); wrapped candidate groups repeat the header
+  const lines = text(get(st, base + 'stwres.txt', pre + 'stwres.txt')).split(/\r?\n/);
+  if (!/Official Election Results/.test(lines.slice(0, 3).join(' '))) throw new Error(el + ': stwres not labeled official');
+  const contests = []; let c = null, group = null, closed = false;
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i], f = l.split(';').map(s => s.trim());
     if (/^District;Total;/.test(l)) {
-      office = lines[i - 1].replace(/;\s*$/, '').trim();
+      const titled = /^[^;]+;\s*$/.test(lines[i - 1]) && !/^(RD Tot|Cand Tot)/.test(lines[i - 1]);
+      if (titled) {
+        const title = lines[i - 1].replace(/;\s*$/, '').trim();
+        if (!c || closed || c.title !== title) { contests.push(c = { title, cands: [], eds: new Set() }); closed = false; }
+      }
       const parties = lines[i + 1].split(';').map(s => s.trim());
-      cands = []; for (let k = 2; k < f.length; k += 3) if (f[k]) cands.push({ hdr: f[k], party: parties[k] || '', col: k + 2 });
-      const c = classifyY(y, office); e = null;
-      if (c) { e = ours[key(c)] ||= { c, office, cand: cands.map(x => ({ ...x, v: 0 })), candTot: null }; if (e.cand.map(x => x.hdr).join('|') !== cands.map(x => x.hdr).join('|')) throw new Error(`${y} ${office}: candidate header changed mid-office`); }
+      group = [];
+      for (let k = 2; k < f.length; k += 3) {
+        if (!f[k] || f[k] === 'TOTAL') continue; // presidential primary: "TOTAL" = a party's total column, not a candidate
+        const id = f[k] + '|' + (parties[k] || '');
+        let e = c.cands.find(x => x.id === id); if (!e) c.cands.push(e = { id, hdr: f[k], v: 0, candTot: null });
+        group.push({ e, col: k + 2 });
+      }
       i += 2; continue;
     }
-    if (!e) continue;
-    if (/^\d\d-\d\d$/.test(f[0])) e.cand.forEach(x => { x.v += num(f[x.col] || 0); });
-    else if (f[0] === 'Cand Tot') e.candTot = e.cand.map(x => num(f[x.col]));
+    if (!group) continue;
+    if (/^\d\d-\d\d$/.test(f[0])) { c.eds.add(f[0]); for (const g of group) g.e.v += num(f[g.col] || 0) || 0; }
+    else if (f[0] === 'Cand Tot') { for (const g of group) g.e.candTot = num(f[g.col]); closed = true; }
   }
-  for (const e of Object.values(ours)) {
-    // full names from the office summary, matched by printed order and checked against the surname in the column header
-    const s = summary[e.office.toUpperCase()] || summary[e.office];
-    if (!s || s.length !== e.cand.length) throw new Error(`${y} ${e.office}: office summary has ${s ? s.length : 0} candidates, report ${e.cand.length}`);
-    e.cand.forEach((x, i) => {
+  const seen = {};
+  for (const ct of contests) {
+    const n = seen[ct.title] = (seen[ct.title] || 0) + 1;
+    const s = summary.filter(x => x.office === ct.title)[n - 1];
+    if (!s || s.cands.length !== ct.cands.length) throw new Error(`${el} ${ct.title}#${n}: office summary has ${s ? s.cands.length : 0} candidates, report ${ct.cands.length}`);
+    const cl = classify(ct.title, ct.eds);
+    ct.cands.forEach((x, i) => {
       const az = t => t.toUpperCase().replace(/[^A-Z]/g, ''), sur = az(x.hdr.split(' ')[0]);
-      if (!az(s[i].name).includes(sur)) throw new Error(`${y} ${e.office}: ${x.hdr} vs ${s[i].name}`);
-      b.add({ y, o: e.c.o, office: e.c.office, d: e.c.d, name: s[i].name, party: x.party, votes: x.v, src });
-      checks.push({ what: `${y} ${e.office} ${s[i].name} vs Cand Tot`, ours: x.v, official: e.candTot ? e.candTot[i] : null });
-      checks.push({ what: `${y} ${e.office} ${s[i].name} vs office summary`, ours: x.v, official: s[i].total });
+      if (!az(s.cands[i].name).includes(sur)) throw new Error(`${el} ${ct.title}: ${x.hdr} vs ${s.cands[i].name}`);
+      const pr = primary ? partyName(s.cands[i].party) : null;
+      b.add({ y, el, o: cl.o, office: cl.office, d: cl.d, jur: cl.jur, mag: cl.mag, sp, primary: pr, name: s.cands[i].name, party: s.cands[i].party, votes: x.v, src });
+      const lab = `${y} ${el} ${ct.title}${cl.jur ? ' (' + cl.jur + ')' : ''} ${s.cands[i].name}`;
+      check(`${lab} vs Cand Tot`, x.v, x.candTot);
+      check(`${lab} vs office summary`, x.v, s.cands[i].total);
     });
   }
+  if (contests.length !== summary.length) throw new Error(`${el}: ${contests.length} contests in report, ${summary.length} in office summary`);
+}
+txtElection({ y: 2016, dir: 'elect16_pres_primary', el: elOf('elect16_pres_primary/'), primary: true });
+txtElection({ y: 2016, dir: 'elect16_special_ncc_cc1', el: elOf('elect16_special_ncc_cc1/'), sp: true }); // "Special Election" (archive name)
+txtElection({ y: 2016, dir: 'elect16_primary', el: elOf('elect16_primary/'), primary: true });
+txtElection({ y: 2016, dir: 'elect16_general', el: elOf('elect16_general/') });
+txtElection({ y: 2017, dir: 'elect17_special_ncc_sd10', el: elOf('elect17_special_ncc_sd10/'), sp: true });
+txtElection({ y: 2017, dir: 'elect17_special_kc_cnlevy02', el: elOf('elect17_special_kc_cnlevy02/'), sp: true });
+txtElection({ y: 2018, dir: 'elect18_primary', el: elOf('elect18_primary/'), primary: true });
+txtElection({ y: 2018, dir: 'elect18_general', el: elOf('elect18_general/') });
+
+// ---------- report pages 2020-2024 ----------
+const RD21 = 'l|STATE REPRESENTATIVE|21||'; // 2022 general: superseded by the Board of Canvass recount (below)
+let rd21canvass = null;
+for (const [y, id, primary] of [[2020, 'PP2020', true], [2020, 'PR2020', true], [2020, 'GE2020', false], [2022, 'PR2022', true], [2022, 'GE2022', false], [2024, 'PR2024', true], [2024, 'GE2024', false]]) {
+  const url = `${BASE}/reports/${id}.html`, curl = `${BASE}/reports/${id}.csv`;
+  const el = elOf(`/reports/${id}.html`);
+  const h = text(get(st, url, id === 'GE2020' || id === 'GE2022' || id === 'GE2024' ? undefined : `pages/reports_${id}.html`));
+  if (!/OFFICIAL RESULTS/.test(h)) throw new Error(id + ' not labeled official');
+  const src = addSrc(y, `Delaware Department of Elections, ${el} Report (official results, by election district)`, url);
+  addSrc(y, `Delaware Department of Elections, ${el} official results (CSV)`, curl);
+  const rows = htmlReport(get(st, url, id.startsWith('GE') ? undefined : `pages/reports_${id}.html`));
+  const ours = importUnits({ y, el, rows, primary, src, official: resultsCsv(get(st, curl)), offLabel: 'results CSV', superseded: id === 'GE2022' ? new Set([RD21]) : undefined });
+  if (id === 'GE2022') rd21canvass = [...ours].filter(([k]) => k.startsWith(RD21 + '|')).map(([k, v]) => ({ name: k.slice(RD21.length + 1), v }));
 }
 
-// ---------- 2020-2024: GE{y}.html by election district + GE{y}.csv ----------
-for (const y of [2020, 2022, 2024]) {
-  const url = `https://elections.delaware.gov/reports/GE${y}.html`, curl = `https://elections.delaware.gov/reports/GE${y}.csv`;
-  const src = { url, label: `Delaware Department of Elections, ${y} General Election Report (official results, by election district)` };
-  sources[y] = [{ label: src.label, url }, { label: `Delaware Department of Elections, ${y} General Election official results (CSV)`, url: curl }];
-  const h = text(get(st, url));
-  const a = h.indexOf('id="byelectiondist"'), z = h.indexOf('id="bycounty"', a);
-  const part = h.slice(a, z > a ? z : undefined);
-  const ours = {};
-  let c = null;
-  // each election-district table: columns named by its own <th> row
-  for (const m of part.matchAll(/<h3 class="contest-title[^"]*">([^<]*)<\/h3>|<table[^>]*>([\s\S]*?)<\/table>/g)) {
-    if (m[1] != null) { c = classifyY(y, m[1]); continue; }
-    if (!c) continue;
-    const th = [...m[2].matchAll(/<th>([^<]*)<\/th>/g)].map(x => clean(x[1]));
-    const iN = th.indexOf('Candidate'), iP = th.indexOf('Party'), iT = th.indexOf('Total Votes');
-    if (iN < 0 || iP < 0 || iT < 0) throw new Error(`${y}: table header ${th.join('|')}`);
-    for (const r of m[2].matchAll(/<tr>\s*(<td[\s\S]*?)<\/tr>/g)) {
-      const td = [...r[1].matchAll(/<td[^>]*>([^<]*)<\/td>/g)].map(x => x[1]);
-      const name = clean(td[iN]), party = clean(td[iP]), v = num(td[iT]);
-      b.add({ y, o: c.o, office: c.office, d: c.d, name, party, votes: v, src });
-      const e = ours[key(c)] ||= { c, cand: new Map() }; e.cand.set(name, (e.cand.get(name) || 0) + v);
-    }
-  }
-  // official CSV totals
-  const rows = csv(text(get(st, curl))); const hd = rows[0];
-  const I = k => hd.indexOf(k), off = {};
-  for (const r of rows.slice(1)) {
-    if (r.length < hd.length) continue;
-    const cc = classifyY(y, r[I('office')]); if (!cc) continue;
-    const e = off[key(cc)] ||= { c: cc, cand: new Map() }; e.cand.set(clean(r[I('candidatename')]), num(r[I('totalvotessum')]));
-  }
-  for (const k of new Set([...Object.keys(ours), ...Object.keys(off)])) {
-    const o = ours[k], f = off[k];
-    if (!o || !f) { checks.push({ what: `${y} ${k} in both report and CSV`, ours: o ? 1 : 0, official: f ? 1 : 0 }); continue; }
-    for (const n of new Set([...o.cand.keys(), ...f.cand.keys()])) checks.push({ what: `${y} ${k} ${n}`, ours: o.cand.has(n) ? o.cand.get(n) : null, official: f.cand.has(n) ? f.cand.get(n) : null });
-  }
+// ---------- 2022 State Representative District 21: recount (scanned order, transcribed) ----------
+{
+  const doc = 'GE2022_RD21_Recount_Official_Order.pdf', url = `${BASE}/elections/resultsarchive/elect22/elect22_general/${doc}`;
+  get(st, url);
+  const src = addSrc(2022, 'Delaware Board of Canvass (New Castle County), Order: Recount pursuant to 15 Del. C. § 5702(e), State Representative District 21, November 14, 2022 (scanned; transcribed)', url);
+  const T = csv(text(path.join(RAW, st, 'transcribed', doc.replace(/\.pdf$/, '.csv')))).filter(r => r.length > 4).slice(1).map(r => ({ page: r[1], figure: r[2], name: r[3], v: num(r[4]) }));
+  const el = elOf('/reports/GE2022.html'), html = id => `${BASE}/reports/${id}.html`;
+  const match = n => { const sur = n.toUpperCase().split(' ').pop(); const m = rd21canvass.filter(x => x.name.toUpperCase().includes(sur)); if (m.length !== 1) throw new Error('RD21 name ' + n); return m[0]; };
+  const party = new Map(htmlReport(get(st, html('GE2022'))).filter(r => r.title.toUpperCase() === 'STATE REPRESENTATIVE DISTRICT 21').map(r => [r.name, r.party]));
+  const rec = T.filter(t => t.figure === 'recount'), can = T.filter(t => /^canvass/.test(t.figure) && t.name !== 'TOTAL'), canTot = T.find(t => t.name === 'TOTAL');
+  for (const t of rec) { const m = match(t.name); b.add({ y: 2022, el, o: 'l', office: 'STATE REPRESENTATIVE', d: '21', name: m.name, party: party.get(m.name), votes: t.v, src }); }
+  for (const t of can) check(`2022 ${el} STATE REPRESENTATIVE DISTRICT 21 ${match(t.name).name}: report (canvass) vs recount order footnote 2 (canvass)`, match(t.name).v, t.v);
+  check(`2022 ${el} STATE REPRESENTATIVE DISTRICT 21 canvass total: report vs recount order footnote 2`, rd21canvass.reduce((s, x) => s + x.v, 0), canTot.v);
+  notes.push({ y: 2022, text: `Read from the scanned ${doc} (Board of Canvass order, State Representative District 21).` });
+  notes.push({ y: 2022, text: `State Representative District 21: the ${el} report (${html('GE2022')}) and results CSV give the canvass figures ${can.map(t => `${match(t.name).name} ${rd21canvass.find(x => x === match(t.name)).v.toLocaleString('en-US')}`).join(', ')}; the Board of Canvass recount order (${url}, p. 2) gives ${rec.map(t => `${t.name} ${t.v.toLocaleString('en-US')}`).join(', ')}, and orders the certificate issued on the recount. The recount figures are shown.` });
 }
 
-write(st, { authority: 'Delaware Department of Elections', sources, contests: b.contests(), checks });
+// ---------- 2026: results-page data files ----------
+for (const [y, id, primary] of [[2026, 'PR2026', true], [2026, 'GE2026', false]]) {
+  const page = `${BASE}/results/enr/${id}.html`;
+  const ju = `${BASE}/results/enr/Election_ByElectionDistrict_ID_${id}.json`, su = `${BASE}/results/enr/Election_StatewideResults_ID_${id}.json`;
+  const J = JSON.parse(text(get(st, ju, `${id}_ByElectionDistrict.json`))), S = JSON.parse(text(get(st, su, `${id}_StatewideResults.json`)));
+  const types = new Set([...J, ...S].map(r => r['Results Type'])); if (types.size !== 1) throw new Error(id + ' mixed result types');
+  const status = [...types][0] === 'OFFICIAL RESULTS' ? 'official' : 'unofficial';
+  const el = J[0]['Election Name'];
+  const src = addSrc(y, `Delaware Department of Elections, ${el} results (${page}), data file by election district`, ju);
+  addSrc(y, `Delaware Department of Elections, ${el} results, statewide data file`, su);
+  const rows = J.map(r => ({ title: clean(r['Contest Title']), ed: (/(\d\d-\d\d)/.exec(r['Election District']) || [])[1], name: clean(r['Candidate Name']), party: clean(r['Party Name']), v: num(r['Total Votes']) }));
+  if (rows.some(r => !r.ed)) throw new Error(id + ' row without election district');
+  importUnits({ y, el, status, rows, primary, src, official: S.map(r => ({ title: clean(r['Contest Title']), name: clean(r['Candidate Name']), party: clean(r['Party Name']), v: num(r['Total Votes']) })), offLabel: 'statewide data file' });
+  const od = `https://data.delaware.gov/resource/4hbv-7brf.csv?$limit=100000`;
+  addSrc(y, 'Delaware Open Data Portal, Department of Elections "Official Election Results by Office" (4hbv-7brf)', od);
+  importCheckOnly({ y, el, rows, primary, official: resultsCsv(get(st, od, 'opendata_4hbv-7brf_all.csv'), el), offLabel: 'open-data results CSV' });
+}
+function importCheckOnly({ y, el, rows, primary, official, offLabel }) {
+  const edsBy = new Map(); for (const r of rows) { const k = r.title.toUpperCase(); if (!edsBy.has(k)) edsBy.set(k, new Set()); edsBy.get(k).add(r.ed); }
+  const sum = (list) => { const m = new Map(); for (const r of list) { const c = classify(r.title, edsBy.get(r.title.toUpperCase())); const k = ckey(c, primary ? partyName(r.party) : null) + '|' + r.name; m.set(k, (m.get(k) || 0) + r.v); } return m; };
+  const ours = sum(rows), off = sum(official);
+  for (const k of new Set([...ours.keys(), ...off.keys()])) check(`${y} ${el} ${k} vs ${offLabel}`, ours.has(k) ? ours.get(k) : null, off.has(k) ? off.get(k) : null);
+}
+
+// ---------- special elections 2022-2025 (official results PDFs) ----------
+// 2022 State Representative District 4: figures are images (scanned) -> transcribed CSV
+{
+  const doc = '20220305_StateRepresentativeDistrict4_SpecialElection_OfficialResults.pdf', url = `${BASE}/elections/special/xb0422/pdfs/${doc}`;
+  get(st, url, 'special/' + doc);
+  const el = elOf(doc);
+  const src = addSrc(2022, `Delaware Department of Elections, ${el}, Official Results (scanned; transcribed)`, url);
+  const T = csv(text(path.join(RAW, st, 'transcribed', doc.replace(/\.pdf$/, '.csv')))).filter(r => r.length > 5).slice(1).map(r => ({ page: r[1], table: r[2], row: r[3], col: r[4], v: num(r[5]) }));
+  const units = T.filter(t => t.table === 'by election district' && /^\d\d-\d\d$/.test(t.row));
+  const sums = new Map();
+  for (const t of units) {
+    sums.set(t.col, (sums.get(t.col) || 0) + t.v);
+    if (/^Write-in/i.test(t.col)) { b.add({ y: 2022, el, o: 'l', office: 'STATE REPRESENTATIVE', d: '4', sp: true, name: 'Write-in', votes: t.v, writein: true, src }); continue; }
+    const [, p, n] = /^(DEM|REP)\s+(.*)$/.exec(t.col);
+    b.add({ y: 2022, el, o: 'l', office: 'STATE REPRESENTATIVE', d: '4', sp: true, name: n, party: p, votes: t.v, src });
+  }
+  for (const [col, v] of sums) {
+    check(`2022 ${el} ${col} vs printed Totals row`, v, T.find(t => t.row === 'Totals' && t.col === col).v);
+    check(`2022 ${el} ${col} vs printed summary TOTAL`, v, T.find(t => t.table === 'summary' && t.col === 'TOTAL' && t.row.toUpperCase() === col.toUpperCase()).v);
+  }
+  check(`2022 ${el} candidates + write-ins vs printed Total Votes Cast`, [...sums.values()].reduce((a, c) => a + c, 0), T.find(t => t.row === 'Total Votes Cast' && t.col === 'TOTAL').v);
+  notes.push({ y: 2022, text: `Read from the scanned ${doc} (${el}).` });
+}
+// text PDFs: candidate columns, write-in columns and printed Totals row
+const pdfTable = f => execFileSync('pdftotext', ['-table', f, '-'], { encoding: 'utf8', windowsHide: true });
+for (const [y, href, title] of [
+  [2023, '/elections/special/20231221_rd37/2023SpecialElection_RD37.pdf', 'STATE REPRESENTATIVE DISTRICT 37'],
+  [2025, '/elections/special/20250215_sd01/2025SpecialElection_SD01_OfficialResults.pdf', 'STATE SENATOR DISTRICT 1'],
+  [2025, '/elections/special/20250215_sd05/2025SpecialElection_SD05_OfficialResults.pdf', 'STATE SENATOR DISTRICT 5'],
+  [2025, '/elections/special/20250805_rd20/XB2025_OfficialResults.pdf', 'STATE REPRESENTATIVE DISTRICT 20'],
+]) {
+  const doc = href.split('/').pop(), el = elOf(href), url = BASE + href;
+  const t = pdfTable(get(st, url, 'special/' + doc));
+  if (!/Official Results/.test(t)) throw new Error(doc + ' not labeled official');
+  if (!new RegExp(title.replace(/^STATE /, '').replace(/ /g, '\\s+'), 'i').test(t.replace(/\s+/g, ' '))) throw new Error(doc + ': contest ' + title);
+  const src = addSrc(y, `Delaware Department of Elections, ${el}, Official Results`, url);
+  const P = parsePrecinctPdf(t);
+  const cl = classify(title);
+  const sums = P.cands.map(() => 0); let wi = 0;
+  for (const r of P.rows) {
+    P.cands.forEach((cd, i) => { sums[i] += r.nums[i]; b.add({ y, el, o: cl.o, office: cl.office, d: cl.d, sp: true, name: cd.name, party: cd.party, votes: r.nums[i], src }); });
+    const w = r.nums[P.col.writein]; wi += w; if (w) b.add({ y, el, o: cl.o, office: cl.office, d: cl.d, sp: true, name: 'Write-in', votes: w, writein: true, src });
+  }
+  P.cands.forEach((cd, i) => check(`${y} ${el} ${cd.name} vs printed Totals row`, sums[i], P.totals[i]));
+  check(`${y} ${el} write-ins (${P.col.writeinLabel}) vs printed Totals row`, wi, P.totals[P.col.writein]);
+  check(`${y} ${el} candidates + write-ins vs printed Total Votes Cast`, sums.reduce((a, c) => a + c, 0) + wi, P.totals[P.col.cast]);
+  if (P.col.writeinOther != null && P.totals[P.col.writeinAll] !== P.totals[P.col.writein])
+    notes.push({ y, text: `${el}: the official results print Write-in Totals ${P.totals[P.col.writeinAll]} and Write-in: Other ${P.totals[P.col.writein]}; per the document's own note, write-in votes for candidates on the ballot are added to those candidates' official totals, but the document does not say which candidates received the other ${P.totals[P.col.writeinAll] - P.totals[P.col.writein]}, and its Total Votes Cast (${P.totals[P.col.cast]}) counts only the candidates' columns plus Write-in: Other. Shown as printed: candidates' columns, write-ins = Write-in: Other.` });
+}
+// a precinct table from pdftotext -table: header lines (candidate names in columns) then location rows and a Totals row
+function parsePrecinctPdf(t) {
+  const L = t.split(/\r?\n/);
+  const iTot = L.findIndex(l => /^\s*Totals\s+[\d,]/.test(l)); if (iTot < 0) throw new Error('no Totals row');
+  const numsOf = l => { const toks = l.trim().split(/\s{2,}/); const n = []; for (let i = toks.length - 1; i >= 0 && /^[\d,]+$/.test(toks[i]); i--) n.unshift(num(toks[i])); return n; };
+  const width = numsOf(L[iTot]).length;
+  // header: the line naming the candidates' parties (first token DEM/REP/...) and following lines up to the first data row
+  const iHead = L.findIndex((l, i) => i < iTot && /^\s+(DEM|REP)\b/.test(l) && /Write-?in/i.test(l));
+  let iData = iHead + 1; while (numsOf(L[iData]).length !== width) iData++;
+  const tok = l => [...l.matchAll(/\S+(?: \S+)*/g)].map(m => ({ s: m[0], x: m.index }));
+  const head = tok(L[iHead]);
+  const iW = head.findIndex(h => /Write-?ins?\b|Write-in Totals|^\*Write-in/i.test(h.s));
+  const cand = head.slice(0, iW).map(h => ({ x: h.x, parts: [h.s] }));
+  const others = head.slice(iW).map(h => ({ x: h.x, parts: [h.s] }));
+  const all = [...cand, ...others];
+  for (let i = iHead + 1; i < iData; i++) for (const k of tok(L[i])) {
+    let best = null; for (const c of all) if (!best || Math.abs(c.x - k.x) < Math.abs(best.x - k.x)) best = c;
+    best.parts.push(k.s);
+  }
+  const join = parts => parts.join(' ').replace(/- /g, '-').replace(/\s+/g, ' ').trim();
+  const cands = cand.map(c => { const s = join(c.parts); const m = /^(DEM|REP|NON-PARTISAN|NON-\s?PARTISAN)\s+(.*)$/i.exec(s); if (!m) throw new Error('candidate header ' + s); return { party: m[1].replace(/-/g, ''), name: m[2].toUpperCase() }; });
+  const lab = others.map(o => join(o.parts));
+  const idx = re => { const i = lab.findIndex(s => re.test(s)); return i < 0 ? null : cands.length + i; };
+  const writeinAll = idx(/Write-?in(s| Totals)/i), writeinOther = idx(/Write-in: Other/i), cast = idx(/Total Votes Cast/i);
+  if (width !== cands.length + lab.length) throw new Error(`columns: ${width} numbers vs ${cands.length} candidates + ${lab.join('|')}`);
+  const col = { writeinAll, writeinOther, writein: writeinOther != null ? writeinOther : writeinAll, writeinLabel: writeinOther != null ? 'Write-in: Other' : 'Write-in Totals', cast };
+  if (col.writein == null || cast == null) throw new Error('columns ' + lab.join('|'));
+  const rows = []; for (let i = iData; i < iTot; i++) { const n = numsOf(L[i]); if (n.length === width) rows.push({ label: L[i].trim().split(/\s{2,}/)[0], nums: n }); else if (L[i].trim()) throw new Error('row ' + L[i]); }
+  return { cands, rows, totals: numsOf(L[iTot]), col };
+}
+
+write(st, { authority: 'Delaware Department of Elections', sources, contests: b.contests(), checks, notes });
