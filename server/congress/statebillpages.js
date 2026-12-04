@@ -55,6 +55,8 @@ function voteRow(st, g, v, opt) {
   return `<li><a href="${base(st)}/vote/${v.id}"><span class="rr-meta">${opt ? `<span class="vc ${optCls(opt)}">${esc(optWord(opt))}</span> ` : ''}${esc(chWord(st, v.ch))}${v.d ? `, ${date(v.d)}` : ''}</span><b>${esc(voteTitle(g, v))}</b><span class="rr-q">${esc(clip(v.m, 140))}. <em class="res ${passed(v) ? 'ok' : 'no'}">${passed(v) ? 'Passed' : 'Failed'}</em> ${tallyOf(v)}</span><span class="bar" aria-hidden="true"><i class="vY" style="width:${((v.c.yes || 0) / tot * 100).toFixed(1)}%"></i><i class="vN" style="width:${((v.c.no || 0) / tot * 100).toFixed(1)}%"></i></span></a></li>`;
 }
 
+const isRes = b => b.k.some(k => /resolution/.test(k));
+const STAGES = { introduced: 'Introduced', committee: 'In committee', 'passed-one': 'Passed one chamber', passed: 'Passed the legislature', governor: 'Awaiting the Governor', law: 'Became law', failed: 'Failed a floor vote', vetoed: 'Vetoed' };
 function bills(st, q) {
   const g = SB.load(st); if (!g) return null;
   const path = `${base(st)}/bills`, qs = qsFor(path, q), page = Math.max(1, +q.get('page') || 1);
@@ -66,6 +68,7 @@ function bills(st, q) {
   if (status === 'law') list = list.filter(b => b.status.k === 'law');
   else if (status === 'passed') list = list.filter(b => b.status.step >= 3 && b.status.k !== 'vetoed');
   else if (status === 'vetoed') list = list.filter(b => b.status.k === 'vetoed');
+  const at = q.get('at'); if (at && STAGES[at]) list = list.filter(b => b.status.k === at && !isRes(b));
   if (ch === 'u' || ch === 'l') list = list.filter(b => b.ch === ch);
   if (text) {
     const terms = D.norm(text).split(' ').filter(Boolean), num = text.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -77,7 +80,7 @@ function bills(st, q) {
   const per = 40, pages = Math.ceil(list.length / per);
   const sessions = g.sessions.filter(s => g.bills.some(b => b.sess === s));
   const name = D.STATES[st];
-  const body = `<div class="wrap narrow"><p class="crumb"><a href="${base(st)}">${esc(name)}</a></p><h1>${sponsor ? `Bills sponsored by ${esc(sponsor.name)}` : `${esc(name)} bills`}</h1>
+  const body = `<div class="wrap narrow"><p class="crumb"><a href="${base(st)}">${esc(name)}</a></p><h1>${sponsor ? `Bills sponsored by ${esc(sponsor.name)}` : at && STAGES[at] ? `${esc(name)} bills: ${esc(STAGES[at].toLowerCase())}` : `${esc(name)} bills`}</h1>
   <form class="st-find" action="${path}" method="get" role="search">${[...q].filter(([k]) => !['q', 'page'].includes(k)).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('')}<label class="vh" for="bq">Search bills</label><input id="bq" name="q" type="search" value="${esc(text)}" placeholder="Bill number or words in the title"><button class="btn">Search</button></form>
   <div class="filters">${sessions.length > 1 ? seg('Session', [[null, 'All Sessions'], ...sessions.map(s => [s.id, s.name.replace(/ Regular Session$/, '')])], sess, qs, 'session') : ''}
   ${seg('Status', [[null, 'All Bills'], ['passed', 'Passed'], ['law', 'Became Law'], ['vetoed', 'Vetoed']], status, qs, 'status')}
@@ -173,6 +176,66 @@ function record(p) {
   return out.join('');
 }
 
+// ---------------- bill tracker: how far this term's bills have gone ----------------
+function tracker(st, q) {
+  const g = SB.load(st); if (!g) return null;
+  const name = D.STATES[st], exec = st === 'DC' ? 'Mayor' : 'Governor';
+  const one = !bicameral(g);
+  const sessions = g.sessions.filter(s => g.bills.some(b => b.sess === s));
+  const sess = sessions.some(s => s.id === q.get('session')) ? q.get('session') : null;
+  const ch = !one && (q.get('chamber') === 'u' || q.get('chamber') === 'l') ? q.get('chamber') : null;
+  const list = g.bills.filter(b => !isRes(b) && (!sess || b.sess.id === sess) && (!ch || b.ch === ch));
+  if (!list.length && !sess && !ch) return null;
+  const steps = [
+    ['introduced', 0, 'Introduced'], ['committee', 1, 'Committee'],
+    ...(one ? [] : [['passed-one', 2, 'One chamber']]),
+    ['passed', 3, one ? 'Passed' : 'Both chambers'],
+    // a legislature whose feed never records what the executive did with a bill (Puerto Rico) stops at passage
+    ...(g.bills.some(b => b.status.k === 'law') ? [['governor', 4, exec], ['law', 5, 'Law']] : [])];
+  const at = {}; for (const b of list) at[b.status.k] = (at[b.status.k] || 0) + 1;
+  const reached = steps.map(([, n]) => list.filter(b => b.status.step >= n).length);
+  const total = list.length || 1;
+  const link = (k, extra = {}) => { const u = new URLSearchParams(); if (sess) u.set('session', sess); if (ch) u.set('chamber', ch); u.set('at', k); for (const [a, v] of Object.entries(extra)) u.set(a, v); return `${base(st)}/bills?${u}`; };
+  const qs = qsFor(`${base(st)}/tracker`, q);
+  const W = 1100, gap = 34, n = steps.length, cw = (W - gap * (n - 1)) / n, top = 30, bh = 128;
+  const side = [['failed', 1, 'Failed a floor vote'], ['vetoed', n - 2, 'Vetoed']].filter(([k]) => at[k]);
+  let svg = `<svg class="flow" viewBox="0 0 ${W} ${top + bh + 60 + (side.length ? 110 : 0)}" role="img" aria-label="How far the ${list.length.toLocaleString('en-US')} bills in the ${esc(name)} legislature have gone">
+    <defs><marker id="fa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" class="fl-ah"/></marker><marker id="fk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" class="fl-ahk"/></marker></defs>`;
+  steps.forEach(([k, , short], i) => {
+    const x = i * (cw + gap), v = reached[i], stay = at[k] || 0, share = v / total;
+    if (i > 0) { const pv = reached[i - 1], pct = pv ? v / pv * 100 : 0;
+      svg += `<g class="fl-conv"><line x1="${x - gap + 2}" y1="${top + bh / 2}" x2="${x - 3}" y2="${top + bh / 2}" marker-end="url(#fa)"/><text x="${x - gap / 2}" y="${top + bh / 2 - 9}" text-anchor="middle">${pct < 1 && pct > 0 ? '<1' : Math.round(pct)}%</text></g>`; }
+    svg += `<a href="${link(k)}" class="fl-step"><title>${esc(short)}: ${v.toLocaleString('en-US')} reached this step, ${stay.toLocaleString('en-US')} are here now</title>
+      <rect class="fl-box" x="${x}" y="${top}" width="${cw}" height="${bh}" rx="8"/>
+      <text class="fl-name" x="${x + 12}" y="${top + 24}">${esc(short)}</text>
+      <text class="fl-num" x="${x + 12}" y="${top + 58}">${v.toLocaleString('en-US')}</text>
+      <rect class="fl-track" x="${x + 12}" y="${top + 74}" width="${cw - 24}" height="6" rx="3"/><rect class="fl-bar" x="${x + 12}" y="${top + 74}" width="${Math.max(3, (cw - 24) * share).toFixed(1)}" height="6" rx="3"/>
+      <text class="fl-pct" x="${x + 12}" y="${top + 98}">${share < 0.001 ? '<0.1' : (share * 100).toFixed(share < 0.1 ? 1 : 0)}% of all</text>
+      <text class="fl-stay" x="${x + 12}" y="${top + bh + 24}">${stay.toLocaleString('en-US')} here now</text></a>`;
+  });
+  side.forEach(([k, from, label]) => {
+    const fx = from * (cw + gap) + cw / 2, y = top + bh + 50, w = cw + 30, x = Math.min(W - w, fx - w / 2 + 40);
+    svg += `<g class="fl-kconv"><path d="M${fx},${top + bh + 32} L${fx},${y - 3}" marker-end="url(#fk)"/></g>
+      <a href="${link(k)}" class="fl-step fl-side"><title>${label}: ${at[k]}</title><rect class="fl-kbox" x="${x}" y="${y}" width="${w}" height="54" rx="8"/><text class="fl-kname" x="${x + 12}" y="${y + 22}">${label}</text><text class="fl-knum" x="${x + 12}" y="${y + 44}">${at[k].toLocaleString('en-US')} bills</text></a>`;
+  });
+  svg += '</svg>';
+  const help = [
+    ['introduced', 'Introduced', `A legislator files the bill and it gets a number.`],
+    ['committee', 'In committee', `The bill is referred to a committee that covers its subject. Committees hold hearings and vote on whether to send it to the floor. Most bills stop here.`],
+    ...(one ? [] : [['passed-one', 'Passed one chamber', `The full ${chamberName(st, 'upper')} or ${chamberName(st, 'lower')} passed it. The other chamber still has to pass the same text.`]]),
+    ['passed', one ? 'Passed' : 'Passed both chambers', one ? `The full ${chamberName(st, 'legislature')} passed it.` : `Both chambers passed the bill in the same form.`],
+    ['governor', `To the ${exec}`, `The ${exec} can sign the bill or veto it. The legislature can override a veto with a supermajority vote.`],
+    ['law', 'Became law', `Signed by the ${exec}, enacted over a veto, or law without a signature.`]].filter(([k]) => steps.some(s => s[0] === k));
+  const body = `<div class="wrap"><p class="crumb"><a href="${base(st)}">${esc(name)}</a></p><h1>${esc(name)} bill tracker</h1>
+  <p class="lede">How far every bill in the ${esc(name)} legislature has gone this term. Each box shows how many reached that step and how many are sitting there now. Select a step to see the bills in it.</p>
+  <div class="filters">${sessions.length > 1 ? seg('Session', [[null, 'All Sessions'], ...sessions.map(s => [s.id, s.name.replace(/ Regular Session$/, '')])], sess, qs, 'session') : ''}
+  ${one ? '' : seg('Chamber', [[null, 'Both Chambers'], ['u', `${chamberName(st, 'upper')} Bills`], ['l', `${chamberName(st, 'lower')} Bills`]], ch, qs, 'chamber')}</div>
+  <div class="flow-wrap">${svg}</div>
+  <ol class="process">${help.map(([k, h, t]) => `<li><div class="pr-n"><a href="${link(k)}"><b>${(at[k] || 0).toLocaleString('en-US')}</b><span>here now</span></a></div><div><h2>${esc(h)}</h2><p>${esc(t)}</p></div></li>`).join('')}</ol>
+  <p><a class="more" href="${base(st)}/bills">All ${esc(name)} bills</a> <a class="more" href="${base(st)}/votes">Roll call votes</a></p></div>`;
+  return layout({ title: `${name} bill tracker`, desc: `How far every bill in the ${name} legislature has gone this term, from introduction and committee to the ${exec}'s desk and law.`, path: `${base(st)}/tracker`, body, active: '/states', sub: SP.sub(st, 'tracker') });
+}
+
 // ---------------- hub: recent laws ----------------
 function hubSection(st) {
   const g = SB.load(st); if (!g) return '';
@@ -185,4 +248,4 @@ function hubSection(st) {
   <p><a class="more" href="${base(st)}/bills">All ${g.bills.length.toLocaleString('en-US')} bills this term</a> <a class="more" href="${base(st)}/votes">All ${g.votes.length.toLocaleString('en-US')} roll calls</a></p></section>`;
 }
 
-module.exports = { bills, bill, votes, vote, record, hubSection };
+module.exports = { bills, bill, votes, vote, record, hubSection, tracker };

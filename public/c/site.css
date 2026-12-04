@@ -1011,3 +1011,7 @@ ul.names.cols3{columns:3 260px;column-gap:28px}ul.names.cols3 li{break-inside:av
 .st-find{display:flex;gap:8px;margin:8px 0 16px;max-width:560px}.st-find input{flex:1;min-width:0}
 .st-acts td:first-child{white-space:nowrap}.st-acts td:nth-child(2){white-space:nowrap;color:var(--muted)}
 .rolls .rr-meta .vc{margin-right:6px}
+
+.st-el td{vertical-align:top}.st-el td small{color:var(--muted)}.st-el td:first-child{white-space:nowrap}
+.st-fin{list-style:none;margin:12px 0 20px;padding:0;display:flex;flex-wrap:wrap;gap:6px 28px;color:var(--bronze)}.st-fin b{font-variant-numeric:tabular-nums;color:var(--ink)}.st-polls td small{color:var(--muted)}
+.st-how-dl{display:grid;grid-template-columns:minmax(160px,240px) minmax(0,1fr);gap:10px 24px;margin:16px 0}.st-how-dl dt{font-weight:600;color:var(--ink)}.st-how-dl dd{margin:0;color:var(--bronze)}@media (max-width:620px){.st-how-dl{grid-template-columns:1fr;gap:2px}.st-how-dl dd{margin-bottom:10px}}

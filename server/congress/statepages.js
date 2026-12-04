@@ -9,6 +9,10 @@ const { esc, date, ord, PARTY, layout, SITE, personLink } = H;
 const { S, memberTitle, chamberName } = ST;
 
 const base = st => `/state/${st.toLowerCase()}`;
+// official portraits (tools/state/portraits.js), listed once at startup
+const PT_DIR = require('path').join(__dirname, '../../public/portraits/state/s');
+const PTS = new Set((require('fs').existsSync(PT_DIR) ? require('fs').readdirSync(PT_DIR) : []).map(f => f.replace(/\.webp$/, '')));
+const spt = (p, size = 's', cls = '') => PTS.has(p.id) ? `<img class="pt ${cls}" src="/portraits/state/${size}/${p.id}.webp" alt="${esc(p.name)}" width="${size === 's' ? 120 : 360}" height="${size === 's' ? 147 : 440}" loading="lazy">` : '';
 // the State section's second nav row: all states, then the current state's own sections (only those it has)
 function sub(st, on) {
   const links = [['/states', 'All States', on === 'all'], ['/find', 'Your Legislators', false]];
@@ -18,10 +22,12 @@ function sub(st, on) {
   if (g && g.exec.length) links.push([b + '#officials', st === 'DC' ? 'Elected Officials' : 'Statewide Officials', false]);
   if (g && g.leg.length) links.push([b + '#legislature', st === 'DC' ? 'Council' : 'Legislature', false]);
   const n = SB.counts(st);
-  if (n.bills) links.push([b + '/bills', 'Bills', on === 'bills']);
+  if (n.bills) links.push([b + '/bills', 'Bills', on === 'bills'], [b + '/tracker', 'Bill Tracker', on === 'tracker']);
   if (n.votes) links.push([b + '/votes', 'Votes', on === 'votes']);
+  if (require('./stateelections').has(st)) links.push([b + '/elections', 'Elections', on === 'elections']);
   if (g && g.committees.length) links.push([b + '/committees', 'Committees', on === 'committees']);
   if ((D.states[st] || []).length) links.push([b + '#congress', 'In Congress', false]);
+  if (require('./statehow').has(st)) links.push([b + '/how-it-works', 'How It Works', on === 'how']);
   return links;
 }
 const shref = p => `${base(p.state)}/${p.slug}`;
@@ -31,7 +37,7 @@ const distLabel = p => !p.district ? '' : /^\d+[A-Z]?$/.test(p.district) ? `Dist
 const seatOf = p => p.kind === 'exec' ? `${D.STATES[p.state]}` : `${chamberName(p.state, p.role)}${p.district ? ', ' + distLabel(p) : ''}`;
 
 function stateLink(p, extra = '') {
-  return `<a class="who" href="${shref(p)}"><span><b>${esc(memberTitle(p))} ${esc(p.name)}</b><small>${schip(p)} ${esc(seatOf(p))}${extra}</small></span></a>`;
+  return `<a class="who" href="${shref(p)}">${spt(p)}<span><b>${esc(memberTitle(p))} ${esc(p.name)}</b><small>${schip(p)} ${esc(seatOf(p))}${extra}</small></span></a>`;
 }
 
 // ---- seat chart for a state chamber, seats ordered by party then district ----
@@ -140,7 +146,8 @@ function person(st, slug, recordHtml = '') {
   if (cong.length) rail.push(`<section><h2><a href="${base(st)}#congress">${esc(D.STATES[st])} in Congress</a></h2><ul class="plain ppl">${cong.map(q => `<li>${personLink(q)}</li>`).join('')}</ul></section>`);
 
   const body = `<article class="profile">
-<header class="ph"><div class="wrap ph-in st-ph">
+<header class="ph"><div class="wrap ph-in${PTS.has(p.id) ? '' : ' st-ph'}">
+  ${spt(p, 'w', 'ph-pt')}
   <div class="ph-txt">
     <p class="ph-role">${schip(p)} ${esc(partyWord(p))}</p>
     <h1>${esc(p.name)}</h1>
@@ -205,7 +212,7 @@ function states() {
 // ---------------- find: state legislators for a ZIP or address ----------------
 function findSection(r, x) {
   if (!x) return '';
-  const card = (p, share) => `<article class="rep"><div class="rep-b">
+  const card = (p, share) => `<article class="rep">${spt(p, 'w', 'rep-pt')}<div class="rep-b">
     <p class="rep-r">${schip(p)} ${esc(memberTitle(p))}</p>
     <h3><a href="${shref(p)}">${esc(p.name)}</a></h3>
     <p class="rep-s">${esc(partyWord(p))}, ${esc(chamberName(p.state, p.role))}${p.district ? ', ' + esc(distLabel(p)) : ''}</p>
@@ -236,7 +243,10 @@ function searchState(q, limit) {
 
 function sitemapPaths() {
   const out = ['/states'];
-  for (const [st, g] of Object.entries(S.byState)) { out.push(...g.leg.map(shref), ...g.exec.map(shref)); if (g.committees.length) out.push(`${base(st)}/committees`, ...Object.values(S.committees).filter(c => c.state === st).map(c => `${base(st)}/committee/${c.id}`)); }
+  for (const [st, g] of Object.entries(S.byState)) { out.push(...g.leg.map(shref), ...g.exec.map(shref));
+    if (SB.counts(st).bills) out.push(`${base(st)}/bills`, `${base(st)}/tracker`);
+    if (require('./stateelections').has(st)) out.push(`${base(st)}/elections`);
+    if (require('./statehow').has(st)) out.push(`${base(st)}/how-it-works`); if (g.committees.length) out.push(`${base(st)}/committees`, ...Object.values(S.committees).filter(c => c.state === st).map(c => `${base(st)}/committee/${c.id}`)); }
   return out;
 }
 
