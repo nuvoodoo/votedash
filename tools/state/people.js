@@ -67,6 +67,8 @@ const loose = (a, b) => { const x = nameKey(a).split('-'), y = nameKey(b).split(
 for (const r of rows) {
   // only holders confirmed on an official source; 2026 winners only when the result was confirmed
   if (!r.name || !r.state || r.verified !== true) continue;
+  // "Keith Regan (acting)": the person is Keith Regan, the office is held in an acting capacity
+  if (/\s*\(acting\)$/i.test(r.name)) { r.name = r.name.replace(/\s*\(acting\)$/i, ''); r.office += ' (acting)'; }
   if (r.elect && r.elect_verified !== true) delete r.elect;
   const ST = r.state.toUpperCase();
   let p = people.find(q => q.state === ST && q.kind === 'exec' && (nameKey(q.name) === nameKey(r.name) || loose(q.name, r.name)));
@@ -92,6 +94,8 @@ for (const r of rows) {
   const role = OS_ROLE(r.office); if (!role) continue;
   for (let i = people.length - 1; i >= 0; i--) { const q = people[i]; if (q.state === r.state.toUpperCase() && q.kind === 'exec' && q.role === role && !q.curated) people.splice(i, 1); }
 }
+// executives are shown only when the office was verified against a source quote; an Open States-only listing is dropped
+for (let i = people.length - 1; i >= 0; i--) if (people[i].kind === 'exec' && !people[i].curated) people.splice(i, 1);
 // title every term of a curated office the way the state does
 for (const p of people) if (p.office) for (const t of p.terms) if (t.type === p.role) t.office = p.office;
 

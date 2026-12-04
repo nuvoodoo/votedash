@@ -16,6 +16,7 @@ const SBP = require('./congress/statebillpages');
 const SE = require('./congress/stateelections');
 const SPO = require('./congress/statepolls');
 const SH = require('./congress/statehow');
+const SF = require('./congress/statefinance');
 const AUTH = require('./auth');
 
 const PORT = process.env.PORT || 8080;
@@ -116,7 +117,7 @@ const server = http.createServer((req, res) => {
     if (p === '/states') return html(req, res, SP.states());
     if ((m = p.match(/^\/state\/([a-z]{2})(?:\/(committees|committee\/[\w-]+|bills|votes|tracker|elections|bill\/[^/]+\/[a-z0-9-]+|vote\/[0-9a-f-]{36}|[a-z0-9-]+))?\/?$/))) {
       const st = m[1].toUpperCase(), rest = m[2] || '';
-      const b = !rest ? SP.hub(st, P.delegation(st), SBP.hubSection(st) + SPO.hubSection(st)) : rest === 'committees' ? SP.committeeList(st) : rest.startsWith('committee/') ? SP.committee(st, rest.slice(10)) : rest === 'bills' ? SBP.bills(st, url.searchParams) : rest === 'votes' ? SBP.votes(st, url.searchParams) : rest === 'tracker' ? SBP.tracker(st, url.searchParams) : rest === 'how-it-works' ? SH.page(st) : rest === 'elections' ? SE.page(st, url.searchParams) : rest.startsWith('bill/') ? SBP.bill(st, ...rest.slice(5).split('/').map(decodeURIComponent)) : rest.startsWith('vote/') ? SBP.vote(st, rest.slice(5)) : SP.person(st, rest, SBP.record(STD.S.bySlug.get(st + '/' + rest)) + SE.record(STD.S.bySlug.get(st + '/' + rest)) + SPO.record(STD.S.bySlug.get(st + '/' + rest)));
+      const b = !rest ? SP.hub(st, P.delegation(st), SBP.hubSection(st) + SF.hubSection(st) + SPO.hubSection(st)) : rest === 'committees' ? SP.committeeList(st) : rest.startsWith('committee/') ? SP.committee(st, rest.slice(10)) : rest === 'bills' ? SBP.bills(st, url.searchParams) : rest === 'votes' ? SBP.votes(st, url.searchParams) : rest === 'tracker' ? SBP.tracker(st, url.searchParams) : rest === 'how-it-works' ? SH.page(st) : rest === 'elections' ? SE.page(st, url.searchParams) : rest.startsWith('bill/') ? SBP.bill(st, ...rest.slice(5).split('/').map(decodeURIComponent)) : rest.startsWith('vote/') ? SBP.vote(st, rest.slice(5)) : SP.person(st, rest, SBP.record(STD.S.bySlug.get(st + '/' + rest)) + SE.record(STD.S.bySlug.get(st + '/' + rest)) + SF.record(STD.S.bySlug.get(st + '/' + rest)) + SPO.record(STD.S.bySlug.get(st + '/' + rest)));
       return b ? html(req, res, b) : html(req, res, P.notFound(), 404);
     }
     if ((m = p.match(/^\/vote\/([HS]\d+|HQ\d{4}-\d+)$/))) { const rc = D.rcByK.get(m[1]); return rc ? html(req, res, P.vote(rc)) : html(req, res, P.notFound(), 404); }

@@ -49,7 +49,7 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
   fs.rmSync(NEXT, { recursive: true, force: true });
   fs.cpSync(LIVE, NEXT, { recursive: true });
   // hand-curated or slow-to-build files always come from the deployed code
-  for (const f of ['record.json', 'leadership.json', 'lobbying.json', 'zips.json', 'approval.json', 'polls.json', 'postmortem.json', 'pm-races.json', 'state-elections.json', 'state-polls.json', 'state-how.json']) if (fs.existsSync(path.join(BUNDLED, f))) fs.copyFileSync(path.join(BUNDLED, f), path.join(NEXT, f));
+  for (const f of ['record.json', 'leadership.json', 'lobbying.json', 'zips.json', 'approval.json', 'polls.json', 'postmortem.json', 'pm-races.json', 'state-elections.json', 'state-finance.json', 'state-polls.json', 'state-how.json']) if (fs.existsSync(path.join(BUNDLED, f))) fs.copyFileSync(path.join(BUNDLED, f), path.join(NEXT, f));
 
   log('downloading');
   const gh = 'https://unitedstates.github.io/congress-legislators/';
@@ -88,8 +88,9 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
   run('industries.js');
   run('../state/people.js');
   run('../state/zips.js');
-  // state election results: past years ship with the code; 2026 fills in as MEDSL publishes each state
-  try { run('../state/elections.js', ['--only=2026']); } catch (e) { log('state elections step failed, keeping shipped results:', e.message); steps.push(['state elections', 'kept previous']); }
+  // state election results: the verified per-state certified files ship with the code; re-match them to tonight's officeholders
+  try { run('../state/certified/run.js'); } catch (e) { log('state elections step failed, keeping shipped results:', e.message); steps.push(['state elections', 'kept previous']); }
+  try { run('../state/money/run.js'); } catch (e) { log('state money step failed, keeping shipped file:', e.message); steps.push(['state money', 'kept previous']); }
   try { run('../state/polls.js'); } catch (e) { log('state polls step failed, keeping shipped polls:', e.message); steps.push(['state polls', 'kept previous']); }
   // state bills and roll calls: Open States' monthly dump, read in two halves to fit in memory; skipped when unchanged
   for (const part of ['1/2', '2/2']) { try { run('../state/bills.js', ['--part=' + part]); } catch (e) { log('state bills step failed, keeping current files:', e.message); steps.push(['state bills ' + part, 'kept previous']); } }

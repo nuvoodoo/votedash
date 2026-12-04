@@ -38,7 +38,7 @@ function page(st) {
   const funnel = law.length ? [['Introduced', law.length], ...(bicam ? [['Passed a chamber', law.filter(b => b.status.step >= 2).length]] : []), [st === 'DC' ? 'Passed the Council' : 'Passed the legislature',law.filter(b => b.status.step >= 3).length], ...(bl.bills.some(b => b.status.k === 'law') ? [['Became law', law.filter(b => b.status.k === 'law').length]] : [])] : [];
   const chambers = (L.chambers || []).map(c => {
     const n = g.leg.filter(p => p.role === c.role || (c.role === 'legislature' && p.role === 'legislature')).length;
-    return `<tr><th scope="row">${esc(c.name)}</th><td class="n">${c.seats ? num(c.seats) : ''}</td><td>${esc(yrs(c.termYears))}</td><td>${esc(c.termLimit || 'None')}</td><td>${esc(c.leader || '')}</td><td class="n">${n ? `<a href="${base(st)}#${c.role}">${num(n)}</a>` : ''}</td></tr>`;
+    return `<tr><th scope="row">${esc(c.name)}</th><td class="n">${c.seats ? num(c.seats) : ''}</td><td>${esc(yrs(c.termYears))}</td><td>${esc(c.termLimit || '')}</td><td>${esc(c.leader || '')}</td><td class="n">${n ? `<a href="${base(st)}#${c.role}">${num(n)}</a>` : ''}</td></tr>`;
   }).join('');
   const elected = (X.elected || []).filter(Boolean);
   const facts = [
