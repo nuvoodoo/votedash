@@ -49,7 +49,7 @@ function stateRace(raw) {
   if ((m = /^COURT OF APPEALS, DIVISION (\d+), DISTRICT (\d+) - JUDGE POSITION (?:NO\. )?#?0*(\d+)$/.exec(U))) return { o: 'c', office: 'COURT OF APPEALS JUDGE', d: `DIVISION ${m[1]}, DISTRICT ${m[2]}, POSITION ${m[3]}` };
   if ((m = /^(.+?) SUPERIOR COURT - (?:JUDGE POSITION (?:NO\. )?#?0*(\d+)|JUDGE, DEPARTMENT (\d+)|SUPERIOR COURT JUDGE)$/.exec(U)))
     return { o: 'c', office: 'SUPERIOR COURT JUDGE', jur: title(m[1].replace(/ COUNTY$/, '')), d: m[2] ? 'POSITION ' + m[2] : m[3] ? 'DEPARTMENT ' + m[3] : null };
-  if (/^(INITIATIVE|REFERENDUM|ADVISORY VOTE|SENATE JOINT|HOUSE JOINT|ENGROSSED (SENATE|HOUSE) JOINT|PROPOSED AMENDMENT)/.test(U)) return { o: 'b', office: 'STATE BALLOT MEASURE', d: s };
+  if (/^(INITIATIVE|REFERENDUM|ADVISORY VOTE|SENATE JOINT|HOUSE JOINT|ENGROSSED (SENATE|HOUSE) JOINT|PROPOSED AMENDMENT)/.test(U) && !/\b(COUNTY|CITY|TOWN) CHARTER\b/.test(U)) return { o: 'b', office: 'STATE BALLOT MEASURE', d: s };
   return null;
 }
 // a county-run contest: o and office from the race name and its choices
@@ -97,9 +97,18 @@ const SP = [
 ];
 const spUsed = new Set();
 const isSP = (y, r) => { const i = SP.findIndex(([sy, o, office, d, jur]) => sy === y && o === r.o && office === r.office && (d || null) === (r.d || null) && (!jur || jur === r.jur)); if (i >= 0) spUsed.add(i); return i >= 0; };
+// a county-run contest: unexpired / short term when its printed name says so, or (single-county superior court seats the
+// county reports itself, 2026) when the SP list flags that county's position
+const spLocal = (y, kind, cls, race) => {
+  if (kind === 'special' && cls.o !== 'b') return true;
+  const m = /superior court.*?position\s*#?0*(\d+)/i.exec(race);
+  const listed = !!m && cls.o === 'c' && isSP(y, { o: 'c', office: 'SUPERIOR COURT JUDGE', d: 'POSITION ' + m[1], jur: cls.jur });
+  return listed || /unexpired|short\s*(&|and)\s*full|short term|partial term/i.test(race);
+};
 
-// recounts: amended canvass figures read from the scans
-X
+// recounts: amended canvass figures read from the scans, keyed by election date + contest classification
+const ckey = cls => [cls.o, cls.office, cls.d || '', cls.jur || ''].join('|');
+const AMEND = new Map();
 {
   const rows = csv(rawText(path.join(RAW, ST, 'transcribed', 'amended_canvasses.csv'))).filter(r => r.length > 5);
   const h = rows[0];
@@ -142,10 +151,15 @@ for (const D of DATES) {
     if (!o) { const cls = stateRace(race); if (!cls) throw new Error(`${D} unclassified state race ${race}`); off.set(k, o = { race: sp1(race), cls, jcat, cand: new Map(), w: 0 }); }
     if (WRITE.test(cand)) o.w += num(v); else if (!NONCAND.test(cand)) o.cand.set(sp1(cand.replace(NAMEDWRITE, '')), { v: num(v), p: party(p) });
   }
-  const ours = new Map(), local = new Map();
+  const ours = new Map(), local = new Map(), seen = new Set(), dup = new Map();
   for (const r of parse(get(ST, sC.url)).slice(1)) {
     const [county, race, cand, p, v, , jcat] = r;
     if (NONCAND.test(cand)) continue;
+    // the 2024 primary Thurston export repeats each row of its state-level contests twice, identically; a row repeated
+    // verbatim is one listing, not two sets of votes (disclosed in a note below)
+    const rk = r.join('\u0001');
+    if (seen.has(rk)) { const d = dup.get(sp1(county)) || { n: 0, st: false }; d.n++; d.st = d.st || off.has(N(race)); dup.set(sp1(county), d); continue; }
+    seen.add(rk);
     const k = N(race), o = off.get(k);
     if (o) {
       if (AMEND.has(D + '|' + ckey(o.cls)) || (D === '20240806' && o.cls.office === 'COMMISSIONER OF PUBLIC LANDS')) continue;   // recounted: see below
@@ -159,9 +173,11 @@ for (const D of DATES) {
       local.get(lk).rows.push([cand, p, v]);
     }
   }
+  for (const [c, d] of dup) notes.push({ y, text: `The SoS ${el} results export for ${c} County (AllCounties.csv, and the county's own export) lists ${d.n} result rows twice, word for word and figure for figure. Each repeated row is counted once${d.st ? '; the SoS state-level totals (AllState.csv) match the figures counted once' : ''}.` });
   for (const L of local.values()) {
     const cls = { ...localRace(L.race, L.county, L.rows.map(r => r[0]), L.jcat), jur: L.county };
-    for (const [cand, p, v] of L.rows) { const wi = WRITE.test(cand); put(y, el, 'official', cls, kind === 'special' && cls.o !== 'b', primaryOf(kind, cls), sp1(cand.replace(NAMEDWRITE, '')), wi ? '' : party(p), v, wi, sC); }
+    const spl = spLocal(y, kind, cls, L.race);
+    for (const [cand, p, v] of L.rows) { const wi = WRITE.test(cand); put(y, el, 'official', cls, spl, primaryOf(kind, cls), sp1(cand.replace(NAMEDWRITE, '')), wi ? '' : party(p), v, wi, sC); }
   }
   for (const [k, o] of off) {
     if (AMEND.has(D + '|' + ckey(o.cls)) || (D === '20240806' && o.cls.office === 'COMMISSIONER OF PUBLIC LANDS')) continue;
@@ -173,8 +189,9 @@ for (const D of DATES) {
   // recounted contests (amended canvasses), imported from the transcription of the scan; write-ins (which the amended
   // canvasses do not list) stay as the exports give them
   for (const [k, o] of off) {
-    const A = AMEND.get(D + '|' + k); if (!A) continue;
-    amendUsed.add(D + '|' + k);
+    if (D === '20240806' && o.cls.office === 'COMMISSIONER OF PUBLIC LANDS') continue;   // recount2024 below
+    const A = AMEND.get(D + '|' + ckey(o.cls)); if (!A) continue;
+    amendUsed.add(D + '|' + ckey(o.cls));
     const sA = src(y, { label: `Washington SoS, ${A.doc} (signed ${A.signed}; scanned, read and transcribed)`, url: A.url });
     for (const [n, p, v] of A.cand) {
       const wi = WRITE.test(n);
@@ -242,9 +259,13 @@ for (const D of ['20260210', '20260428', '20260804', '20261103']) {
     const o = off.get(sp1(office)); if (!o) throw new Error(`${D} county row for ${office} not in summary`);
     o.counties.add(cty(county)); if (!NONCAND.test(cand)) o.rows.push([cty(county), sp1(cand), p, v]);
   }
+  // the two workbooks can spell a state-level race differently (Aug 2026: "State Representative Pos. 1 - Legislative
+  // District 18" in All Results, "Legislative District 18 - State Representative Pos. 1" per county), so state-level
+  // contests are matched on their classification
+  const ckRace = race => { const c = stateRace(race); return c ? ckey(c) : sp1(race); };
   const covered = new Set();
   for (const o of off.values()) {
-    for (const c of o.counties) covered.add(c + '|' + o.race);
+    for (const c of o.counties) covered.add(c + '|' + ckRace(o.race));
     let cls = stateRace(o.race);
     // not a state office or measure: a multi-county local contest, which the SoS totals across its counties
     if (!cls) cls = { ...localRace(o.race, null, [...o.cand.keys()], ''), jur: [...o.counties].sort().join(', ') };
@@ -274,7 +295,7 @@ for (const D of ['20260210', '20260428', '20260804', '20261103']) {
   for (const r of rows.slice(1)) {
     const [county, office, id, cand, , p, v] = r; if (!sp1(office)) continue;
     const c = cty(county), race = sp1(office);
-    if (covered.has(c + '|' + race)) continue;
+    if (covered.has(c + '|' + ckRace(race))) continue;
     const lk = c + '|' + race + '|' + id;
     if (!local.has(lk)) { local.set(lk, { county: c, race, id, rows: [] }); const ik = c + '|' + race; ids.set(ik, (ids.get(ik) || 0) + 1); }
     if (!NONCAND.test(cand)) local.get(lk).rows.push([sp1(cand), p, v]);
@@ -283,7 +304,17 @@ for (const D of ['20260210', '20260428', '20260804', '20261103']) {
     if (stateRace(L.race)) throw new Error(`${D} ${L.county}: state-level contest ${L.race} missing from All Results`);
     const cls = { ...localRace(L.race, L.county, L.rows.map(r => r[0]), ''), jur: L.county };
     if (ids.get(L.county + '|' + L.race) > 1) cls.d = (cls.d ? cls.d + ' ' : '') + `(contest ${L.id})`;   // two contests, same printed name, same county
-    for (const [cand, p, v] of L.rows) { const wi = WRITE.test(cand); put(y, el, status, cls, kind === 'special' && cls.o !== 'b', primaryOf(kind, cls), cand, wi ? '' : party(p), v, wi, sCo); }
+    const spl = spLocal(y, kind, cls, L.race);
+    for (const [cand, p, v] of L.rows) { const wi = WRITE.test(cand); put(y, el, status, cls, spl, primaryOf(kind, cls), cand, wi ? '' : party(p), v, wi, sCo); }
+  }
+  // contests the All Results summary lists with no county rows and that no county workbook row carries (e.g. Aug 2026
+  // zero-vote levies): ship the SoS summary figures as printed
+  const countyRaces = new Set(rows.slice(1).map(r => sp1(r[1])));
+  for (const o of off.values()) {
+    if (o.rows.length || countyRaces.has(o.race)) continue;
+    const cls = { ...o.cls, jur: o.cls.jur || null };
+    for (const [n, e] of o.cand) put(y, el, status, cls, isSP(y, cls), primaryOf(kind, cls), n, e.p, e.v, false, sA);
+    if (o.w) put(y, el, status, cls, isSP(y, cls), primaryOf(kind, cls), 'Write-in', '', o.w, true, sA);
   }
 }
 

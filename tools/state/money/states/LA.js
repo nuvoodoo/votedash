@@ -286,7 +286,8 @@ async function main() {
         d = decide(e); cyc = 'Annual ' + r.to.slice(0, 4); r.officeFrom = e.el;
       }
       if (d.cls === 'local') continue;
-      if (d.cls === 'ambiguous') { ambiguous.push(`${F.name} (${F.id}) LA-${r.n}: office as filed "${d.filed}" does not say which court`); continue; }
+      // a judicial office whose filed text does not say which court ships with the office as filed
+      if (d.cls === 'ambiguous') d = { cls: 'state', office: d.filed || null, chamber: null, seat: null, filed: d.filed };
       scope.push({ F, r, cyc, d });
     }
   }
@@ -330,23 +331,25 @@ async function main() {
       ok++; raised += S.l8; spent += S.l13; contrib += S.l4; cash = S.l18;
       const it = items.get('LA-' + r.n) || { con: [], exp: [], loan: [] };
       const sum = (a, f) => a.filter(f).reduce((t, x) => t + cents(x.ContributionAmt || x.ExpenditureAmt || x.LoanAmt), 0);
-      checks.push({ who, what: `${tag}: line 4 total contributions = lines 1+2+3`, ours: usd(S.l1 + S.l2 + S.l3), official: usd(S.l4) });
-      checks.push({ who, what: `${tag}: line 8 total receipts = lines 4+5+6+7`, ours: usd(S.l4 + S.l5 + S.l6 + S.l7), official: usd(S.l8) });
-      checks.push({ who, what: `${tag}: line 13 total disbursements = lines 9+10+11+12`, ours: usd(S.l9 + S.l10 + S.l11 + S.l12), official: usd(S.l13) });
-      checks.push({ who, what: `${tag}: funds at close = beginning + receipts - disbursements - in-kind (line 18)`, ours: usd(S.l14 + S.l15 - S.l16 - S.l17), official: usd(S.l18) });
-      checks.push({ who, what: `${tag}: itemized Schedule A-1 contributions = line 1`, ours: usd(sum(it.con, x => x.ContributionType === 'CONTRIB')), official: usd(S.l1) });
-      checks.push({ who, what: `${tag}: itemized Schedule A-2 in-kind = line 2`, ours: usd(sum(it.con, x => x.ContributionType === 'IN-KIND')), official: usd(S.l2) });
-      checks.push({ who, what: `${tag}: itemized Schedule A-3 other receipts = line 5`, ours: usd(sum(it.con, x => x.ContributionType === 'OTHER')), official: usd(S.l5) });
-      checks.push({ who, what: `${tag}: itemized Schedule E-1 expenditures = line 9`, ours: usd(sum(it.exp, x => x.Schedule === 'E-1')), official: usd(S.l9) });
-      checks.push({ who, what: `${tag}: itemized Schedule E-2 other disbursements = line 10`, ours: usd(sum(it.exp, x => x.Schedule === 'E-2')), official: usd(S.l10) });
+      const chk = (what, ours, official) => checks.push({ who, cycle: cyc, what: `${tag}: ${what}`, ours, official });
+      const T = v => String(v || '').trim();
+      chk('line 4 total contributions = lines 1+2+3', usd(S.l1 + S.l2 + S.l3), usd(S.l4));
+      chk('line 8 total receipts = lines 4+5+6+7', usd(S.l4 + S.l5 + S.l6 + S.l7), usd(S.l8));
+      chk('line 13 total disbursements = lines 9+10+11+12', usd(S.l9 + S.l10 + S.l11 + S.l12), usd(S.l13));
+      chk('funds at close = beginning + receipts - disbursements - in-kind (line 18)', usd(S.l14 + S.l15 - S.l16 - S.l17), usd(S.l18));
+      chk('itemized Schedule A-1 contributions = line 1', usd(sum(it.con, x => T(x.ContributionType) === 'CONTRIB')), usd(S.l1));
+      chk('itemized Schedule A-2 in-kind = line 2', usd(sum(it.con, x => T(x.ContributionType) === 'IN-KIND')), usd(S.l2));
+      chk('itemized Schedule A-3 other receipts = line 5', usd(sum(it.con, x => T(x.ContributionType) === 'OTHER')), usd(S.l5));
+      chk('itemized Schedule E-1 expenditures = line 9', usd(sum(it.exp, x => T(x.Schedule) === 'E-1')), usd(S.l9));
+      chk('itemized Schedule E-2 other disbursements = line 10', usd(sum(it.exp, x => T(x.Schedule) === 'E-2')), usd(S.l10));
     }
-    // every contributor (Schedules A-1 and A-2) and payee (E-1 and E-2) of the cycle's reports, as filed
+    // every contributor (Schedules A-1 and A-2, anonymous included) and every itemized payee (all E schedules) of the
+    // cycle's reports, as filed; a report whose summary page was not read still contributes its itemized rows
     const cm = new Map(), pm = new Map();
     for (const r of reps) {
-      if (r.S.err) continue;
       const it = items.get('LA-' + r.n) || { con: [], exp: [] };
       for (const x of it.con) {
-        if (x.ContributionType !== 'CONTRIB' && x.ContributionType !== 'IN-KIND') continue;
+        if (!['CONTRIB', 'IN-KIND', 'ANON'].includes(String(x.ContributionType).trim())) continue;
         const nm = ent(x.ContributorName); const place = [ent(x.ContributorCity), ent(x.ContributorrState || x.ContributorState)].filter(Boolean).join(', ');
         const k = nm + '|' + place; const e = cm.get(k) || [nm, 0, 0, place, '']; e[1] += cents(x.ContributionAmt); e[2]++; cm.set(k, e);
       }
@@ -372,10 +375,10 @@ async function main() {
     for (let i = 1; i < reps.length; i++) {
       const p = reps[i - 1], c = reps[i];
       if (nextDay(p.to) !== c.from) continue;
-      checks.push({ who: link.get(fid) || list[0].F.name, what: `${c.cyc} LA-${c.n} beginning funds (line 14) = LA-${p.n} funds at close (line 18)`, ours: usd(p.S.l18), official: usd(c.S.l14) });
+      checks.push({ who: link.get(fid) || list[0].F.name, cycle: c.cyc, what: `${c.cyc} LA-${c.n} beginning funds (line 14) = LA-${p.n} funds at close (line 18)`, ours: usd(p.S.l18), official: usd(c.S.l14) });
     }
   }
-  for (const a of ambiguous) notes.push('Not included, office level not determinable: ' + a);
+  for (const a of ambiguous) notes.push('Not included (no state-office candidacy on file for that election): ' + a);
   for (const n of notes.slice(0, 20)) console.log('note:', n);
   console.log(notes.length, 'notes');
   L.write(ST, {

@@ -116,7 +116,7 @@ function summary(f) {
 }
 
 // the DR-2 "Committee Type" labels that are candidate committees for state office
-const STATE_OFFICE = /^(State House|State Senate|Governor|Lieutenant Governor|Secretary of State|Attorney General|Secretary of Agriculture|Treasurer of State|Auditor of State|Governor\/Lt\. Governor|State Treasurer|State Auditor)$/i;
+const STATE_OFFICE = /^(State House|State Senate|Governor|Lieutenant Governor|Lt\.? Governor|Secretary of State|Attorney General|Secretary of Agriculture|Treasurer of State|Auditor of State|Governor\/Lt\. Governor|State Treasurer|State Auditor)$/i;
 
 const OFFICE = { lower: '2', upper: '1', Governor: '3', 'Lieutenant Governor': '9', 'Secretary of State': '4', 'Attorney General': '5', 'Secretary of Agriculture': '6', 'Treasurer of State': '7', 'Auditor of State': '8' };
 const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -226,9 +226,30 @@ function main() {
       exp = post(`expenditures-${code}`, 'search/table', body('EXP')).map(c => ({ d: String(c.date).slice(0, 10), who: sp(c.secondaryName), place: [sp(c.secondaryCity), sp(c.secondaryState)].filter(Boolean).join(', '), amt: Math.round(c.amount * 100) }));
     } else notes.push(`${code}: committee not found in the Board's committee search — no itemized records`);
 
-    const cycles = [...new Set(reps.filter(x => x.y >= FIRST).map(x => cycleOf(x.y)))];
+    // itemized rows go to the two-year cycle of their own date (Iowa's periods follow the calendar year), so every row
+    // dated from 2015 on lands in exactly one record, also when the report list has no DR-2 covering its date
+    const cycOfDate = d => cycleOf(+d.slice(0, 4));
+    const rowCycles = [...(con || []), ...(exp || [])].filter(c => c.d >= `${FIRST}-01-01`).map(c => cycOfDate(c.d));
+    const cycles = [...new Set([...reps.filter(x => x.y >= FIRST).map(x => cycleOf(x.y)), ...rowCycles])].sort();
     for (const cyc of cycles) {
       const mine = reps.filter(x => x.y >= FIRST && cycleOf(x.y) === cyc);
+      const conC = con ? con.filter(c => c.d >= `${FIRST}-01-01` && cycOfDate(c.d) === cyc) : [], expC = exp ? exp.filter(c => c.d >= `${FIRST}-01-01` && cycOfDate(c.d) === cyc) : [];
+      const contributors = con ? tally(conC, r => [r.who.toUpperCase(), r.place.toUpperCase()].join('|')).map(e => [e[0], usd(e[1]), e[2], e[3] || null, null]) : null;
+      const top = con ? tally(conC, r => r.who.toUpperCase()).slice(0, 10).map(e => [e[0], usd(e[1])]) : null;
+      const payees = exp ? tally(expC, r => r.who.toUpperCase()).map(e => [e[0], usd(e[1]), e[2], null]) : null;
+      const dates = [...conC, ...expC].map(c => c.d).sort();
+      if (!mine.length) { // itemized records in the Board's database, no DR-2 for this cycle in the Board's report list
+        const lastRep = reps.filter(x => x.y >= FIRST).slice(-1)[0] || reps.slice(-1)[0];
+        notes.push(`${code} ${cyc}: ${conC.length} itemized contributions and ${expC.length} expenditures dated ${dates[0]}..${dates[dates.length - 1]} in the Board's database; the Board's report list has no DR-2 for this cycle`);
+        filers.push({
+          name: lastRep ? lastRep.s.cand || sp(lastRep.r.candidateName) || null : null, office: lastRep ? lastRep.s.type : null, district: lastRep ? lastRep.s.district || null : null, party: lastRep ? lastRep.s.party || null : null,
+          committee: lastRep ? lastRep.s.committee || sp(lastRep.r.committeeName) : null, code, id: null, cycle: cyc, from: dates[0], to: dates[dates.length - 1],
+          raised: null, spent: null, cash: null, reports: 0, top, contributors, payees,
+          src: { url: 'https://webapp.iecdb.iowa.gov/publicReports/searchable-database', label: `IECDB searchable database, committee ${code}` },
+          _who: `#${code} ${cyc}`,
+        });
+        continue;
+      }
       const last0 = mine[mine.length - 1], first0 = mine[0];
       const prevAll = reps.slice(0, reps.indexOf(first0));
       const prev = prevAll[prevAll.length - 1];
@@ -256,15 +277,11 @@ function main() {
         }
         if (exp && x.start && x.end && x.sure) checks.push({ who, what: `${x.tag}: itemized expenditures ${x.start}..${x.end} = Sch B total`, ours: exp.filter(c => c.d >= x.start && c.d <= x.end).reduce((a, c) => a + c.amt, 0), official: s.B });
       }
-      // cycle window: after the prior cycle's last report through this cycle's last report
-      const lo = first0.start || (prev && prev.end ? addDays(prev.end, 1) : null);
-      const hi = last0.end;
-      const inWin = c => (!lo || c.d >= lo) && (!hi || c.d <= hi);
-      const conC = con ? con.filter(inWin) : [], expC = exp ? exp.filter(inWin) : [];
-      const from = lo || (conC.length || expC.length ? [...conC, ...expC].map(c => c.d).sort()[0] : null);
-      const contributors = con ? tally(conC, r => [r.who.toUpperCase(), r.place.toUpperCase()].join('|')).map(e => [e[0], usd(e[1]), e[2], e[3] || null, null]) : null;
-      const top = con ? tally(conC, r => r.who.toUpperCase()).slice(0, 10).map(e => [e[0], usd(e[1])]) : null;
-      const payees = exp ? tally(expC, r => r.who.toUpperCase()).map(e => [e[0], usd(e[1]), e[2], null]) : null;
+      // record span: the cycle's reporting periods (after the prior cycle's last report through this cycle's last report),
+      // widened to the dates of the cycle's itemized rows
+      const lo0 = first0.start || (prev && prev.end ? addDays(prev.end, 1) : null), hi0 = last0.end;
+      const from = [lo0, dates[0]].filter(Boolean).sort()[0] || null;
+      const hi = [hi0, dates[dates.length - 1]].filter(Boolean).sort().slice(-1)[0] || null;
       const ok = !unread.length;
       filers.push({
         name: ls.cand || sp(last0.r.candidateName) || null, office: ls.type, district: ls.district || null, party: ls.party || null,
@@ -284,7 +301,7 @@ function main() {
   console.log(codes.length, 'committees;', filers.length, 'records;', filers.filter(f => f.id).length, 'linked;', new Set(filers.filter(f => f.id).map(f => f.id)).size, 'officeholders;', noPeriod, 'reports without a determinable period');
   notes.unshift('Iowa defines reporting periods, not a multi-year election cycle: each record covers a two-year election cycle (odd + even year, e.g. 2025–26) made of the DR-2 reports whose period year falls in it.',
     'raised = Schedule A cash + Schedule E in-kind contributions as stated on each DR-2; spent = Schedule B expenditures as stated; cash = ending cash on the cycle\'s latest DR-2.',
-    'contributors and payees are summed from the Board\'s searchable database (itemized contributions incl. in-kind; itemized expenditures) dated within the cycle\'s reporting periods; the database carries no employer/occupation or expenditure purpose.');
+    'contributors and payees are summed from the Board\'s searchable database (itemized contributions incl. in-kind; itemized expenditures) dated within the two-year cycle (every itemized row dated from 2015 on is in one record); the database carries no employer/occupation or expenditure purpose.');
   for (const nn of notes.slice(0, 40)) console.log('  note:', nn);
   write(ST, {
     authority: 'Iowa Ethics and Campaign Disclosure Board',

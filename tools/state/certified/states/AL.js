@@ -77,7 +77,7 @@ function classify(t, choices, county) {
 // on the ballot and in the precinct files, is headed "Gray II (R)" beside Jeremy Gray (D)
 const ALIAS = { '2018|Gray II': 'holden' };
 const sur = s => { const w = clean(s).replace(/"[^"]*"/g, ' ').replace(/\/.*$/, '').replace(/,?\s+(Jr|Sr|II|III|IV)\.?$/i, '').split(' '); return w[w.length - 1].toLowerCase().replace(/[^a-z]/g, ''); };
-const keyOf = (y, k) => [y, k.o, k.office, k.d, k.jur || ''].join('|');
+const keyOf = (y, k) => [y, k.el || `${y} General Election`, k.primary || '', k.runoff ? 'R' : '', k.o, k.office, k.d, k.jur || ''].join('|');
 const nums = s => (String(s || '').match(/\d+/g) || []).map(Number);
 const labelOf = c => `${c.y} ${c.office}${c.d ? ' ' + c.d : ''}${c.jur ? ' (' + c.jur + ')' : ''}`;
 
@@ -330,6 +330,210 @@ function scanChecks(yr, cfg, src) {
   const f = m => [...m].map(([k, v]) => `${k} ${Number(v).toLocaleString('en-US')}`).join(', ');
   sources[yr].push(...docs.map(d => ({ label: `${d.replace(/\.pdf$/, '')} (county recount, State Senator, District 10)`, url: SOS + 'election-2026/' + d })));
   override.set(keyOf(c.y, c), { y: c.y, diff, label, text: `${label}: the State Canvassing Board left this contest out of its certification (${cfg.label}) because of an automatic recount; its canvass page prints ${f(canv)}. The Cherokee, DeKalb and Etowah county recounts of Nov 25, ${yr} (${docs.join(', ')}) give ${f(rec)}. The recount figures are shown.` });
+}
+// ================= primaries, primary runoffs and the special elections with precinct files =================
+// The SoS publishes the same county precinct-level files (contest title, party, candidate, one column per precinct) for each
+// statewide primary and primary runoff, the Dec 12, 2017 U.S. Senate special general and the 2020 House District 49 special
+// primary. Party REP/DEM = that party's primary; a blank party = a nonpartisan question or local election held the same day.
+// Checks: Alabama's parties canvass and certify their primaries. Where a party's certification is published as a spreadsheet,
+// each of its contests is matched to ours by the candidates' surnames (only where exactly one of our contests has that set of
+// candidates) and every candidate's total checked; where the party's certified figure differs from the county files, the
+// party's certified figure ships and a note quotes both.
+const PARTY = { REP: 'Republican', DEM: 'Democratic' };
+const ED = 'election-data/';
+const PRI = [
+  { y: 2016, el: '2016 Primary Election', date: 'March 1, 2016', zip: ED + '2017-06/2016-Primary-PrecinctLevel.zip',
+    cert: [['Republican', 'election-data/2016/primaryResultsCertified-Republican-Spreadsheet-2016-03-11%20(1).xlsx', 'Alabama Republican Party, Certification of Results, 2016 Primary Election (spreadsheet, 3/11/2016)']] },
+  { y: 2017, el: '2017 Special General Election', date: 'December 12, 2017', sp: true, general: true, zip: ED + '2018-03/2017-Special-General-PrecinctLevel.zip' },
+  { y: 2018, el: '2018 Primary Election', date: 'June 5, 2018', zip: ED + '2018-07/2018-Official-Primary-Precinct-Results_1.zip',
+    cert: [['Republican', 'election-2018/2018%20Republican%20Primary%20Results.xlsx', 'Alabama Republican Party, 2018 Primary Election Results (spreadsheet)']] },
+  { y: 2020, el: '2020 Primary Election', date: 'March 3, 2020', zip: ED + '2020-06/2020%20Primary%20Precinct%20Results.zip',
+    cert: [['Republican', 'election-2020/Republican%20Party-Official_2020_Primary_Election_Results.xlsx', 'Alabama Republican Party, Official 2020 Primary Election Results (spreadsheet)'], ['Democratic', 'election-2020/Democratic_Party-Official_2020_Primary_Election_Results.xlsx', 'Alabama Democratic Party, Official 2020 Primary Election Results (spreadsheet)']] },
+  { y: 2020, el: '2020 Primary Runoff Election', date: 'July 14, 2020', runoff: true, zip: ED + '2020-08/2020%20Primary%20Runoff%20Precinct%20Results.zip',
+    cert: [['Republican', 'election-2020/Copy%20of%20July%202020%20Primary%20Run-off%20Official%20Results.xlsx', 'Alabama Republican Party, July 2020 Primary Runoff Official Results (spreadsheet)'], ['Democratic', 'election-2020/Copy%20of%202020%20Democratic%20Runoff.xlsx', 'Alabama Democratic Party, 2020 Democratic Primary Runoff Results (spreadsheet)']] },
+  { y: 2020, el: '2020 House District 49 Special Primary Election', date: 'August 2020', sp: true, zip: ED + '2020-08/2020%20HD49%20Primary%20Precinct%20Results.zip' },
+  { y: 2022, el: '2022 Primary Election', date: 'May 24, 2022', zip: ED + '2022-06/2022%20Primary%20Precinct%20Results.zip',
+    cert: [['Republican', 'election-2022/AL%20Republican%20Party%202022%20Primary%20Results%20Official.xlsx', 'Alabama Republican Party, 2022 Primary Results Official (spreadsheet)'], ['Democratic', 'election-2022/AL%20Democratic%20Party%202022%20Primary%20Results.xlsx', 'Alabama Democratic Party, 2022 Primary Results (spreadsheet)']] },
+  { y: 2022, el: '2022 Primary Runoff Election', date: 'June 21, 2022', runoff: true, zip: ED + '2022-07/2022%20Primary%20Runoff%20Precinct%20Results.zip',
+    cert: [['Republican', 'election-2022/AL%20Republican%20Party%202022%20Runoff%20Results%20Official.xlsx', 'Alabama Republican Party, 2022 Runoff Results Official (spreadsheet)'], ['Democratic', 'election-2022/2022%20Democratic%20Runoff%20Results.xlsx', 'Alabama Democratic Party, 2022 Democratic Runoff Results (spreadsheet)']] },
+  { y: 2024, el: '2024 Primary Election', date: 'March 5, 2024', zip: ED + '2024-04/2024%20Primary%20Precinct%20Results.ZIP',
+    cert: [['Republican', 'election-2024/RepublicanPartyOfficial-2024PrimaryResult-Amended.xlsx', 'Alabama Republican Party, Official 2024 Primary Results, Amended (spreadsheet)'], ['Democratic', 'election-2024/Democratic_Party-Official_2024_Primary_Election_Results.xlsx', 'Alabama Democratic Party, Official 2024 Primary Election Results (spreadsheet)']] },
+  { y: 2024, el: '2024 Primary Runoff Election', date: 'April 16, 2024', runoff: true, zip: ED + '2024-07/2024%20Primary%20Runoff%20Precinct%20Results.zip' },
+  { y: 2026, el: '2026 Primary Election', date: 'May 19, 2026', zip: ED + '2026-07/2026_Primary_Election.zip',
+    cert: [['Republican', '05-29-2026/GOP%20Results.xlsx', 'Alabama Republican Party, Certification of Results, 2026 Primary Election (spreadsheet, 6/2/2026)', 'https://www.sos.alabama.gov/sites/default/files/'], ['Democratic', 'election-2026/2026%20Democratic%20Primary%20Election%20Results.xlsx', 'Alabama Democratic Party, Certification of Results, 2026 Primary Election (spreadsheet, 6/2/2026)']] },
+  { y: 2026, el: '2026 Primary Runoff Election', date: 'June 16, 2026', runoff: true, zip: ED + '2026-07/2026_PRIMARY_RUNOFF_ELECTION.zip',
+    cert: [['Republican', ED + '2026-07/2026%20Alabama%20Republican%20Party%20Primary%20Runoff%20Precinct%20Results.zip', 'Alabama Republican Party, 2026 Primary Runoff Races by County (spreadsheet in the party\'s precinct results archive)', null, '2026 Primary Runoff Races by County.xlsx'], ['Democratic', 'election-2026/2026%20Democratic%20Primary%20Runoff%20Election%20Results.xlsx', 'Alabama Democratic Party, Certification of Results, 2026 Primary Runoff Election (spreadsheet, 7/1/2026)']] },
+];
+// contests whose title a county's file cut off before the district number: the district, from the party's certification
+// of results for that primary (keyed by election and the contest's candidates as they appear in the precinct files)
+const CUT = {};
+const xget = rel =>get(st, SOS + rel, 'extra/' + decodeURIComponent(rel.split('/').pop()));
+const normP = t => norm(t.replace(/\s*\((REP|DEM|IND)\)$/, '')
+  .replace(/^ASSOC(?:IATE)? JUSTICE OF (?:THE )?SUPREME COURT,? PL(?:ACE)?\.? (?:NO\.? ?)?(\d+)$/, 'ASSOCIATE JUSTICE OF THE SUPREME COURT, PLACE $1')
+  .replace(/^CHIEF JUSTICE OF SUPREME COURT$/, 'CHIEF JUSTICE OF THE SUPREME COURT')
+  .replace(/^(?:FOR )?COURT (?:OF )?(CIVIL|CRIMINAL) APPEALS JUDGE, PL(?:ACE)?\.? (?:NO\.? ?)?(\d+)$/, 'COURT OF $1 APPEALS JUDGE, PLACE $2')
+  .replace(/^PUBLIC SERVICE COMMISSION, PLACE NO\.? ?(\d)$/, 'PUBLIC SERVICE COMMISSION, PLACE $1')
+  .replace(/^STATE (REPRESENTATIVE|SENATOR), DISTRICT NO\.? ?(\d+)$/, 'STATE $1, DISTRICT $2'));
+const COUNTIES = new Set();
+function classifyP(t, choices, county) {
+  if (/^(REGISTERED VOTERS|BALLOTS CAST|STRAIGHT PARTY)\b/.test(t)) return null;
+  // counties split between congressional districts also report the presidential primary by district
+  let m = t.match(/^PRESIDENT OF THE UNITED STATES,? (\d+(?:ST|ND|RD|TH)) (?:CONGRESSION(?:AL)? )?DIST(?:RICT)?$/);
+  if (m) return { o: 'f', office: 'PRESIDENT OF THE UNITED STATES', d: `${m[1]} CONGRESSIONAL DISTRICT`, jur: county };
+  if (/^PRESIDENT OF THE UNITED STATES$/.test(t)) return { o: 'f', office: t, d: null };
+  // party convention delegates (statewide places, or by congressional district) and state party executive committees
+  m = t.match(/^(.*?DELEGATES?),? (.+)$/); if (m) return { o: 'k', office: m[1], d: m[2] };
+  m = t.match(/^(STATE (?:DEMOCRATIC|REPUBLICAN) EXECUTIVE COMMITTEE(?: \((?:MALE|FEMALE)\))?),? (DISTRICT(?: \d+)?)$/); if (m) return { o: 'k', office: m[1], d: m[2] };
+  const k = classify(t, choices, county); if (!k) return null;
+  // a local office whose title names its county belongs to that county, whichever county's file reports it
+  if (k.jur) { const c = [...COUNTIES].find(c => new RegExp(`(^|[ ,(])${c.replace('.', '\\.')} COUNTY\\b`).test(t.toUpperCase())); if (c) k.jur = c; }
+  return k;
+}
+const pcands = []; // [{ e, k, c(ours entry) }] for the party-certification checks
+for (const e of PRI) {
+  const zipUrl = SOS + e.zip, src = { url: zipUrl, label: `Alabama Secretary of State, ${e.el} Results - Precinct Level` };
+  (sources[e.y] ||= []).push({ label: src.label, url: zipUrl });
+  const files = unzip(xget(e.zip)).filter(f => /\.xlsx?$/i.test(f));
+  for (const f of files) COUNTIES.add(countyOf(f));
+  const recs = [];
+  for (const f of files) {
+    const county = countyOf(f), byTitle = new Map();
+    for (const rows of Object.values(xlsx(f))) for (const r of rows.slice(1)) {
+      const t = normP(clean(r[0]).toUpperCase()); if (!t) continue;
+      const k = t + '\u0001' + clean(r[1]);
+      if (!byTitle.has(k)) byTitle.set(k, []); byTitle.get(k).push(r);
+    }
+    for (const [tk, rows] of byTitle) {
+      const [t, pc] = tk.split('\u0001');
+      // a title the county's system cut off before its district number ("STATE DEMOCRATIC EXECUTIVE COMMITTEE (FEMALE),
+      // DISTRICT") can hold several districts' contests one after another, each ending with its over/under vote rows
+      const blocks = [[]];
+      rows.forEach((r, i) => { blocks[blocks.length - 1].push(r); if (/^Under Votes$/i.test(clean(r[2])) && i < rows.length - 1 && !isWrite(clean(rows[i + 1][2]))) blocks.push([]); });
+      for (const bl of blocks) {
+        const choices = bl.map(r => clean(r[2])).filter(n => !skipName(n) && !isWrite(n));
+        // Butler County's 2018 primary file prints the statewide amendment's "Yes-Statewide Amendment" / "No-Statewide
+        // Amendment" rows under the executive-committee title above them
+        const tt = choices.length && choices.every(n => /^(Yes|No)-Statewide Amendment$/i.test(n)) ? 'PROPOSED STATEWIDE AMENDMENT NUMBER ONE (1)' : t;
+        const k = classifyP(tt, choices, county); if (!k) continue;
+        if (tt !== t) notes.push({ y: e.y, text: `${e.el}: ${county} County's precinct file prints the statewide amendment's "Yes-Statewide Amendment" and "No-Statewide Amendment" rows under the title "${t}"; they are counted in the statewide amendment.` });
+        const primary = k.o === 'b' || e.general ? null : PARTY[pc] || null;
+        Object.assign(k, { el: e.el, primary, runoff: e.runoff || undefined, sp: e.sp || undefined });
+        if (blocks.length > 1 || /, ?(DISTRICT|DIST\.?|PLACE|PLACE NO\.?)$/.test(t)) k.cut = { t, county, names: choices };
+        for (const r of bl) {
+          let name = clean(r[2]).replace(/\s*-\s*/g, '-');
+          if (skipName(name)) continue;
+          const writein = isWrite(name);
+          if (k.o === 'b' && !writein) name = name.match(/^(Yes|No|For|Against)\b/i)[1].toUpperCase();
+          let votes = 0; for (const v of r.slice(3)) if (v !== '' && v != null) { if (!/^\d+$/.test(String(v).trim())) throw new Error(`${e.el} ${f}: bad cell ${v}`); votes += +v; }
+          let party = clean(r[1]); if (party === 'NON') party = 'NONPARTISAN';
+          recs.push({ k, name, party: k.o === 'b' ? '' : party, votes, writein });
+        }
+      }
+    }
+  }
+  // cut-off titles: the blocks (across counties) that share a candidate are one contest
+  const comps = []; // { t, names: Set, ids: [] }
+  for (const id of new Set(recs.filter(r => r.k.cut).map(r => r.k.cut))) {
+    const hit = comps.filter(c => c.t === id.t && id.names.some(n => c.names.has(n)));
+    const c = hit[0] || { t: id.t, names: new Set(), ids: [] }; if (!hit.length) comps.push(c);
+    for (const h of hit.slice(1)) { h.names.forEach(n => c.names.add(n)); c.ids.push(...h.ids); comps.splice(comps.indexOf(h), 1); }
+    id.names.forEach(n => c.names.add(n)); c.ids.push(id);
+  }
+  const byT = new Map(); for (const c of comps) byT.set(c.t, (byT.get(c.t) || 0) + 1);
+  for (const c of comps) {
+    if (byT.get(c.t) < 2) continue; // the title names one contest only
+    const ns = [...c.names].sort(), d = CUT[`${e.el}|${ns.join('|')}`];
+    if (!d) unmatched.push(`${e.el} cut title ${c.t} [${c.ids[0].names.length}]: ${ns.join(' | ')} (${[...new Set(c.ids.map(i => i.county))].join(', ')})`);
+    for (const r of recs) if (c.ids.includes(r.k.cut)) r.k = { ...r.k, d: d || `${r.k.d} (${ns.map(sur).join(', ')})` };
+  }
+  // counties space initials differently ("J.T." / "J. T."): one candidate, shown under the spelling with the most votes
+  const sp = n => n.replace(/\.\s+(?=[A-Z]\.)/g, '.'), form = new Map();
+  for (const r of recs) if (!r.writein) { const kk = keyOf(e.y, r.k) + '|' + sp(r.name), m2 = form.get(kk) || new Map(); m2.set(r.name, (m2.get(r.name) || 0) + r.votes); form.set(kk, m2); }
+  for (const r of recs) {
+    if (!r.writein) r.name = [...form.get(keyOf(e.y, r.k) + '|' + sp(r.name))].sort((a, b2) => b2[1] - a[1])[0][0];
+    b.add({ y: e.y, el: e.el, o: r.k.o, office: r.k.office, d: r.k.d, jur: r.k.jur, sp: r.k.sp, runoff: r.k.runoff, primary: r.k.primary, name: r.name, party: r.party, votes: r.votes, writein: r.writein, src });
+    const key = keyOf(e.y, r.k), c = ours.get(key) || { y: e.y, ...r.k, cands: new Map(), w: 0 }; ours.set(key, c);
+    if (r.writein) c.w += r.votes; else c.cands.set(r.name, (c.cands.get(r.name) || 0) + r.votes);
+  }
+  for (const [party, rel, label, base, inner] of e.cert || []) {
+    let f = get(st, (base || SOS) + rel, 'extra/' + decodeURIComponent(rel.split('/').pop()));
+    if (inner) f = unzip(f).find(x => path.basename(x) === inner);
+    sources[e.y].push({ label, url: (base || SOS) + rel });
+    partyCheck(e, party, f, label);
+  }
+}
+// a party's certification spreadsheet -> [{ label, names, votes }]: statewide blocks of "Name | votes" rows ending in "Total"
+// (Republican Party), a county-by-candidate matrix (title row, candidate row, one row per county, a total row), or one row
+// per office/candidate/county
+function certGroups(f) {
+  const wb = xlsx(f), out = [];
+  const isNum = v => typeof v === 'number' || /^\d+$/.test(String(v).trim());
+  const names = Object.keys(wb);
+  for (const s of names) {
+    const rows = wb[s]; const h = (rows[0] || []).map(clean);
+    // one row per office / candidate (and county): summed
+    const io = h.indexOf('Office'), ib = h.indexOf('Ballot Name');
+    if (io >= 0 && ib >= 0) {
+      const iv = h.indexOf('Votes'), m = new Map();
+      for (const r of rows.slice(1)) { if (!clean(r[io]) || !clean(r[ib])) continue;
+        const key = [r[io], ...(iv >= 0 ? [] : h.slice(io + 1, ib).map((_, j) => r[io + 1 + j]))].map(clean).join(' ');
+        const g = m.get(key) || { label: key, c: new Map() }; m.set(key, g);
+        const v = iv >= 0 ? +r[iv] || 0 : r.reduce((a, x, j) => a + (j > ib && !/total/i.test(h[j]) && isNum(x) ? +x : 0), 0); // county columns, not the TOTAL column
+        g.c.set(clean(r[ib]), (g.c.get(clean(r[ib])) || 0) + v);
+      }
+      for (const g of m.values()) out.push({ label: g.label, names: [...g.c.keys()], votes: [...g.c.values()] });
+      continue;
+    }
+    // county matrix: the row starting "Autauga" and the rows of counties after it
+    const ia = rows.findIndex(r => clean(r[0]) === 'Autauga');
+    if (ia > 0 && names.length === 1) {
+      const nm = rows[ia - 1].map(clean), ti = ia > 1 ? rows[ia - 2].map(clean) : [];
+      let iz = ia; while (iz + 1 < rows.length && /^[A-Z][A-Za-z. ]+$/.test(clean(rows[iz + 1][0])) && !/total/i.test(clean(rows[iz + 1][0]))) iz++;
+      const tr = rows.slice(iz + 1, iz + 3).find(r => (/total/i.test(clean(r[0])) || !clean(r[0])) && r.slice(1).some(isNum));
+      let g = null;
+      for (let j = 1; j < nm.length; j++) {
+        if (ti[j] || !nm[j] || !g) { if (g && g.names.length) out.push(g); g = nm[j] ? { label: ti[j] || '', names: [], votes: [] } : null; if (!g) continue; }
+        g.names.push(nm[j]); g.votes.push(tr ? (isNum(tr[j]) ? +tr[j] : 0) : rows.slice(ia, iz + 1).reduce((a, r) => a + (isNum(r[j]) ? +r[j] : 0), 0));
+      }
+      if (g && g.names.length) out.push(g);
+      continue;
+    }
+  }
+  if (out.length) return out;
+  // statewide blocks: the "Summary" / "Overall" / "ALL" sheet
+  const s = names.find(n => /^(Summary|Overall|ALL)$/i.test(n.trim())) || names[0], rows = wb[s];
+  const W = Math.max(...rows.map(r => r.length));
+  for (let c = 0; c < W - 1; c++) {
+    let g = null;
+    for (let i = 0; i <= rows.length; i++) {
+      const r = rows[i] || [], n = clean(r[c]), v = r[c + 1];
+      if (n && !/^(Total|Votes)$/i.test(n) && !isNum(n) && isNum(v) && !(i > 0 && clean((rows[i - 1] || [])[c + 1]) === '' && false)) { if (!g) g = { label: clean((rows[i - 1] || [])[c]) || clean((rows[i - 1] || [])[c - 1]), names: [], votes: [] }; g.names.push(n); g.votes.push(+v); continue; }
+      if (g) { if (/^Total$/i.test(n) || !n) out.push(g); g = null; }
+    }
+  }
+  return out;
+}
+function partyCheck(e, party, f, label) {
+  const mine = [...ours.values()].filter(c => c.el === e.el && c.primary === party);
+  const used = new Set();
+  const set = ns => ns.map(sur).sort().join('|');
+  for (const g of certGroups(f)) {
+    const ns = g.names.filter(n => !/^(Total|Write-?In|Over Votes|Under Votes)$/i.test(n));
+    if (!ns.length) continue;
+    const want = set(ns);
+    const hit = mine.filter(c => !used.has(c) && set([...c.cands.keys()]) === want);
+    if (hit.length !== 1) { if (ns.length > 1) unmatched.push(`${e.el} ${party} cert "${g.label}" (${ns.join(', ')}): ${hit.length} matches`); continue; }
+    const c = hit[0]; used.add(c);
+    const lab = `${e.el}, ${party} primary: ${labelOf(c)}`, diff = []; let all = 0, tot = 0;
+    const left = [...c.cands.keys()], full = s => clean(s).toUpperCase().replace(/[^A-Z ]/g, '');
+    g.names.forEach((n, i) => { if (!ns.includes(n)) return; const nm = left.find(x => full(x) === full(n)) || left.find(x => sur(x) === sur(n)); left.splice(left.indexOf(nm), 1); const v = c.cands.get(nm); all += v; tot += g.votes[i]; checks.push({ what: `${lab}: ${nm}`, ours: v, official: g.votes[i] }); if (v !== g.votes[i]) diff.push([nm, v, g.votes[i]]); });
+    checks.push({ what: `${lab}: total votes`, ours: all, official: tot });
+    // the SoS precinct-level files were published after the party's certification: their figures ship, and the note
+    // quotes both documents
+    const fmt2 = n => Number(n).toLocaleString('en-US');
+    if (diff.length) notes.push({ y: c.y, text: `${lab}: the party's certification (${label}) prints ${diff.map(([n, , o]) => `${n} ${fmt2(o)}`).join(', ')}; the Secretary of State's later county precinct-level results files (${e.el} Results - Precinct Level) add up to ${diff.map(([n, m2]) => `${n} ${fmt2(m2)}`).join(', ')}. The precinct-level figures are shown.` });
+  }
+  for (const c of mine) if (!used.has(c) && c.cands.size > 1 && c.o !== 'k') unmatched.push(`${e.el} ${party}: not in party certification: ${labelOf(c)}`);
 }
 if (process.env.AL_DEBUG) fs.writeFileSync(process.env.AL_DEBUG, unmatched.join('\n'));
 // Where the county precinct files and the State Canvassing Board's certified canvass give different figures for a contest,

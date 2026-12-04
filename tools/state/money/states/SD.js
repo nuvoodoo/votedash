@@ -1,202 +1,235 @@
 'use strict';
-// South Dakota: Secretary of State, Campaign Finance Reporting (sdcfr.sdsos.gov). The public committee search lists
-// active committees with their candidate; each committee's page lists its filed reports, and each report is the filed
-// Campaign Finance Disclosure Report (PDF) with itemized contributions by section, each section's stated TOTAL, and the
-// SUMMARY OF INCOME AND EXPENDITURES (beginning balance, total income, total expenses, ending balance).
-// Report periods are the Secretary of State's: Year-End = through Dec 31; 2026 Pre-Primary = through May 13, 2026;
-// 2026 Pre-General = through Oct 14, 2026; each report starts the day after the committee's previous report.
-// Checks per report: each section's itemized contributions = the section's stated TOTAL; beginning + income - expenses
-// = ending balance; and each report's ending balance = the next report's beginning balance (from the 2024 Year-End on).
+// South Dakota: Secretary of State, Campaign Finance Reporting System (sdcfr.sdsos.gov). The committee search (committee type
+// All, status All: active and terminated) lists every committee with its candidate; each committee's page lists its filed
+// reports, and each report is the filed Campaign Finance Disclosure Report (PDF): itemized contributions by section with each
+// section's stated TOTAL, itemized expenditures, and the summary of income and expenditures (beginning balance, total income,
+// total expenses, ending balance). The system holds reports filed from 2016 on (two form versions: the 2016-2017 "Disclosure
+// Statement" and the later "Disclosure Report"; both are read).
+// Filers: every candidate committee (legislative, statewide candidate, judicial retention, and any other candidate committee
+// type the search lists), one record per committee per two-year cycle (Jan 1 of the odd year to Dec 31 of the even year).
+// A report counts in the cycle of the period it closes: a Year-End report closes Dec 31 of the year before it is filed; the
+// pre-primary, post-primary, pre-general and termination reports close in the year they are filed. Supplemental statements
+// (pre-election large-contribution notices) repeat items the next regular report itemizes and are not added. Where a committee
+// filed the same report more than once (an amendment), the latest filing is used.
+// Checks per report: each itemized section = the section's stated TOTAL; beginning + income - expenses = ending balance; and each
+// report's beginning balance = the committee's previous report's ending balance.
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFile } = require('child_process');
 const L = require('../lib');
 
 const ST = 'SD';
 const SITE = 'https://sdcfr.sdsos.gov/';
 const ROSTER = process.env.MONEY_ROSTER || 'C:/Users/russg/AppData/Local/Temp/claude/s/359353218246/scratchpad/money/roster';
 const DIR = path.join(L.RAW, ST);
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0';
-const START = '2025-01-01';
-// Secretary of State reporting calendar (sdsos.gov campaign finance "Important Dates")
-const END = { 'Pre-Primary 2026': '2026-05-13', 'Pre-General 2026': '2026-10-14', 'Year End 2025': '2025-12-31', 'Year End 2024': '2024-12-31', 'Year End 2026': '2026-12-31' };
-const CALENDAR = 'https://sdsos.gov/elections-voting/campaign-finance/important-dates.aspx';
+const TXT = path.join(DIR, 'txt');
+const FIRST_CYCLE = 2015; // the 2015-16 cycle, the first that reaches 2016
 
 const r2 = n => Math.round(n * 100) / 100;
-const norm = s => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
+const norm = s => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
 const money = s => { const neg = /\(|-/.test(s); const n = Number(String(s).replace(/[^\d.]/g, '')); return neg ? -n : n; };
 const AMT = /(-?\(?\$\s*-?[\d,]*\.\d\d\)?)\s*$/;
-const next = d => new Date(Date.parse(d) + 864e5).toISOString().slice(0, 10);
+const flat = s => s.replace(/\s+/g, ' ').trim();
+const clean = s => s.replace(/&nbsp;|\u00c2|\u00a0/g, ' ').replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
 
-let ck = '';
-function jar(r) { const c = r.headers.getSetCookie().map(x => x.split(';')[0]); const m = new Map(ck.split('; ').filter(Boolean).map(x => [x.split('=')[0], x])); for (const x of c) m.set(x.split('=')[0], x); ck = [...m.values()].join('; '); }
-const form = h => { const o = {}; for (const m of h.matchAll(/<input[^>]*>/g)) { const t = m[0]; const n = (/name="([^"]+)"/.exec(t) || [])[1]; if (!n) continue; const ty = (/type="([^"]+)"/.exec(t) || [])[1]; if (/submit|button|image|checkbox|radio/.test(ty)) continue; o[n] = ((/value="([^"]*)"/.exec(t) || [])[1] || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"'); } return o; };
-async function req(url, body, bin) {
-  for (let i = 0; ; i++) {
-    try {
-      const r = await fetch(url, body ? { method: 'POST', headers: { 'User-Agent': UA, Cookie: ck, 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body) } : { headers: { 'User-Agent': UA, Cookie: ck } });
-      jar(r); if (!r.ok) throw new Error(`HTTP ${r.status} ${url}`);
-      return bin ? Buffer.from(await r.arrayBuffer()) : await r.text();
-    } catch (e) { if (i > 3) throw e; await new Promise(s => setTimeout(s, 3000 * (i + 1))); }
-  }
-}
-function cached(name) { const f = path.join(DIR, name); return { f, ok: fs.existsSync(f) && fs.statSync(f).size > 0 }; }
-
-// active committees (search by type: all types, status Active, one page of up to 1000 rows)
-async function committees() {
-  const c = cached('committees.html');
-  if (!c.ok) {
-    const U = SITE + 'Search/Search.aspx';
-    let h = await req(U);
-    h = await req(U, { ...form(h), __EVENTTARGET: 'ctl00$MainContent$rblCommittee$1', __EVENTARGUMENT: '', 'ctl00$MainContent$rblCommittee': 'Other' });
-    h = await req(U, { ...form(h), __EVENTTARGET: '', __EVENTARGUMENT: '', 'ctl00$MainContent$rblCommittee': 'Other', 'ctl00$MainContent$btnSearchCommType': 'Search' });
-    h = await req(U, { ...form(h), __EVENTTARGET: 'ctl00$MainContent$rgSearchCommType', __EVENTARGUMENT: 'FireCommand:ctl00$MainContent$rgSearchCommType$ctl00;PageSize;1000', 'ctl00$MainContent$rblCommittee': 'Other' });
-    fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(c.f, h);
-  }
-  const h = fs.readFileSync(c.f, 'utf8');
-  const rows = [...h.matchAll(/<tr class="rg(?:Alt)?Row"[\s\S]*?<\/tr>/g)].map(m => {
-    const td = [...m[0].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(x => x[1].replace(/<[^>]+>/g, '').replace(/&nbsp;|\u00c2|\u00a0/g, ' ').replace(/&amp;/g, '&').trim());
+// every committee in the search (status All)
+function committees() {
+  const h = fs.readFileSync(L.local(ST, 'committees-all.html'), 'utf8');
+  if (!/\\"PageCount\\":1,/.test(h)) throw new Error('committee list not on one page');
+  return [...h.matchAll(/<tr class="rg(?:Alt)?Row"[\s\S]*?<\/tr>/g)].map(m => {
+    const td = [...m[0].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(x => clean(x[1].replace(/<[^>]+>/g, '')));
     const l = /cid=(\d+)&rid=(\d+)/.exec(m[0]);
     return { cid: l[1], rid: l[2], name: td[0], type: td[1], cand: td[2], status: td[7] };
   });
-  // the whole list must be on this one page
-  if (!/\\"PageSize\\":1000,\\"PageCount\\":1,/.test(h) || !rows.length || rows.length >= 1000) throw new Error(`committee list not on one page (${rows.length} rows)`);
-  return rows;
 }
-async function filings(cm) {
-  const c = cached(`committee-${cm.cid}.html`);
-  if (!c.ok) fs.writeFileSync(c.f, await req(`${SITE}Search/SearchResults.aspx?cid=${cm.cid}&rid=${cm.rid}`));
-  const h = fs.readFileSync(c.f, 'utf8'); const s = h.slice(h.indexOf('Committee Filings'));
-  return [...s.matchAll(/<tr[\s\S]*?<\/tr>/g)].map(m => {
+function filings(cm) {
+  const h = fs.readFileSync(L.local(ST, `committee-${cm.cid}.html`), 'utf8'); const k = h.indexOf('Committee Filings');
+  if (k < 0) return [];
+  return [...h.slice(k).matchAll(/<tr[\s\S]*?<\/tr>/g)].map(m => {
     const doc = (/DocumentID=(\d+)/.exec(m[0]) || [])[1];
-    const t = m[0].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-    const d = /(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(t);
-    return doc && d ? { doc, type: t.slice(0, d.index).trim(), filed: `${d[3]}-${d[1].padStart(2, '0')}-${d[2].padStart(2, '0')}` } : null;
+    const t = clean(m[0].replace(/<[^>]+>/g, ' '));
+    const d = /(\d{1,2})\/(\d{1,2})\/(\d{4}) (\d{1,2}):(\d\d):(\d\d) ([AP]M)/.exec(t);
+    if (!doc || !d) return null;
+    const hh = (+d[4] % 12) + (d[7] === 'PM' ? 12 : 0);
+    return { doc, type: t.slice(0, d.index).trim(), filed: `${d[3]}-${d[1].padStart(2, '0')}-${d[2].padStart(2, '0')}`, at: `${d[3]}-${d[1].padStart(2, '0')}-${d[2].padStart(2, '0')}T${String(hh).padStart(2, '0')}:${d[5]}` };
   }).filter(Boolean);
 }
-async function report(doc) {
-  const f = path.join(DIR, 'pdf', doc + '.pdf');
-  if (!fs.existsSync(f)) {
-    const b = await req(`${SITE}Document.aspx?DocumentID=${doc}&type=doc`, null, true);
-    if (b.slice(0, 5).toString() !== '%PDF-') throw new Error('not a PDF: ' + doc);
-    fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, b);
-  }
-  const lines = execFileSync('pdftotext', ['-table', '-enc', 'UTF-8', f, '-'], { encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 28 }).split(/\r?\n/);
-  const flat = s => s.replace(/\s+/g, ' ').trim();
-  const stated = re => { const l = lines.find(x => re.test(flat(x))); const m = l && AMT.exec(l); return m ? money(m[1]) : null; };
-  // itemized sections: header row (name column, then "Mailing Address"), entries ending in an amount, then the TOTAL row
-  const SECTIONS = [
-    ['Individuals', /^Contributor Name\b/, /^TOTAL of all Itemized Direct Contributions from Individuals/],
-    ['Entities', /^Entity name\b/, /^TOTAL of all Itemized Direct Contributions from Entities/],
-    ['Political Parties', /^Political Party name\b/, /^TOTAL of all Itemized Direct Contributions from Political Parties/],
-    ['In-State PACs', /^In-State PAC name\b/, /^TOTAL of all Itemized Direct Contributions from In-State Political Action Committees/],
-    ['Out-of-State or Federal PACs', /^Out-of-State or Federal\b/, /^TOTAL of all Itemized Direct contributions from Out-of-State or Federal Political Action Committees/i],
-    ['Ballot Question Committees', /^Ballot Question Committee Name\b/, /^TOTAL of all Itemized Direct Contributions from Ballot Question Committees/],
-    ['Candidate Committees', /^Candidate Committee name\b/, /^TOTAL of all Itemized Direct Contributions from Candidate Committees/],
-  ];
-  const sections = [];
-  for (const [label, head, tot] of SECTIONS) {
-    const hi = lines.findIndex(x => head.test(flat(x)));
-    if (hi < 0) { sections.push({ label, missing: true }); continue; }
-    const col = lines[hi].indexOf('Mailing');
-    const items = []; let total = null;
-    for (let i = hi + 1; i < lines.length; i++) {
-      const l = lines[i], fl = flat(l);
-      if (tot.test(fl)) { const m = AMT.exec(l); total = m ? money(m[1]) : null; break; }
-      if (!fl || /^(PAC Name|Code\)|\d+)$/.test(fl) || head.test(fl)) continue;
-      const m = AMT.exec(l);
-      const name = flat(l.slice(0, col > 0 ? col : 0));
-      if (m) items.push({ name, amount: money(m[1]) });
-      else if (items.length && name && !flat(l.slice(col))) items[items.length - 1].name += ' ' + name; // wrapped name
+
+// text of every report, extracted once into RAW/SD/txt/{doc}.txt (parallel)
+async function texts(docs) {
+  fs.mkdirSync(TXT, { recursive: true });
+  const todo = docs.filter(d => !fs.existsSync(path.join(TXT, d + '.txt')));
+  let i = 0;
+  await Promise.all(Array.from({ length: 8 }, async () => {
+    while (i < todo.length) {
+      const d = todo[i++];
+      const out = await new Promise((res, rej) => execFile('pdftotext', ['-table', '-enc', 'UTF-8', L.local(ST, 'pdf/' + d + '.pdf'), '-'], { encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 28 }, (e, o) => e ? rej(e) : res(o)));
+      fs.writeFileSync(path.join(TXT, d + '.txt'), out);
     }
-    sections.push({ label, items: items.filter(x => x.name || x.amount), total });
-  }
-  return {
-    begin: stated(/^Beginning Balance\b/), income: stated(/^TOTAL of Income\b/), expenses: stated(/^TOTAL of Expenses\b/), end: stated(/^ENDING BALANCE\b/), sections,
-  };
+  }));
 }
 
-const WANT = {
-  upper: 'Legislative Committee - SD Senate', lower: 'Legislative Committee - SD House of Representatives',
-  Governor: 'Statewide Candidate Committee - Governor', 'Attorney General': 'Statewide Candidate Committee - Attorney General',
-  'Secretary of State': 'Statewide Candidate Committee - Secretary of State', 'Lieutenant Governor': 'Statewide Candidate Committee - Lt. Governor',
-  'State Auditor': 'Statewide Candidate Committee - State Auditor', 'State Treasurer': 'Statewide Candidate Committee - State Treasurer',
-  'Commissioner of School and Public Lands': 'Statewide Candidate Committee - Commissioner of School and Public Lands',
-  'Public Utilities Commissioner': 'Statewide Candidate Committee - Public Utilities Commissioner',
-};
+// itemized tables, by the column header line that opens them (both form versions). in = received, out = spent.
+const TABLES = [
+  [/^Loan Contributor Name\b/, 'Loans made to this committee', 'in'],
+  [/^Contributor name\b/i, 'Individuals', 'in'],
+  [/^(Entity name Mailing|Organization name\b)/i, 'Entities', 'in'],
+  [/^Political Party name\b/i, 'Political parties', 'in'],
+  [/^In-State PAC name\b/i, 'In-state PACs', 'in'],
+  [/^Out-of-State or Federal\b/i, 'Out-of-state or federal PACs', 'in'],
+  [/^Ballot Question Committee Name\b/i, 'Ballot question committees', 'in'],
+  [/^Candidate Committee name\b/i, 'Candidate committees', 'in'],
+  [/^Source of Income Description\b/i, 'Other income', 'in'],
+  [/^(Name and Mailing Address|Name Residence Address)\b/i, 'Donated goods or services received', 'in'],
+  [/^(Entity Name|Source of Income) Categorical Description\b/i, 'Establishing and administering costs', 'note'],
+  [/^Categorical Description\b/i, 'Operational expenditures', 'out'],
+  [/^Name of Candidate or Committee\b/i, 'Contributions to candidates and committees', 'out'],
+  [/^Name Candidate, Public Office Holder\b/i, 'Independent communication expenditures', 'out'],
+  [/^Owed to\b/i, 'Expenditures incurred but not yet paid', 'note'],
+];
+function parse(doc) {
+  const lines = fs.readFileSync(path.join(TXT, doc + '.txt'), 'utf8').split(/\r?\n/).map(l => l.replace(/\f/g, ''));
+  const fl = lines.map(flat);
+  const stated = re => { const i = fl.findIndex(x => re.test(x)); if (i < 0) return null; for (let j = i; j < i + 3; j++) { const m = AMT.exec(lines[j] || ''); if (m) return money(m[1]); } return null; };
+  const r = {
+    cand: (fl.find(x => /^Candidate Name:/.test(x)) || '').replace(/^Candidate Name:\s*/, ''),
+    begin: stated(/^(Beginning Balance\b|Balance of cash and cash equivalents on hand)/),
+    income: stated(/^TOTAL of (cash )?Income\b/i), expenses: stated(/^TOTAL of (cash )?Expenses\b/i),
+    end: stated(/^(ENDING BALANCE\b|Amount of cash on hand at the end)/),
+    tables: [],
+  };
+  let afterExp = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^EXPENDITURES$/.test(fl[i])) afterExp = true;
+    const def = TABLES.find(([re]) => re.test(fl[i]));
+    if (!def) continue;
+    let [, label, dir] = def;
+    // the donated-goods table appears twice: received (income part) and given (expenditure part)
+    if (label === 'Donated goods or services received' && afterExp) { label = 'Donated goods or services to candidates or committees'; dir = 'out'; }
+    // column starts from the header line (a header word run per column); amount is the last column
+    const cols = [...lines[i].matchAll(/\S+(?: \S+)*/g)].map(m => m.index);
+    const items = []; let total = null, j = i + 1;
+    for (; j < lines.length; j++) {
+      const l = lines[j], f = fl[j];
+      if (/^TOTAL\b/i.test(f)) { const m = AMT.exec(l); total = m ? money(m[1]) : null; break; }
+      if (TABLES.some(([re]) => re.test(f)) || /^(Direct Contributions|Other Income$|SUMMARY OF|EXPENDITURES$)/.test(f)) break;
+      if (!f || /^(\d+|Code\)|PAC Name|City, State, Zip Code\)|Committee|\$)$/.test(f)) continue;
+      const m = AMT.exec(l);
+      const body = (m ? l.slice(0, m.index) : l).replace(/\s\$\s*$/, '');
+      const cells = Array(Math.max(cols.length - 1, 1)).fill('');
+      for (const fr of body.matchAll(/\S+(?: \S+)*/g)) {
+        let c = 0; for (let k = 0; k < cells.length; k++) if (cols[k] <= fr.index + 3) c = k;
+        cells[c] = (cells[c] + ' ' + fr[0]).trim();
+      }
+      if (m) items.push({ cells, amount: money(m[1]) });
+      else if (items.length && cells.some(Boolean)) items[items.length - 1].cells = items[items.length - 1].cells.map((x, k) => (x + ' ' + (cells[k] || '')).trim()); // a wrapped row
+    }
+    i = j;
+    r.tables.push({ label, dir, items: items.filter(x => x.amount || x.cells.some(Boolean)), total });
+  }
+  return r;
+}
+
+const OFFICE = t => t.replace(/^(Legislative Committee - |Statewide Candidate Committee - )/, '') || t;
+const cycleOf = y => (y % 2 ? y : y - 1);
 
 (async () => {
   const roster = JSON.parse(fs.readFileSync(path.join(ROSTER, ST + '.json'), 'utf8'));
-  const all = await committees();
+  const all = committees().filter(c => /Candidate Committee|^Legislative Committee/.test(c.type));
   const notes = [], filers = [], checks = [];
-  for (const p of roster) {
-    const want = WANT[p.office]; if (!want) { notes.push(`${p.name}: office ${p.office} not mapped`); continue; }
-    const t = norm(p.name.replace(/,?\s+(Jr|Sr|II|III|IV)\.?$/i, '')).split(' ');
-    // agency candidate with the same last name and the same first name (or the roster name in the committee's own
-    // name, e.g. James Halverson / "Jim Halverson for House"), on a candidate committee for that office; a legislator
-    // keeps one legislative committee whichever chamber it now names, and one running statewide files under that office
-    const same = c => { const a = norm(c.cand).split(' '); return a[a.length - 1] === t[t.length - 1] && (a.includes(t[0]) || (' ' + norm(c.name) + ' ').includes(' ' + t.join(' ') + ' ')); };
-    const legis = p.office === 'upper' || p.office === 'lower';
-    let hits = all.filter(c => c.cand.trim() && same(c) && (legis ? /^Legislative Committee/.test(c.type) : c.type === want));
-    if (!hits.length && legis) hits = all.filter(c => c.cand.trim() && same(c) && /^Statewide Candidate Committee/.test(c.type));
-    if (hits.length !== 1) { const same = all.filter(c => norm(c.cand).split(' ').pop() === t[t.length - 1]); notes.push(`${p.name}: ${hits.length ? 'more than one committee' : 'no committee'}${same.length ? ' (same last name: ' + same.map(c => `${c.cand} / ${c.name} / ${c.type}`).join('; ') + ')' : ''}`); continue; }
-    const cm = hits[0];
-    const fl = await filings(cm);
-    // disclosure reports with their Secretary of State period end; supplemental statements repeat later reports' items
-    const reps = [];
-    let bad = null;
+  const per = all.map(cm => ({ cm, fl: filings(cm) }));
+  const docs = [];
+  for (const { fl } of per) for (const f of fl) if (!/^(Statement of Organization|Supplemental Statement)/i.test(f.type)) docs.push(f.doc);
+  await texts(docs);
+
+  // roster links: legislators to a legislative committee, statewide officers to their office's committee, by first + last name
+  const rkey = p => { const t = norm(p.name.replace(/,?\s+(Jr|Sr|II|III|IV)\.?$/i, '')).split(' '); return [t[0], t[t.length - 1]]; };
+  const STATEWIDE = { Governor: 'Governor', 'Lieutenant Governor': 'Lt. Governor', 'Attorney General': 'Attorney General', 'Secretary of State': 'Secretary of State', 'State Auditor': 'State Auditor', 'State Treasurer': 'State Treasurer', 'Commissioner of School and Public Lands': 'Commissioner of School and Public Lands', 'Public Utilities Commissioner': 'Public Utilities Commissioner' };
+  function link(cm) {
+    const a = norm(cm.cand.replace(/,?\s+(Jr|Sr|II|III|IV)\.?$/i, '')).split(' ').filter(Boolean); if (!a.length) return null;
+    const legis = /^Legislative Committee/.test(cm.type);
+    const hits = roster.filter(p => {
+      const [f, l] = rkey(p);
+      if (a[a.length - 1] !== l || !(a.includes(f) || (' ' + norm(cm.name) + ' ').includes(' ' + f + ' '))) return false;
+      return legis ? (p.office === 'upper' || p.office === 'lower') : OFFICE(cm.type) === STATEWIDE[p.office];
+    });
+    return hits.length === 1 ? hits[0] : null;
+  }
+
+  let nItems = 0;
+  for (const { cm, fl } of per) {
+    const p = link(cm);
+    // issues attach to the records whose id (linked) or name (unlinked) is the check's who
+    const fname = p ? p.name : (cm.cand || cm.name);
+    const who = p ? p.id : fname;
+    // regular reports; an amended report (same report, filed again) replaces the earlier filing
+    const byKey = new Map();
     for (const f of fl) {
       if (/^(Statement of Organization|Supplemental Statement)/i.test(f.type)) continue;
-      const yr = +f.filed.slice(0, 4), m = +f.filed.slice(5, 7);
-      const key = /^Year[- ]End$/i.test(f.type) ? `Year End ${m <= 6 ? yr - 1 : yr}` : `${f.type} ${yr}`;
-      if (!END[key]) { if (yr >= 2025) bad = `report type "${f.type}" filed ${f.filed} has no known period`; continue; }
-      reps.push({ ...f, key, to: END[key] });
+      const yr = +f.filed.slice(0, 4);
+      const ye = /^Year[- ]End$/i.test(f.type), py = ye ? yr - 1 : yr;
+      const key = ye ? `${py} Year-End` : /^Termination/i.test(f.type) ? `Termination ${f.filed}` : `${yr} ${f.type}`;
+      const r = { ...f, key, py, to: ye ? `${py}-12-31` : f.filed };
+      const o = byKey.get(key);
+      if (o) notes.push(`${cm.name}: ${key} filed more than once (${o.filed}, ${f.filed}); the later filing is used`);
+      if (!o || o.at < r.at) byKey.set(key, r);
     }
-    if (bad) { notes.push(`${p.name}: ${bad}; left out`); continue; }
-    const dup = reps.find((r, i) => reps.findIndex(x => x.key === r.key) !== i);
-    if (dup) { notes.push(`${p.name}: two filings for ${dup.key}; left out`); continue; }
-    reps.sort((a, b) => a.to < b.to ? -1 : 1);
-    const cur = reps.filter(r => r.to >= START);
-    if (!cur.length) { notes.push(`${p.name}: no 2025-26 report`); continue; }
-    const prev = reps.filter(r => r.to < START).pop();
-    // the period starts the day after the previous report (2024 Year-End), or with a committee organized since
+    const reps = [...byKey.values()].sort((a, b) => a.to.localeCompare(b.to) || a.at.localeCompare(b.at));
+    let prev = null;
+    for (const r of reps) {
+      Object.assign(r, parse(r.doc));
+      const lab = `${cm.name}, ${r.key}`;
+      if (prev && r.begin != null && prev.end != null) checks.push({ who, what: `${lab}: beginning balance = ${prev.key} ending balance`, ours: r2(prev.end), official: r2(r.begin) });
+      if ([r.begin, r.income, r.expenses, r.end].every(v => v != null)) checks.push({ who, what: `${lab}: beginning + income - expenses = ending balance`, ours: r2(r.begin + r.income - r.expenses), official: r2(r.end) });
+      else checks.push({ who, what: `${lab}: summary of income and expenditures read`, ours: 0, official: 1 });
+      for (const t of r.tables) checks.push({ who, what: `${lab}: itemized ${t.label} = stated TOTAL`, ours: r2(t.items.reduce((a, x) => a + x.amount, 0)), official: t.total == null ? null : r2(t.total) });
+      prev = r;
+    }
+    // one record per cycle
+    const cyc = new Map();
+    for (const r of reps) { const c = cycleOf(r.py); if (c < FIRST_CYCLE) continue; (cyc.get(c) || cyc.set(c, []).get(c)).push(r); }
     const orgs = fl.filter(f => /^Statement of Organization/i.test(f.type)).map(f => f.filed).sort();
-    let from;
-    if (prev && prev.key === 'Year End 2024') from = START;
-    else if (!prev && orgs[0] >= START) from = orgs[0];
-    else { notes.push(`${p.name}: report before the period is ${prev ? prev.key : 'missing'}; left out`); continue; }
-    const chain = prev ? [prev, ...cur] : cur;
-    for (const r of chain) Object.assign(r, await report(r.doc));
-    if (chain.some(r => [r.begin, r.income, r.expenses, r.end].some(v => v == null))) { notes.push(`${p.name}: a report's summary could not be read; left out`); continue; }
-    if (!prev) checks.push({ who: p.id, what: `${cur[0].key}: new committee beginning balance = 0`, ours: 0, official: r2(cur[0].begin) });
-    for (const [i, r] of chain.entries()) {
-      if (i) checks.push({ who: p.id, what: `${chain[i - 1].key} ending balance = ${r.key} beginning balance`, ours: r2(chain[i - 1].end), official: r2(r.begin) });
-      if (r === prev) continue;
-      checks.push({ who: p.id, what: `${r.key}: beginning + income - expenses = ending balance`, ours: r2(r.begin + r.income - r.expenses), official: r2(r.end) });
-      for (const s of r.sections) {
-        if (s.missing) { checks.push({ who: p.id, what: `${r.key}: section ${s.label} found`, ours: 0, official: 1 }); continue; }
-        checks.push({ who: p.id, what: `${r.key}: itemized ${s.label} = stated TOTAL`, ours: r2(s.items.reduce((a, x) => a + x.amount, 0)), official: s.total == null ? null : r2(s.total) });
+    for (const [c, rs] of [...cyc].sort((a, b) => a[0] - b[0])) {
+      const start = `${c}-01-01`, org = orgs.find(d => d >= start && d <= rs[0].to);
+      const con = new Map(), pay = new Map();
+      for (const r of rs) for (const t of r.tables) for (const x of t.items) {
+        nItems++;
+        if (t.dir === 'in') {
+          let [name, , city] = x.cells; if (x.cells.length === 2 || t.label === 'Other income') city = '';
+          if (t.label === 'Donated goods or services received' && x.cells.length === 2) { const m = /^(.*?),\s*(\d.*)$/.exec(x.cells[0]); name = m ? m[1] : x.cells[0]; city = m ? m[2] : ''; }
+          if (t.label === 'Out-of-state or federal PACs') city = '';
+          if (!name) name = x.cells.filter(Boolean).join(' ');
+          const k = norm(name) + '|' + norm(city || '');
+          const e = con.get(k) || [name, 0, 0, city || null, null]; e[1] = r2(e[1] + x.amount); e[2]++; con.set(k, e);
+        } else if (t.dir === 'out') {
+          const [a, b] = x.cells;
+          const [payee, purpose] = t.label === 'Operational expenditures' ? [b || a, a] : [a, t.label + (b ? ': ' + b : '')];
+          const k = norm(payee) + '|' + norm(purpose || '');
+          const e = pay.get(k) || [payee, 0, 0, purpose || null]; e[1] = r2(e[1] + x.amount); e[2]++; pay.set(k, e);
+        }
       }
+      const contributors = [...con.values()].sort((a, b) => b[1] - a[1]);
+      const last = rs[rs.length - 1];
+      const num = v => v == null ? null : v;
+      filers.push({
+        name: fname, office: p ? p.office : OFFICE(cm.type),
+        district: p ? p.district : ((/\bDist(?:rict|\.)?\s*#?\s*(\d+[AB]?)\b/i.exec(cm.name) || [])[1] || null), party: p ? p.party : null, id: p ? p.id : null,
+        committee: cm.name, cycle: `${c}–${String(c + 1).slice(2)}`, from: org && org > start ? org : start, to: last.to,
+        raised: rs.some(r => r.income == null) ? null : r2(rs.reduce((a, r) => a + r.income, 0)),
+        spent: rs.some(r => r.expenses == null) ? null : r2(rs.reduce((a, r) => a + r.expenses, 0)), cash: num(last.end),
+        reports: rs.map(r => r.key),
+        top: contributors.slice(0, 10).map(x => [x[0], x[1]]), contributors, payees: [...pay.values()].sort((a, b) => b[1] - a[1]),
+        src: { url: `${SITE}Search/SearchResults.aspx?cid=${cm.cid}&rid=${cm.rid}`, label: `South Dakota Secretary of State campaign finance, ${cm.name}` },
+      });
     }
-    const tot = new Map();
-    for (const r of cur) for (const s of r.sections) for (const x of s.items || []) {
-      if (!x.name) continue; const k = norm(x.name); const e = tot.get(k) || [x.name, 0]; e[1] += x.amount; tot.set(k, e);
-    }
-    filers.push({
-      name: p.name, office: p.office, district: p.district, party: p.party, id: p.id, committee: cm.name, from, to: cur[cur.length - 1].to,
-      raised: r2(cur.reduce((a, r) => a + r.income, 0)), spent: r2(cur.reduce((a, r) => a + r.expenses, 0)), cash: r2(cur[cur.length - 1].end),
-      top: [...tot.values()].map(([n, v]) => [n, r2(v)]).sort((a, b) => b[1] - a[1]).slice(0, 10),
-      src: { url: `${SITE}Search/SearchResults.aspx?cid=${cm.cid}&rid=${cm.rid}`, label: `SD Secretary of State campaign finance, ${cm.name}` },
-    });
   }
-  console.log(notes.join('\n'));
+  console.log('committees', all.length, 'records', filers.length, 'linked', new Set(filers.filter(f => f.id).map(f => f.id)).size, 'items', nItems);
   L.write(ST, {
     authority: 'South Dakota Secretary of State, Campaign Finance',
-    cycle: '2025–26',
+    cycle: null,
     sources: [
-      { label: 'SD Secretary of State Campaign Finance Reporting: committee search and filed disclosure reports', url: SITE + 'Search/Search.aspx' },
-      { label: 'SD Secretary of State: campaign finance reporting periods', url: CALENDAR },
+      { label: 'South Dakota Secretary of State Campaign Finance Reporting System: committee search (all committee types, active and terminated) and filed disclosure reports', url: SITE + 'Search/Search.aspx' },
     ],
-    filers, checks,
+    filers, checks, notes,
   });
 })();

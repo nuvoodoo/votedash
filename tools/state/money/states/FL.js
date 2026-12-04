@@ -126,18 +126,18 @@ function main() {
     const con = shared ? [] : (cache.con.get(label(c)) || []), exp = shared ? [] : (cache.exp.get(label(c)) || []);
     if (shared) notes.push(`${name} (${c.elecDesc}, ${c.OfficeDesc}): another account has the same name in this election; itemized records cannot be told apart, so none are attached`);
     const sum = k => rows.reduce((s, r) => s + r[k], 0);
-    for (const k of ['mon', 'loa', 'ink', 'exp', 'oth', 'trf']) checks.push({ who, what: `${c.elecDesc}: sum of filing periods = stated All Dates total (${k})`, ours: usd(sum(k)), official: usd(rows.total[k]) });
+    for (const k of ['mon', 'loa', 'ink', 'exp', 'oth', 'trf']) checks.push({ who, cycle: base.cycle, committee: base.committee, what: `${c.elecDesc}: sum of filing periods = stated All Dates total (${k})`, ours: usd(sum(k)), official: usd(rows.total[k]) });
     if (!shared) {
       for (const r of rows) {
         if (/X/.test(r.flags)) continue; // detail not released for this period
         const inP = con.filter(x => { const d = iso(x.Date); return d && d >= r.from && d <= r.to; });
         const s = t => inP.filter(t).reduce((a, x) => a + cents(x.Amount), 0);
         const tag = `${c.elecDesc} ${r.from}..${r.to}`;
-        checks.push({ who, what: `${tag}: itemized monetary contributions = stated monetary`, ours: usd(s(x => x.Typ !== 'LOA' && x.Typ !== 'INK')), official: usd(r.mon) });
-        checks.push({ who, what: `${tag}: itemized loans = stated loans`, ours: usd(s(x => x.Typ === 'LOA')), official: usd(r.loa) });
-        checks.push({ who, what: `${tag}: itemized in-kind = stated in-kind`, ours: usd(s(x => x.Typ === 'INK')), official: usd(r.ink) });
+        checks.push({ who, cycle: base.cycle, committee: base.committee, what: `${tag}: itemized monetary contributions = stated monetary`, ours: usd(s(x => x.Typ !== 'LOA' && x.Typ !== 'INK')), official: usd(r.mon) });
+        checks.push({ who, cycle: base.cycle, committee: base.committee, what: `${tag}: itemized loans = stated loans`, ours: usd(s(x => x.Typ === 'LOA')), official: usd(r.loa) });
+        checks.push({ who, cycle: base.cycle, committee: base.committee, what: `${tag}: itemized in-kind = stated in-kind`, ours: usd(s(x => x.Typ === 'INK')), official: usd(r.ink) });
       }
-      checks.push({ who, what: `${c.elecDesc}: all itemized expenditures = stated All Dates expenditures`, ours: usd(exp.reduce((s, x) => s + cents(x.Amount), 0)), official: usd(rows.total.exp) });
+      checks.push({ who, cycle: base.cycle, committee: base.committee, what: `${c.elecDesc}: all itemized expenditures = stated All Dates expenditures`, ours: usd(exp.reduce((s, x) => s + cents(x.Amount), 0)), official: usd(rows.total.exp) });
     }
     // every contributor, summed by name + city/state as filed (loans and refunds included as filed, typed by the agency)
     const cm = new Map();

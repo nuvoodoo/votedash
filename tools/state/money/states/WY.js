@@ -131,33 +131,63 @@ async function crawlReports(cy) {
   const dir = path.join(RAWD, 'reports', String(cy)), idxf = path.join(dir, 'index.json');
   if (fs.existsSync(idxf)) return JSON.parse(fs.readFileSync(idxf, 'utf8'));
   const page = SC + 'SearchFilingPublic.aspx';
-  const s = new Session();
-  let r = await s.req(page);
-  let html = (await s.post(page, r.text, { 'ctl00$BodyContent$txtElectionYear': String(cy), 'ctl00$BodyContent$chkOfficial': 'on', 'ctl00$BodyContent$btnSearch': 'Search' })).text;
-  const sh = showing(html); if (!sh) throw new Error(`reports ${cy}: no result count`);
-  const list = [];
-  for (let pg = 1; ; pg++) {
-    const at = showing(html); if (!at || at.from !== (pg - 1) * 25 + 1) throw new Error(`reports ${cy}: expected page ${pg}, got ${JSON.stringify(at)}`);
-    const rows = gridRows(html);
-    if (rows.length !== at.to - at.from + 1) throw new Error(`reports ${cy} page ${pg}: ${rows.length} rows, expected ${at.to - at.from + 1}`);
-    for (const row of rows) {
-      const n = list.length + 1, file = `${n}.pdf`, f = path.join(dir, file);
-      if (!fs.existsSync(f)) {
-        html = (await s.post(page, html, { __EVENTTARGET: 'ctl00$BodyContent$gvFilingSearchResult', __EVENTARGUMENT: 'select$' + row.i })).text;
-        const p = await s.req(SITE + 'Reports/FilingSummaryViewer.aspx');
-        if (!/pdf/i.test(p.ct)) throw new Error(`reports ${cy} #${n}: not a PDF`);
-        save(f, p.buf);
-        // the PDF must be the report of this grid row (same account)
-        const head = pdfText(f, '-raw', 1, 1);
-        if (!fold(head).replace(/ /g, '').includes(fold(row.account).replace(/ /g, '').replace(/[^\x00-\x7f]/g, ''))) { fs.unlinkSync(f); throw new Error(`reports ${cy} #${n}: PDF is not ${row.account}`); }
+  // one search (optionally limited to a date range), paged through; visit(row, fetch) per grid row, where fetch(f) saves
+  // that row's Filing Summary PDF to f
+  async function walk(range, visit) {
+    const s = new Session();
+    let r = await s.req(page);
+    let html = (await s.post(page, r.text, { 'ctl00$BodyContent$txtElectionYear': String(cy), 'ctl00$BodyContent$chkOfficial': 'on', 'ctl00$BodyContent$btnSearch': 'Search',
+      ...(range ? { 'ctl00$BodyContent$txtDateFrom': range[0], 'ctl00$BodyContent$txtDateTo': range[1] } : {}) })).text;
+    if (noRecords(html)) return 0;
+    const sh = showing(html); if (!sh) throw new Error(`reports ${cy} ${range || ''}: no result count`);
+    let seen = 0;
+    for (let pg = 1; ; pg++) {
+      const at = showing(html); if (!at || at.from !== (pg - 1) * 25 + 1) throw new Error(`reports ${cy}: expected page ${pg}, got ${JSON.stringify(at)}`);
+      const rows = gridRows(html);
+      if (rows.length !== at.to - at.from + 1) throw new Error(`reports ${cy} page ${pg}: ${rows.length} rows, expected ${at.to - at.from + 1}`);
+      for (const row of rows) {
+        seen++;
+        await visit(row, async f => {
+          html = (await s.post(page, html, { __EVENTTARGET: 'ctl00$BodyContent$gvFilingSearchResult', __EVENTARGUMENT: 'select$' + row.i })).text;
+          const p = await s.req(SITE + 'Reports/FilingSummaryViewer.aspx');
+          if (!/pdf/i.test(p.ct)) throw new Error(`reports ${cy} ${f}: not a PDF`);
+          save(f, p.buf);
+          // the PDF must be the report of this grid row (same account)
+          const head = pdfText(f, '-raw', 1, 1);
+          if (!fold(head).replace(/ /g, '').includes(fold(row.account).replace(/ /g, '').replace(/[^\x00-\x7f]/g, ''))) { fs.unlinkSync(f); throw new Error(`reports ${cy} ${f}: PDF is not ${row.account}`); }
+        });
       }
-      list.push({ n, file, ...row, i: undefined });
+      if (seen >= sh.n) break;
+      try { html = (await s.post(page, html, { __EVENTTARGET: 'ctl00$BodyContent$gvFilingSearchResult', __EVENTARGUMENT: 'Page$' + (pg + 1) })).text; }
+      catch (e) { const err = new Error(`reports ${cy}: paging to ${pg + 1} after ${seen} of ${sh.n} rows: ${e.message}`); err.paging = true; err.total = sh.n; throw err; }
+      if (pg % 4 === 0) console.log(`  reports ${cy}${range ? ' ' + range.join('-') : ''}: ${seen}/${sh.n}`);
     }
-    if (list.length >= sh.n) break;
-    html = (await s.post(page, html, { __EVENTTARGET: 'ctl00$BodyContent$gvFilingSearchResult', __EVENTARGUMENT: 'Page$' + (pg + 1) })).text;
-    if (pg % 4 === 0) console.log(`  reports ${cy}: ${list.length}/${sh.n}`);
+    return sh.n;
   }
-  if (list.length !== sh.n) throw new Error(`reports ${cy}: ${list.length} of ${sh.n}`);
+  const list = [];
+  const add = async (row, fetch) => {
+    const n = list.length + 1, file = `${n}.pdf`, f = path.join(dir, file);
+    if (!fs.existsSync(f)) await fetch(f);
+    list.push({ n, file, ...row, i: undefined });
+  };
+  let total;
+  try { total = await walk(null, add); }
+  catch (e) {
+    if (!e.paging) throw e;
+    // the site's error page answers one page of this cycle's full result list (2016: the last page, rows 776-780); the
+    // same reports are reached through the search limited to date ranges, which together give the whole list: every
+    // report not already read from the full list is taken from there
+    console.log('  ' + e.message + '; reading the rest through date-range searches');
+    total = e.total;
+    const key = r => [r.account, r.type, r.filing, r.period].join('|');
+    const have = new Map(); for (const r of list) have.set(key(r), (have.get(key(r)) || 0) + 1);
+    let split = 0;
+    for (const range of [['01/01/1990', `06/30/${cy}`], [`07/01/${cy}`, `12/31/${cy}`], [`01/01/${cy + 1}`, '12/31/2099']]) {
+      split += await walk(range, async (row, fetch) => { const k = key(row); if (have.get(k)) have.set(k, have.get(k) - 1); else await add(row, fetch); });
+    }
+    if (split !== total) throw new Error(`reports ${cy}: date-range searches total ${split}, full search ${total}`);
+  }
+  if (list.length !== total) throw new Error(`reports ${cy}: ${list.length} of ${total}`);
   save(idxf, Buffer.from(JSON.stringify(list)));
   console.log(`  reports ${cy}: ${list.length} official reports`);
   return list;
@@ -312,10 +342,12 @@ function build() {
 
     for (const a of accounts.values()) {
       const netC = a.contrib.reduce((s, r) => s + r.s * r.c, 0), netE = a.expend.reduce((s, r) => s + r.s * r.c, 0);
-      if (!a.office) { left.unknown.push(`${label} ${a.type} ${a.name} (contributions ${money(netC)}, expenditures ${money(netE)}, ${a.reports.length} reports)`); continue; }
-      if (!isStateOffice(a.office)) { left.county++; continue; }
-      const m = /^(SENATE|HOUSE) DISTRICT (\d+)$/.exec(a.office);
-      const office = m ? (m[1] === 'SENATE' ? 'State Senate' : 'State House') : a.office;
+      // every account ships: state offices, county/municipal offices as filed, and accounts whose office the agency's data
+      // does not state (office null)
+      if (!a.office) left.unknown.push(`${label} ${a.type} ${a.name}`);
+      else if (!isStateOffice(a.office)) left.county++;
+      const m = /^(SENATE|HOUSE) DISTRICT (\d+)$/.exec(a.office || '');
+      const office = m ? (m[1] === 'SENATE' ? 'State Senate' : 'State House') : a.office || null;
       const district = m ? String(Number(m[2])) : null;
       // link to the officeholder roster: same office/district, same first and last name
       let id = null;
@@ -398,8 +430,8 @@ function build() {
     }
     for (const a of accounts.values()) if (a.reports.length) lastReport.set(a.k, a.reports[a.reports.length - 1]);
   }
-  notes.push(`${left.county} county-office accounts in the candidate search left out (not state offices).`);
-  if (left.unknown.length) notes.push(`Accounts with itemized rows but no filed Official report and no listing in the SOS cycle summaries (office unknown, left out): ${left.unknown.join('; ')}`);
+  notes.push(`${left.county} filer records are county or municipal candidate accounts (office as filed on their reports).`);
+  if (left.unknown.length) notes.push(`${left.unknown.length} filer records have itemized activity but no filed Official report and no listing in the SOS cycle summaries, so the agency's data states no office for them: ${left.unknown.join('; ')}`);
   console.log(notes.join('\n'));
   L.write(ST, {
     authority: 'Wyoming Secretary of State, Election Division (Campaign Finance Information System)',

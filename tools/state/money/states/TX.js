@@ -107,6 +107,11 @@ async function main() {
   });
   const cat = new Map();
   await eachRow(path.join(dir, 'expn_catg.csv'), (r, h) => cat.set(r[h.expendCategoryCodeValue], ws(r[h.expendCategoryCodeLabel])));
+  // schedule code → [description, category] from the TEC's CFS-Codes.txt. contribs_##.csv also carries records filed under
+  // schedules that are not political contributions (F1 expenditures, K credits/refunds); those are not part of the cover
+  // sheet's "total political contributions"
+  const sched = new Map();
+  for (const m of fs.readFileSync(path.join(dir, 'CFS-Codes.txt'), 'utf8').matchAll(/^([A-Z0-9]+) {2,}(\S.*?\S) {2,}(CONTRIBUTION|CREDIT|EXPENDITURE|LOAN|PLEDGE)\s*$/gm)) sched.set(m[1], [m[2], m[3]]);
 
   // 2. non-superseded cover sheets whose period ends Jan 1, 2015 – Dec 31, 2026, grouped by account + two-year period
   const groups = new Map(); // ident|year → { ident, year, reps: [] }
@@ -175,24 +180,36 @@ async function main() {
 
   // 5. itemized contributions and expenditures on those reports, summed per account-period
   const isRep = line => reports.has(line.split(',', 5)[3]);
-  let rowsC = 0, rowsE = 0; const itemFlag = new Map();
+  let rowsC = 0, rowsE = 0; const itemFlag = new Map(), schedN = new Map();
   for (const f of contribFiles) {
     await eachRow(path.join(dir, f), (r, h) => {
       const rep = reports.get(r[h.reportInfoIdent]); if (!rep) return;
       const amt = cents(L.num(r[h.contributionAmount]));
-      rep.item += amt; rep.itemN++; rowsC++;
+      const sc = r[h.schedFormTypeCd], [sdesc, scat] = sched.get(sc) || [sc, 'CONTRIBUTION'];
+      schedN.set(sc + ' ' + scat, (schedN.get(sc + ' ' + scat) || 0) + 1);
+      rowsC++;
       itemFlag.set(r[h.itemizeFlag], (itemFlag.get(r[h.itemizeFlag]) || 0) + 1);
-      const g = rep.g; const m = g.con || (g.con = new Map());
+      const g = rep.g;
       const nm = personName(r[h.contributorNameFirst], r[h.contributorNameLast], r[h.contributorNameSuffixCd], r[h.contributorNameOrganization], r[h.contributorPersentTypeCd]);
+      if (scat === 'EXPENDITURE') { // filed in the contribution records under an expenditure schedule: published as a payment
+        const m = g.exp || (g.exp = new Map()); const purpose = [ws(r[h.contributionDescr]), `Schedule ${sc}: ${sdesc}`].filter(Boolean).join(' — ');
+        let e = m.get(nm.toUpperCase()); if (!e) { e = [nm, 0, 0, purpose, -Infinity]; m.set(nm.toUpperCase(), e); }
+        e[1] += amt; e[2]++; if (amt > e[4]) { e[4] = amt; e[3] = purpose; }
+        return;
+      }
+      const isCon = scat === 'CONTRIBUTION';
+      if (isCon) { rep.item += amt; rep.itemN++; }
+      const m = g.con || (g.con = new Map());
       const place = [ws(r[h.contributorStreetCity]), ws(r[h.contributorStreetStateCd]) || ws(r[h.contributorStreetCountryCd])].filter(Boolean).join(', ');
-      const work = [ws(r[h.contributorEmployer]), ws(r[h.contributorOccupation])].filter(Boolean).join(' / ');
-      const k = nm.toUpperCase() + '|' + place.toUpperCase();
-      let e = m.get(k); if (!e) { e = [nm, 0, 0, place, '']; m.set(k, e); }
+      // credits/refunds (schedule K) are listed apart from contributions, labeled with the TEC's schedule description
+      const work = isCon ? [ws(r[h.contributorEmployer]), ws(r[h.contributorOccupation])].filter(Boolean).join(' / ') : `Schedule ${sc}: ${sdesc}`;
+      const k = nm.toUpperCase() + '|' + place.toUpperCase() + (isCon ? '' : '|' + sc);
+      let e = m.get(k); if (!e) { e = [nm, 0, 0, place, '', isCon]; m.set(k, e); }
       e[1] += amt; e[2]++; if (work) e[4] = work;
     }, isRep);
     process.stdout.write(`${f} ${rowsC}\r`);
   }
-  console.log('\ncontribution rows', rowsC, 'itemizeFlag', [...itemFlag]);
+  console.log('\ncontribution rows', rowsC, 'itemizeFlag', [...itemFlag], 'schedules', [...schedN]);
   for (const f of expendFiles) {
     await eachRow(path.join(dir, f), (r, h) => {
       const rep = reports.get(r[h.reportInfoIdent]); if (!rep) return;
@@ -231,29 +248,36 @@ async function main() {
     const id = p && g.code === OFFICE[p.office] && (!/^(STATESEN|STATEREP)$/.test(g.code) || g.dnum === String(Number(p.district))) ? p.id : null;
     if (id) linked++;
     const who = id || a.name, cyc = cycleLabel(g.year), reps = g.reps;
-    let overlap = 0; for (let i = 1; i < g.all.length; i++) if (g.all[i].start <= g.all[i - 1].end) overlap++;
-    checks.push({ who, what: `${cyc}: account ${g.ident} report periods do not overlap`, ours: overlap, official: 0 });
+    const committee = `${a.filerName} (candidate/officeholder account ${g.ident})`;
+    // cycle + committee tie each check to this one record (lib.write attaches by who, which repeats across cycles and namesakes)
+    const chk = (what, ours, official) => checks.push({ who, cycle: cyc, committee, what, ours, official });
+    // the unexpended-contributions report (COHUC) covers a whole year by design; the overlap check is for the regular reports
+    const seq = g.all.filter(r => r.form !== 'COHUC');
+    let overlap = 0; for (let i = 1; i < seq.length; i++) if (seq[i].start <= seq[i - 1].end) overlap++;
+    chk(`${cyc}: account ${g.ident} report periods do not overlap`, overlap, 0);
     for (const r of reps) {
       const tag = `${cyc}: report ${r.id} (${r.types || r.form} ${iso(r.end)})`;
-      if (r.total != null && r.unit != null) checks.push({ who, what: `${tag} itemized contributions = total − unitemized`, ours: money(r.item), official: money(r.total - r.unit) });
+      if (r.total != null && r.unit != null) chk(`${tag} itemized contributions (schedules A/AJ/C) = total − unitemized`, money(r.item), money(r.total - r.unit));
       const s = stated.get(r.id);
       if (s) {
-        checks.push({ who, what: `${tag} total contributions = TEC C&E totals`, ours: r.total == null ? null : money(r.total), official: money(s.c) });
-        checks.push({ who, what: `${tag} total expenditures = TEC C&E totals`, ours: r.spent == null ? null : money(r.spent), official: money(s.e) });
-        if (s.m != null) checks.push({ who, what: `${tag} contributions maintained = TEC C&E totals`, ours: r.cash == null ? null : money(r.cash), official: money(s.m) });
+        chk(`${tag} total contributions = TEC C&E totals`, r.total == null ? null : money(r.total), money(s.c));
+        chk(`${tag} total expenditures = TEC C&E totals`, r.spent == null ? null : money(r.spent), money(s.e));
+        if (s.m != null) chk(`${tag} contributions maintained = TEC C&E totals`, r.cash == null ? null : money(r.cash), money(s.m));
       }
     }
     const last = reps.reduce((x, r) => r.end > x.end ? r : x, reps[0]);
     const sum = k => money(reps.reduce((s, r) => s + r[k], 0));
-    const contributors = [...(g.con ? g.con.values() : [])].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(e => [e[0], money(e[1]), e[2], e[3], e[4]]);
+    const conE = [...(g.con ? g.con.values() : [])].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0]));
+    const contributors = conE.map(e => [e[0], money(e[1]), e[2], e[3], e[4]]);
+    const top = conE.filter(e => e[5] && e[1] > 0).slice(0, 10).map(e => [e[0], money(e[1])]);
     const payees = [...(g.exp ? g.exp.values() : [])].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(e => [e[0], money(e[1]), e[2], e[3]]);
     g.con = g.exp = null;
     contribRows += contributors.length; payeeRows += payees.length;
     const raised = sum('total'); if (last.cash == null) nullRaised++;
     const rec = { name: a.name, office: STATE_OFFICE[g.code], district: g.district, party: p && id ? p.party : null,
-      committee: `${a.filerName} (candidate/officeholder account ${g.ident})`, id, cycle: cyc,
+      committee, id, cycle: cyc,
       from: iso(reps[0].start), to: iso(last.end), raised, spent: sum('spent'), cash: last.cash == null ? null : money(last.cash),
-      top: contributors.filter(x => x[1] > 0).slice(0, 10).map(x => [x[0], x[1]]), contributors, payees, reports: reps.length,
+      top, contributors, payees, reports: reps.length,
       src: { url: SEARCH, label: `Texas Ethics Commission campaign finance search, filer ID ${g.ident}` } };
     if (g.samePeriod.length) rec.samePeriod = g.samePeriod;
     filers.push(rec);
@@ -266,7 +290,7 @@ async function main() {
     filers, checks,
     notes: ['Filers: every candidate/officeholder account (TEC filer types COH and JCOH) whose office in the period is a state office (legislature, statewide executive, State Board of Education, Supreme Court, Court of Criminal Appeals, courts of appeals, state district courts). Office = office sought on the period\'s latest report, else office held, else the TEC filer index. Reports: candidate/officeholder forms only (COH, JCOH, CORCOH, CORJCOH, COHFR, COHUC); Speaker-race and as-if specific-purpose committee reports filed under the same account are not included.',
       'raised/spent: sums of the cover-sheet totals of the period\'s non-superseded reports (a blank total on the cover sheet is 0.00, as the TEC\'s own C&E totals state it). cash: contributions maintained on the period\'s latest report (null when that report states none). Where two non-superseded reports cover the identical period, only the later-received one is counted (listed in samePeriod) and the overlap check is published as a discrepancy.',
-      'contributors: every itemized contribution (contribs_##.csv) on those reports, summed by name + city/state as filed. payees: every itemized expenditure (expend_##.csv, schedules F–I) summed by payee name; purpose = description and category of the largest payment.',
+      'contributors: every itemized contribution (contribs_##.csv, schedules A/AJ/C) on those reports, summed by name + city/state as filed; records the same files carry under schedule K (interest, credits, refunds, contributions returned to filer) are listed separately with that schedule named. payees: every itemized expenditure (expend_##.csv, schedules F–I, plus contribution records filed under an expenditure schedule) summed by payee name; purpose = description and category of the largest payment.',
       'Party is not stated on TEC candidate reports; it is shown only for linked officeholders.'] });
 }
 main().catch(e => { console.error(e); process.exit(1); });

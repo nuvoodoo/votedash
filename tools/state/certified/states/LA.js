@@ -126,7 +126,9 @@ for (const e of [...datesAll].reverse()) {
   const dt = ymd(e.ElectionDate), y = +dt.slice(0, 4), date = nice(dt);
   const nm = NAME[dt]; if (!nm) throw new Error('no calendar name for ' + date);
   const [ename, allSpecial] = Array.isArray(nm) ? nm : [nm, 0];
-  const el = `${y} ${ename}`, status = e.ResultsOfficial === '1' ? 'official' : 'unofficial';
+  // two dates of a year with the same calendar name (e.g. 2023 "Special General" on Jan 14 and Dec 16) are told apart by date
+  const dup = Object.keys(NAME).filter(k => k.slice(0, 4) === dt.slice(0, 4) && [].concat(NAME[k])[0] === ename).length > 1;
+  const el = `${y} ${ename}${dup ? ` (${MON[+dt.slice(4, 6) - 1]} ${+dt.slice(6)})` : ''}`, status = e.ResultsOfficial === '1' ? 'official' : 'unofficial';
   // the parish list says how many precincts have reported; a date still ahead of us has no results to ship
   // files of a date still unofficial change as results come in: keep one copy per build day
   const get = (s, url, name) => getRaw(s, url, status === 'official' ? name : name.replace(/(\.[a-z]+)$/, `-asof${today}$1`));

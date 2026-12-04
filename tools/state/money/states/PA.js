@@ -1,26 +1,23 @@
 'use strict';
 // Pennsylvania: Department of State, Bureau of Campaign Finance & Lobbying Disclosure, full campaign finance exports
-// (filer / contrib / expense / receipt files per election year). Each report row in the filer file states the
-// committee's BEGINNING balance and its unitemized MONETARY contributions; every itemized contribution, expenditure and
-// other receipt is in the detail files. Check per report: stated beginning + monetary contributions (itemized +
-// unitemized) + other receipts − expenditures = the next report's stated beginning balance.
+// (filer / contrib / expense / receipt files per election year, 2016 through 2026). Each report row in the filer file
+// states the filer's office/district/party, the committee's BEGINNING balance and its unitemized MONETARY contributions;
+// every itemized contribution, expenditure and other receipt is in the detail files, keyed by the report.
+// Filers: every filer ID that names an office on any of its reports (candidates, filer type 1, and candidate committees,
+// filer type 2; PACs and party committees name no office). One record per filer per election year (EYEAR), built from
+// the latest version of each report (cycles 1-7 regular, 8/9 special election) filed for that year.
+// Check per report: stated beginning + unitemized monetary + itemized monetary contributions + other receipts
+// − expenditures = the next regular report's stated beginning balance (same or next election year).
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const L = require('../lib');
 
 const ST = 'PA';
+const YEARS = Array.from({ length: 11 }, (_, i) => String(2016 + i));
 const BASE = 'https://www.pa.gov/content/dam/copapwp-pagov/en/dos/resources/voting-and-elections/campaign-finance/campaign-finance-data/';
 const PAGE = 'https://www.pa.gov/agencies/dos/resources/voting-and-elections-resources/campaign-finance-data';
-const CAL = 'https://www.pa.gov/agencies/dos/programs/voting-and-elections/campaign-finance/reporting-dates';
 const ROSTER = process.env.MONEY_ROSTER || 'C:/Users/russg/AppData/Local/Temp/claude/s/359353218246/scratchpad/money/roster';
-
-// "complete as of" dates from the Department's 2024/2025/2026 reporting-date calendars (cycles 1-7)
-const END = {
-  2024: { 6: '2024-11-25', 7: '2024-12-31' },
-  2025: { 1: '2025-03-31', 2: '2025-05-05', 3: '2025-06-09', 4: '2025-09-15', 5: '2025-10-20', 6: '2025-11-24', 7: '2025-12-31' },
-  2026: { 1: '2026-03-30', 2: '2026-05-04', 3: '2026-06-08', 4: '2026-09-14', 5: '2026-10-19', 6: '2026-11-23', 7: '2026-12-31' },
-};
 const OFFICE = { lower: 'STH', upper: 'STS', Governor: 'GOV', 'Lieutenant Governor': 'LTG', 'Attorney General': 'ATT', 'State Treasurer': 'TRE', 'Auditor General': 'AUD' };
 
 // The export files are comma separated with quoted text, but quotes inside names are not doubled (O"Malley) and
@@ -35,11 +32,13 @@ function fields(s) {
   out.push(cur);
   return { f: out, open: q };
 }
-async function each(file, want, fn) {
+// pre: a cheap test on the raw line (the report id is the first field) so unneeded rows are not parsed
+async function each(file, want, fn, pre) {
   const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'latin1' }), crlfDelay: Infinity });
   let buf = null, first = true, bad = 0;
   for await (const line of rl) {
     if (first) { first = false; continue; }
+    if (buf == null && pre && !pre(line.slice(0, line.indexOf(',')))) continue;
     const s = buf == null ? line : buf + '\n' + line;
     const p = fields(s);
     if (p.open || p.f.length < want) { if (s.length < 20000) { buf = s; continue; } bad++; buf = null; continue; }
@@ -52,43 +51,45 @@ async function each(file, want, fn) {
 const r2 = n => Math.round(n * 100) / 100;
 // some names in the export carry HTML entities (&amp; &#39;)
 const ent = s => String(s).replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+const clean = s => ent(s).replace(/\s+/g, ' ').trim();
 const norm = s => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
 const has = (hay, w) => (' ' + hay + ' ').includes(' ' + w + ' ');
-const nextDay = d => new Date(Date.parse(d + 'T00:00:00Z') + 864e5).toISOString().slice(0, 10);
+const iso = d => /^\d{8}$/.test(d) && d >= '19900101' && d <= '20271231' ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6)}` : null;
 
 (async () => {
   const dir = {};
-  for (const y of ['2024', '2025', '2026']) {
-    const zip = L.get(ST, BASE + y + '.zip');
-    const files = L.unzip(zip);
+  for (const y of YEARS) {
+    const files = L.unzip(L.get(ST, BASE + y + '.zip'));
     dir[y] = k => files.find(f => path.basename(f).toLowerCase() === `${k}_${y}.txt`);
   }
   L.get(ST, BASE + 'readme-cf-data.txt');
 
   // ---- filer rows (one per report filed)
   const rows = [];
-  for (const y of ['2024', '2025', '2026']) {
+  for (const y of YEARS) {
     await each(dir[y]('filer'), 22, f => rows.push({
-      cfid: f[0], id: f[1].trim(), y: +f[2], sub: f[3], cyc: +f[4], amend: f[5], type: f[7], name: ent(f[8]).trim().replace(/\s+/g, ' '),
-      office: f[9].trim(), dist: f[10].trim(), begin: L.num(f[19]), monetary: L.num(f[20]),
+      cfid: f[0], id: f[1].trim(), y: +f[2], sub: f[3], cyc: +f[4], amend: f[5], term: f[6], type: f[7], name: clean(f[8]),
+      office: f[9].trim(), dist: f[10].trim(), party: f[11].trim(), begin: L.num(f[19]), monetary: L.num(f[20]), inkind: L.num(f[21]),
     }));
   }
   const byId = new Map();
   for (const r of rows) { const a = byId.get(r.id) || []; a.push(r); byId.set(r.id, a); }
+  const cand = new Set([...byId].filter(([, rs]) => rs.some(r => r.office)).map(([id]) => id));
 
-  // ---- roster -> committee: a political committee (filer type 2) with reports in 2025/26 whose name carries the
-  // officeholder's last name and either their first name or (on any report) their own office and district.
+  // ---- roster -> filer IDs.
+  //  committees (filer type 2) with 2025/26 reports whose name carries the officeholder's last name and either their
+  //  first name or (on any report) their own office and district;
+  //  candidates (filer type 1) filing for the officeholder's own seat under their first and last name.
   const roster = JSON.parse(fs.readFileSync(path.join(ROSTER, ST + '.json'), 'utf8'));
-  const matched = [], unmatched = [];
+  const link = new Map(); const unmatched = [];
   for (const p of roster) {
     const oc = OFFICE[p.office]; if (!oc) { unmatched.push([p, 'office not mapped']); continue; }
     const leg = oc === 'STH' || oc === 'STS';
     const toks = norm(p.name).split(' ').filter(t => !/^(JR|SR|II|III|IV)$/.test(t));
     const last = toks[toks.length - 1], firsts = new Set([toks[0]]);
     const key = r => r.office + '|' + (r.office === 'STH' || r.office === 'STS' ? String(Number(r.dist)) : '');
-    // seats: the roster seat plus any seat the officeholder filed for as a candidate (filer type 1) under their own
-    // first and last name (e.g. a treasurer running for governor); those filings also give the legal first name
-    const seats = new Set([oc + '|' + (leg ? String(p.district) : '')]);
+    const home = oc + '|' + (leg ? String(p.district) : '');
+    const seats = new Set([home]);
     for (const r of rows) if (r.type === '1' && r.office && has(norm(r.name), last) && (seats.has(key(r)) || has(norm(r.name), toks[0]))) seats.add(key(r));
     const seat = r => seats.has(key(r));
     for (const r of rows) if (r.type === '1' && seat(r) && has(norm(r.name), last)) for (const t of norm(r.name).split(' ')) if (t !== last && t.length > 1) firsts.add(t);
@@ -107,85 +108,130 @@ const nextDay = d => new Date(Date.parse(d + 'T00:00:00Z') + 864e5).toISOString(
     if (pick.length > 1) pick = cands.filter(c => c.bySeat && c.byFirst);
     if (pick.length > 1) pick = pick.filter(c => has(c.nm, toks[0]));
     if (!pick.length && cands.filter(c => c.bySeat).length === 1) pick = cands.filter(c => c.bySeat);
-    if (pick.length === 1) matched.push({ p, id: pick[0].id });
-    else unmatched.push([p, cands.length ? 'ambiguous: ' + cands.map(c => c.id + ' ' + c.nm).join(' / ') : 'no committee found']);
+    const got = [];
+    if (pick.length === 1) got.push(pick[0].id);
+    // candidate filer IDs for the officeholder's own seat, first + last name
+    for (const [id, rs] of byId) if (rs.some(r => r.type === '1' && key(r) === home && has(norm(r.name), last) && has(norm(r.name), toks[0]))) got.push(id);
+    if (!got.length) unmatched.push([p, cands.length ? 'ambiguous: ' + cands.map(c => c.id + ' ' + c.nm).join(' / ') : 'no committee found']);
+    for (const id of got) { const l = link.get(id) || new Set(); l.add(p.id); link.set(id, l); }
   }
-  const need = new Set(matched.map(m => m.id));
+  // a filer ID claimed by more than one officeholder is not linked
+  const linkOf = id => { const l = link.get(id); return l && l.size === 1 ? [...l][0] : null; };
 
-  // ---- reports per committee, 2025-26, latest filing (amendment) per election year + cycle
+  // ---- the latest version of each report: filer + election year + cycle
   const reps = new Map();
   for (const r of rows) {
-    if (!need.has(r.id) || r.y < 2024) continue;
+    if (!cand.has(r.id)) continue;
     const k = r.id + '|' + r.y + '|' + r.cyc;
     const o = reps.get(k);
     if (!o || r.sub > o.sub || (r.sub === o.sub && +r.cfid > +o.cfid)) reps.set(k, r);
   }
-  const use = new Set([...reps.values()].map(r => r.cfid));
+  const use = new Map([...reps.values()].map(r => [r.cfid, r]));
 
-  // ---- detail files: itemized contributions, other receipts, expenditures per report
-  const agg = new Map(); const A = id => { let a = agg.get(id); if (!a) agg.set(id, a = { contrib: 0, inkind: 0, receipts: 0, spent: 0, items: [] }); return a; };
+  // ---- detail files: per report sums, per filer-year contributors / payees / dates
+  const agg = new Map(); const A = cf => { let a = agg.get(cf); if (!a) agg.set(cf, a = { contrib: 0, inkind: 0, receipts: 0, spent: 0, n: 0 }); return a; };
+  const fy = new Map(); const FY = r => { const k = r.id + '|' + r.y; let e = fy.get(k); if (!e) fy.set(k, e = { contributors: new Map(), payees: new Map(), from: null, to: null }); return e; };
+  const span = (e, d) => { if (!d) return; if (!e.from || d < e.from) e.from = d; if (!e.to || d > e.to) e.to = d; };
   const bad = {};
-  for (const y of ['2025', '2026']) {
+  const pre = cf => use.has(cf);
+  for (const y of YEARS) {
     bad['contrib' + y] = await each(dir[y]('contrib'), 26, f => {
-      if (!use.has(f[0])) return;
+      const r = use.get(f[0]); if (!r) return;
       const amt = L.num(f[20] || 0) + L.num(f[22] || 0) + L.num(f[24] || 0);
-      const a = A(f[0]);
-      if (/^II/.test(f[5])) { a.inkind += amt; return; }        // Schedule II: in-kind contributions (no cash)
-      a.contrib += amt; a.items.push([ent(f[6]).trim().replace(/\s+/g, ' '), amt]);
-    });
-    bad['receipt' + y] = await each(dir[y]('receipt'), 14, f => { if (use.has(f[0])) A(f[0]).receipts += L.num(f[13]); });
-    bad['expense' + y] = await each(dir[y]('expense'), 14, f => { if (use.has(f[0])) A(f[0]).spent += L.num(f[12]); });
+      const a = A(f[0]); a.n++;
+      if (/^II/.test(f[5])) a.inkind += amt;            // Schedule II: in-kind contributions (no cash)
+      else a.contrib += amt;
+      const e = FY(r);
+      for (const d of [f[19], f[21], f[23]]) span(e, iso(d));
+      const nm = clean(f[6]) || '(no name filed)', place = [clean(f[9]), clean(f[10])].filter(Boolean).join(', ');
+      const job = [clean(f[13]), clean(f[12])].filter(Boolean).join(' / ');
+      const k = norm(nm) + '|' + place.toUpperCase();
+      const c = e.contributors.get(k) || [nm, 0, 0, place, job];
+      c[1] += amt; c[2]++; if (!c[4] && job) c[4] = job;
+      e.contributors.set(k, c);
+    }, pre);
+    bad['receipt' + y] = await each(dir[y]('receipt'), 14, f => { const r = use.get(f[0]); if (!r) return; A(f[0]).receipts += L.num(f[13]); A(f[0]).n++; span(FY(r), iso(f[12])); }, pre);
+    bad['expense' + y] = await each(dir[y]('expense'), 14, f => {
+      const r = use.get(f[0]); if (!r) return;
+      const amt = L.num(f[12]); A(f[0]).spent += amt; A(f[0]).n++;
+      const e = FY(r); span(e, iso(f[11]));
+      const nm = clean(f[5]) || '(no name filed)', k = norm(nm);
+      const p = e.payees.get(k) || [nm, 0, 0, new Set()];
+      p[1] += amt; p[2]++; const ds = clean(f[13]); if (ds && p[3].size < 5) p[3].add(ds);
+      e.payees.set(k, p);
+    }, pre);
+    console.log('read', y);
   }
 
-  const filers = [], checks = [], notes = [];
-  for (const { p, id } of matched) {
-    // the regular reports (cycles 1-7) in calendar order. Special-election reports (cycles 8/9) overlap them (the next
-    // regular report starts from the same beginning balance) and are not chained. A filing that states no balance and
-    // has no entries at all (beginning 0, nothing itemized) carries no figures and is skipped.
-    const all = [...reps.values()].filter(r => r.id === id);
-    const empty = r => { const a = agg.get(r.cfid); return r.begin === 0 && r.monetary === 0 && (!a || (!a.items.length && !a.inkind && !a.receipts && !a.spent)); };
-    const chain = all.filter(r => r.cyc <= 7 && END[r.y] && END[r.y][r.cyc]).sort((a, b) => END[a.y][a.cyc] < END[b.y][b.cyc] ? -1 : 1);
-    const prior = chain.filter(r => r.y === 2024).pop();
-    const cur = chain.filter(r => r.y >= 2025 && !empty(r));
-    if (!cur.length) { notes.push(`${p.name}: no 2025-26 report`); continue; }
-    const first = cur[0];
-    const from = first.y === 2025 && prior && prior.cyc === 7 ? '2025-01-01' : prior ? nextDay(END[prior.y][prior.cyc]) : /^2025/.test(id) ? '2025-01-01' : null;
-    if (!from) { notes.push(`${p.name}: no 2024 report, so the start of the first 2025 report is not known; left out`); continue; }
-    // reports whose closing balance is stated (as the next report's beginning) are the period we can verify
-    const done = [];
-    for (let i = 0; i + 1 < cur.length; i++) {
-      const r = cur[i], n = cur[i + 1], a = agg.get(r.cfid) || A(r.cfid);
+  // ---- checks: chain of regular reports (cycles 1-7) per filer, a report with no balance and no entries skipped
+  const checks = [];
+  const label = y => `${y} election year`;
+  const byFiler = new Map();
+  for (const r of reps.values()) { const a = byFiler.get(r.id) || []; a.push(r); byFiler.set(r.id, a); }
+  const nameOf = new Map();
+  for (const [id, rs] of byFiler) {
+    const empty = r => { const a = agg.get(r.cfid); return r.begin === 0 && r.monetary === 0 && (!a || !a.n); };
+    const chain = rs.filter(r => r.cyc <= 7 && !empty(r)).sort((a, b) => a.y - b.y || a.cyc - b.cyc);
+    for (let i = 0; i + 1 < chain.length; i++) {
+      const r = chain[i], n = chain[i + 1]; if (n.y - r.y > 1) continue;
+      const a = agg.get(r.cfid) || A(r.cfid);
       const ours = r2(r.begin + r.monetary + a.contrib + a.receipts - a.spent);
-      checks.push({ who: p.id, what: `${r.y} cycle ${r.cyc} report: beginning ${r.begin} + contributions + receipts − expenditures = beginning of ${n.y} cycle ${n.cyc} report`, ours, official: r2(n.begin) });
-      done.push(r);
+      const who = linkOf(id) || recName(rs, r.y);
+      checks.push({ who, cycle: label(r.y), committee: recName(rs, r.y) + ` (filer ID ${id})`, what: `${r.y} cycle ${r.cyc} report: beginning ${r.begin} + contributions + receipts − expenditures = beginning of ${n.y} cycle ${n.cyc} report`, ours, official: r2(n.begin) });
     }
-    if (!done.length) { notes.push(`${p.name}: only one 2025-26 report, its closing balance is not stated yet`); continue; }
-    const last = done[done.length - 1], after = cur[done.length];
-    let raised = 0, spent = 0; const tot = new Map();
-    for (const r of done) {
-      const a = agg.get(r.cfid);
-      raised += r.monetary + a.contrib + a.receipts; spent += a.spent;
-      for (const [n, v] of a.items) { const k = norm(n); const e = tot.get(k) || [n, 0]; e[1] += v; tot.set(k, e); }
-    }
-    const nm = all[all.length - 1].name;
-    filers.push({
-      name: p.name, office: p.office, district: p.district, party: p.party, committee: nm, id: p.id,
-      from, to: END[last.y][last.cyc],
-      raised: r2(raised), spent: r2(spent), cash: r2(after.begin),
-      top: [...tot.values()].map(([n, v]) => [n, r2(v)]).sort((a, b) => b[1] - a[1]).slice(0, 10),
-      src: { url: 'https://www.campaignfinanceonline.pa.gov/Pages/CFReportSearch.aspx', label: `PA Department of State campaign finance reports, filer ID ${id}` },
-    });
   }
-  for (const [p, why] of unmatched) notes.push(`${p.name} (${p.office} ${p.district || ''}): ${why}`);
+  function recName(rs, y) { const k = rs[0].id + '|' + y; if (!nameOf.has(k)) { const ry = rs.filter(r => r.y === y).sort((a, b) => a.cyc - b.cyc); nameOf.set(k, (ry[ry.length - 1] || rs[rs.length - 1]).name); } return nameOf.get(k); }
+
+  // ---- one record per filer per election year
+  const filers = [];
+  for (const [id, rs] of [...byFiler].sort((a, b) => a[0] < b[0] ? -1 : 1)) {
+    const years = [...new Set(rs.map(r => r.y))].sort();
+    for (const y of years) {
+      const ry = rs.filter(r => r.y === y).sort((a, b) => a.cyc - b.cyc);
+      const lastR = ry[ry.length - 1];
+      const allY = byId.get(id).filter(r => r.y === y);
+      // as filed on that year's reports; a committee that states none that year: the nearest year's report that does
+      const near = byId.get(id).slice().sort((a, b) => Math.abs(a.y - y) - Math.abs(b.y - y) || b.y - a.y);
+      const pick = k => { for (let i = ry.length - 1; i >= 0; i--) if (ry[i][k]) return ry[i][k]; const o = allY.find(r => r[k]) || near.find(r => r.office && r[k]); return o ? o[k] : null; };
+      let raised = 0, spent = 0, contrib = 0, unit = 0, inkind = 0, receipts = 0;
+      for (const r of ry) { const a = agg.get(r.cfid) || { contrib: 0, inkind: 0, receipts: 0, spent: 0 }; unit += r.monetary; contrib += a.contrib; inkind += a.inkind; receipts += a.receipts; spent += a.spent; }
+      raised = unit + contrib + receipts;
+      const e = fy.get(id + '|' + y) || { contributors: new Map(), payees: new Map(), from: null, to: null };
+      const contributors = [...e.contributors.values()].map(c => [c[0], r2(c[1]), c[2], c[3], c[4]]).sort((a, b) => b[1] - a[1]);
+      const name = lastR.name;
+      const lid = linkOf(id);
+      const rp = roster.find(p => p.id === lid);
+      filers.push({
+        name: rp ? rp.name : name, office: pick('office'), district: pick('dist'), party: pick('party'),
+        committee: name + ` (filer ID ${id})`, filer_id: id, filer_type: lastR.type === '1' ? 'Candidate' : lastR.type === '2' ? 'Committee' : lastR.type || null,
+        id: lid, cycle: label(y), from: e.from, to: e.to,
+        reports: ry.map(r => `cycle ${r.cyc}${r.amend === 'Y' ? ' (amended)' : ''}${r.term === 'Y' ? ' (termination)' : ''}`),
+        beginning: ry[0].begin, raised: r2(raised), spent: r2(spent), cash: null,
+        unitemized_monetary: r2(unit), itemized_contributions: r2(contrib), in_kind: r2(inkind), other_receipts: r2(receipts),
+        top: contributors.filter(c => c[1] > 0).slice(0, 10).map(c => [c[0], c[1]]),
+        contributors,
+        payees: [...e.payees.values()].map(p => [p[0], r2(p[1]), p[2], [...p[3]].join('; ')]).sort((a, b) => b[1] - a[1]),
+        src: { url: 'https://www.campaignfinanceonline.pa.gov/Pages/CFReportSearch.aspx', label: `PA Department of State campaign finance reports, filer ID ${id}, ${y}` },
+      });
+    }
+  }
+  const linkedIds = new Set(filers.filter(f => f.id).map(f => f.id));
   console.log('unparsed lines', JSON.stringify(bad));
-  console.log(notes.join('\n'));
+  console.log('filer records', filers.length, 'filer IDs', byFiler.size, 'linked records', filers.filter(f => f.id).length, 'officeholders linked', linkedIds.size, 'of', roster.length,
+    'contributor rows', filers.reduce((s, f) => s + f.contributors.length, 0), 'payee rows', filers.reduce((s, f) => s + f.payees.length, 0));
+  for (const [p, why] of unmatched) console.log('unlinked officeholder:', p.name, p.office, p.district || '', why);
   L.write(ST, {
     authority: 'Pennsylvania Department of State, Bureau of Campaign Finance and Lobbying Disclosure',
-    cycle: '2025–26',
+    cycle: YEARS.map(label).join(', '),
     sources: [
-      { label: 'PA Department of State: Full Campaign Finance Report Export (2024, 2025, 2026)', url: PAGE },
-      { label: 'PA Department of State: campaign finance reporting dates', url: CAL },
+      { label: `PA Department of State: Full Campaign Finance Report Export (${YEARS[0]}–${YEARS[YEARS.length - 1]})`, url: PAGE },
+      ...YEARS.map(y => ({ label: `PA Department of State campaign finance export, ${y}`, url: BASE + y + '.zip' })),
     ],
     filers, checks,
+    notes: [
+      'Filers: every filer ID in the Department of State export that names an office on any report (candidates and candidate committees), one record per filer per election year 2016–2026.',
+      'raised = unitemized monetary contributions stated on each report + itemized monetary contributions + other receipts; spent = itemized expenditures; in-kind contributions are listed separately.',
+      'contributors = every itemized contribution (incl. in-kind) summed per contributor name and city/state as filed; payees = every itemized expenditure summed per payee.',
+    ],
   });
 })();

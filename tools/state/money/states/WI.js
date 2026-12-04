@@ -140,11 +140,11 @@ async function main() {
 
   // filer-cycle accumulators
   const fc = new Map();
-  const acc = (ac, cycle) => { const k = ac + '|' + cycle; let e = fc.get(k); if (!e) fc.set(k, e = { ac, cycle, raised: 0, spent: 0, donors: new Map(), payees: new Map(), kinds: {} }); return e; };
+  const acc = (ac, cycle) => { const k = ac + '|' + cycle; let e = fc.get(k); if (!e) fc.set(k, e = { ac, cycle, raised: 0, spent: 0, donors: new Map(), payees: new Map(), kinds: {}, lo: null, hi: null, loose: 0 }); return e; };
 
   const { files, notes } = await slices();
-  let txRows = 0, used = 0, unmatched = 0, otherReg = 0; const why = {};
-  const anyRep = new Map(reports.map(r => { const s = [...r.reportSubmissions].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]; const p = period.get(r.id); return [r.id, { code: s ? s.reportType.code : 'none', y: p && p.end ? Number(p.end.slice(0, 4)) : 0 }]; }));
+  let txRows = 0, used = 0, unmatched = 0, loose = 0, preScope = 0, otherReg = 0; const why = {};
+  const anyRep = new Map(reports.map(r => { const s = [...r.reportSubmissions].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]; const p = period.get(r.id); const end = p && p.end ? (s && p.end > s.createdAt.slice(0, 10) ? s.createdAt.slice(0, 10) : p.end) : null; return [r.id, { code: s ? s.reportType.code : 'none', y: end ? Number(end.slice(0, 4)) : 0, end }]; }));
   const seen = new Set();
   for (const f of files) {
     let T = null;
@@ -152,20 +152,30 @@ async function main() {
       if (!T) { T = Object.fromEntries(r.map((k, i) => [k, i])); continue; }
       if (r.length < 50) continue; txRows++;
       const id = r[T.ID]; if (seen.has(id)) continue; seen.add(id);
-      const ac = r[T['Registrant ID']]; if (!byCmte.has(ac)) { otherReg++; continue; }
+      const ac = r[T['Registrant ID']]; if (!byAssigned.has(ac)) { otherReg++; continue; }
       const ids = [...String(r[T.Reports]).matchAll(/\(ID: (\d+)\)/g)].map(m => rep.get(Number(m[1]))).filter(x => x && x.ac === ac && !x.noAct);
+      let R = null, cyLabel;
       if (!ids.length) {
         unmatched++;
         const tags = [...String(r[T.Reports]).matchAll(/\(ID: (\d+)\)/g)].map(m => anyRep.get(Number(m[1]))).filter(Boolean);
         const k = !tags.length ? 'no report in Sunshine reports list' : tags.some(x => x.y < 2015) ? 'reports ending before 2015' : tags.map(x => x.code).sort().join('+');
-        why[k] = (why[k] || 0) + 1; continue;
+        why[k] = (why[k] || 0) + 1;
+        // not on a balance-bearing report (72-hour report only, a no-activity report, or no report at all): still published,
+        // in the cycle of its earliest report's period end, else of its own date; it takes no part in the balance checks
+        const ends = tags.map(x => x.end).filter(Boolean).sort();
+        const when = ends[0] || iso(r[T.Date]);
+        if (!when || cycleOf(when).e < FIRST_CYCLE_END) { preScope++; continue; }
+        cyLabel = cycleOf(when).label; loose++;
+      } else {
+        R = ids.reduce((m, x) => (x.end < m.end || (x.end === m.end && x.start < m.start) ? x : m));
+        used++; cyLabel = R.cycle;
       }
-      const R = ids.reduce((m, x) => (x.end < m.end || (x.end === m.end && x.start < m.start) ? x : m));
-      used++;
       const a = cents(r[T.Amount]); const type = r[T['Transaction Type']]; const cat = r[T['Transaction Category']];
       const cash = !NONCASH.has(cat);
-      if (cash) { if (type === 'Contribution') R.inc += a; else R.out += a; }
-      const e = acc(ac, R.cycle);
+      if (cash && R) { if (type === 'Contribution') R.inc += a; else R.out += a; }
+      const e = acc(ac, cyLabel);
+      const td = iso(r[T.Date]); if (td) { if (!e.lo || td < e.lo) e.lo = td; if (!e.hi || td > e.hi) e.hi = td; }
+      if (!R) e.loose++;
       if (type === 'Contribution') {
         e.raised += a;
         const et = r[T['Contributor Entity Type']];
@@ -188,12 +198,32 @@ async function main() {
   }
 
   // roster links: candidate name (first + last) and a ballot event for the roster office/district
-  const link = new Map(); const rosterLeft = [];
+  const link = new Map(); const rosterLeft = [], nameOnly = [];
   for (const p of roster) {
-    const words = fold(p.name.replace(/,.*$/, '').replace(/"[^"]*"/g, '')).split(' '), last = words[words.length - 1], first = words[0];
+    const words = fold(p.name.replace(/,.*$/, '').replace(/"[^"]*"/g, '')).split(' ').filter(w => !/^(JR|SR|II|III|IV)$/.test(w)), last = words[words.length - 1], first = words[0];
     const office = ROSTER_OFFICE[p.office];
-    const hits = cmtes.filter(c => (c.eventConnections || []).some(e => e.office && e.office.name === office && (!/^State (Senate|Assembly)$/.test(office) || new RegExp(`District No\\. 0*${Number(p.district)}$`).test((e.district || {}).name || '')))
-      && (c.entityConnections || []).some(e => e.connectionType.isCandidate && fold(e.entity.name).split(' ').includes(last) && fold(e.entity.name).split(' ').includes(first)));
+    const seat = c => (c.eventConnections || []).some(e => e.office && e.office.name === office && (!/^State (Senate|Assembly)$/.test(office) || new RegExp(`District No\\. 0*${Number(p.district)}$`).test((e.district || {}).name || '')));
+    const candWords = c => (c.entityConnections || []).filter(e => e.connectionType.isCandidate).map(e => fold(e.entity.name).split(' '));
+    const lastHit = cmtes.filter(c => seat(c) && candWords(c).some(w => w.includes(last)));
+    // certain: same office/district, same last name, and the same first name (or one a short form of the other, e.g.
+    // Chris / Christopher, Dan / Daniel); otherwise (nicknames such as Chuck / Charles) only when exactly one candidate of
+    // that last name holds a committee whose ballot event for this seat is 2020 or later
+    let hits = lastHit.filter(c => candWords(c).some(w => w.includes(last) && w.some(x => x !== last && (x.startsWith(first) || first.startsWith(x)) && Math.min(x.length, first.length) >= 3)));
+    if (!hits.length) {
+      const recent = lastHit.filter(c => (c.eventConnections || []).some(e => e.event && e.event.date >= '2020'));
+      if (new Set(lastHit.map(c => candWords(c).map(w => w.join(' ')).join('|'))).size === 1 && recent.length) hits = lastHit;
+    }
+    if (!hits.length) {
+      // Sunshine keeps only a committee's latest ballot event, so an officeholder now running for another office (or a
+      // redrawn district) has no committee registered for the seat held. Linked when exactly one candidate in the whole
+      // State Candidate registry carries this first + last name and has a ballot event in 2020 or later.
+      const byName = cmtes.filter(c => candWords(c).some(w => w[0] === first && w[w.length - 1] === last));
+      const persons = new Set(byName.map(c => candWords(c).filter(w => w[0] === first && w[w.length - 1] === last).map(w => w.join(' ')).join('|')));
+      if (persons.size === 1 && byName.some(c => (c.eventConnections || []).some(e => e.event && e.event.date >= '2020'))) {
+        hits = byName;
+        nameOnly.push(`${p.name} (${office}${p.district ? ' ' + p.district : ''}) → ${byName.map(c => `${c.entity.name.trim()} (${c.assignedCommitteeId}), registered for ${(c.eventConnections || []).map(e => [e.office && e.office.name, e.district && e.district.name !== (e.office && e.office.name) ? e.district.name : null].filter(Boolean).join(', ')).filter(Boolean).join('; ')}`).join('; ')}`);
+      }
+    }
     if (!hits.length) { rosterLeft.push(`${p.name} (${office}${p.district ? ' ' + p.district : ''})`); continue; }
     for (const c of hits) { if (link.has(c.assignedCommitteeId) && link.get(c.assignedCommitteeId).id !== p.id) throw new Error('committee linked twice ' + c.assignedCommitteeId); link.set(c.assignedCommitteeId, p); }
   }
@@ -205,8 +235,10 @@ async function main() {
   };
 
   const filers = [], checks = [];
-  let contribRows = 0, payeeRows = 0;
-  for (const [ac, reps] of byCmte) {
+  let contribRows = 0, payeeRows = 0, looseFilers = 0;
+  const allAc = new Set([...byCmte.keys(), ...[...fc.values()].map(e => e.ac)]);
+  for (const ac of allAc) {
+    const reps = byCmte.get(ac) || [];
     const c = byAssigned.get(ac);
     if (!c) { notes.push(`reports for registrant ${ac} with no State Candidate registrant record`); continue; }
     const candE = (c.entityConnections || []).find(e => e.connectionType.isCandidate);
@@ -221,17 +253,18 @@ async function main() {
     // data: 560 of 604 overlapping current-system reports, against 10 of 585 for the report ending before July 1).
     stating.forEach((r, i) => {
       const tag = `${r.cycle} · ${c.entity.name.trim()} (${ac}) report ${r.id} ${r.name} (${r.start}–${r.end})`;
-      checks.push({ who, what: `${tag}: stated beginning balance + cash receipts − cash disbursements = stated ending balance`, ours: money(cents(r.sub.startBalance) + r.inc - r.out), official: money(cents(r.sub.endBalance)) });
+      const committee = `${c.entity.name.trim()} (${ac})`;
+      checks.push({ who, cycle: r.cycle, committee, what: `${tag}: stated beginning balance + cash receipts − cash disbursements = stated ending balance`, ours: money(cents(r.sub.startBalance) + r.inc - r.out), official: money(cents(r.sub.endBalance)) });
       const prev = stating[i - 1];
-      if (prev) checks.push({ who, what: `${tag}: beginning balance = ending balance of report ${prev.id} ${prev.name} (${prev.end})`, ours: money(cents(prev.sub.endBalance)), official: money(cents(r.sub.startBalance)) });
+      if (prev) checks.push({ who, cycle: r.cycle, committee, what: `${tag}: beginning balance = ending balance of report ${prev.id} ${prev.name} (${prev.end})`, ours: money(cents(prev.sub.endBalance)), official: money(cents(r.sub.startBalance)) });
     });
-    const cycles = [...new Set(reps.map(r => r.cycle))];
+    const cycles = [...new Set([...reps.map(r => r.cycle), ...[...fc.values()].filter(e => e.ac === ac).map(e => e.cycle)])].sort();
     for (const cy of cycles) {
       const rs = reps.filter(r => r.cycle === cy);
-      const e = fc.get(ac + '|' + cy) || { raised: 0, spent: 0, donors: new Map(), payees: new Map(), kinds: {} };
+      const e = fc.get(ac + '|' + cy) || { raised: 0, spent: 0, donors: new Map(), payees: new Map(), kinds: {}, lo: null, hi: null, loose: 0 };
       // cash on hand: the last stated ending balance as of the cycle's last report (carried from an earlier report when
       // the committee filed only no-activity reports since)
-      const lastBal = stating.filter(r => r.end <= rs[rs.length - 1].end).pop();
+      const lastBal = rs.length ? stating.filter(r => r.end <= rs[rs.length - 1].end).pop() : null;
       const ev = eventFor(c, Number(cy.slice(0, 4)) + 1);
       const office = ev ? ev.office.name : null;
       const dm = ev && ev.district ? /District No\. 0*(\d+)$/.exec(ev.district.name) : null;
@@ -239,17 +272,21 @@ async function main() {
       const contributors = [...e.donors.values()].sort((a, b) => b.c - a.c).map(d => [d.name, money(d.c), d.n, d.place, [...d.occ.entries()].sort((a, b) => b[1] - a[1]).map(x => x[0]).slice(0, 1).join('') || '']);
       const payees = [...e.payees.values()].sort((a, b) => b.c - a.c).map(x => [x.name, money(x.c), x.n, [...x.pur.entries()].sort((a, b) => b[1] - a[1]).map(y => y[0])[0] || '']);
       contribRows += contributors.length; payeeRows += payees.length;
-      filers.push({ name: cand, office: p ? p.office : office, district: p ? (p.district || null) : district, party: p ? p.party : (c.party && c.party.name) || null,
+      if (e.loose) looseFilers++;
+      filers.push({ name: cand, office, district, party: (c.party && c.party.name) || (p ? p.party : null),
         committee: `${c.entity.name.trim()} (${ac})`, id: p ? p.id : null, cycle: cy,
-        from: rs.reduce((m, r) => (r.start < m ? r.start : m), rs[0].start), to: rs[rs.length - 1].end,
+        from: rs.length ? rs.reduce((m, r) => (r.start < m ? r.start : m), rs[0].start) : e.lo, to: rs.length ? rs[rs.length - 1].end : e.hi,
         raised: money(e.raised), spent: money(e.spent), cash: lastBal ? money(cents(lastBal.sub.endBalance)) : null,
         top: contributors.slice(0, 10).map(x => [x[0], x[1]]), contributors, payees,
         kinds: Object.fromEntries(Object.entries(e.kinds).map(([k, v]) => [k, money(v)])),
         src: { url: `${SITE}/browse-data/registrant/${c.entity.id}`, label: `Wisconsin Ethics Commission Sunshine, ${c.entity.name.trim()} (registrant ${ac})` } });
     }
   }
-  notes.push(`${txRows} State Candidate transaction rows dated ${TX_FROM} on; ${used} counted on a balance-bearing report; ${unmatched} not on any balance-bearing 2015+ report of their committee (${Object.entries(why).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}: ${v}`).join(', ')}); ${otherReg} for registrants with no report in range`);
+  notes.push(`${txRows} State Candidate transaction rows dated ${TX_FROM} on (${seen.size} distinct); ${used} counted on a balance-bearing report; ${unmatched} not on any balance-bearing 2015+ report of their committee (${Object.entries(why).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}: ${v}`).join(', ')}), of which ${loose} fall in the 2015–16 cycle or later and are published in their cycle's totals and contributor/payee lists (on ${looseFilers} filer records; they take no part in the balance checks) and ${preScope} belong to periods before 2015–16; ${otherReg} for registrants missing from the State Candidate registrant list`);
   if (noPeriod) notes.push(`${noPeriod} reports missing from the Reports CSV period list (skipped)`);
+  const silent = cmtes.filter(c => !allAc.has(c.assignedCommitteeId) && (c.eventConnections || []).some(e => e.event && e.event.date >= '2015'));
+  if (silent.length) notes.push(`${silent.length} State Candidate registrants with a 2015-or-later ballot event have filed no report or transaction in Sunshine: ${silent.map(c => `${c.entity.name.trim()} (${c.assignedCommitteeId})`).join('; ')}`);
+  if (nameOnly.length) notes.push('officeholders linked by their unique name in the State Candidate registry (committee registered for another office or district): ' + nameOnly.join('; '));
   if (rosterLeft.length) notes.push('officeholders with no committee tied to their current office/district: ' + rosterLeft.join('; '));
   console.log(notes.join('\n'));
   console.log('contributor rows', contribRows, 'payee rows', payeeRows, 'linked filer records', filers.filter(f => f.id).length, 'linked officeholders', new Set(filers.filter(f => f.id).map(f => f.id)).size, '/', roster.length);

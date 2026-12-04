@@ -140,6 +140,105 @@ function firstOk(rosterName, c) {
 }
 const OFFICE = { upper: 'State Senator', lower: 'State Representative' };
 
+// ---- 2016 and 2018 election cycles: the Secretary of State's campaign finance archive (archive.sos.idaho.gov/ELECT/Finance),
+// one workbook of every candidate's itemized contributions and one of expenditures per election year, as filed. The archive
+// states no totals, so these cycles carry no checks. The 2020-2022 cycles' itemized records are only in the state's legacy
+// search site, which refuses scripted access (listed in scratchpad/money/blocked/ID.json).
+const ARCH = 'https://archive.sos.idaho.gov/ELECT/Finance/';
+const LEG = [
+  { y: '2016', cont: '2016/2016_cand_cont.xlsx', exp: '2016/2016_cand_expend.xlsx' },
+  // 2018: the index's candidate workbooks; the 2018 page's own 2018_cand_cont / 2018_cand_expend (statewide candidates'
+  // 2017-2018 records) are read too and only their records the index workbooks do not already hold are added
+  { y: '2018', cont: '2018/candidate_contributions.xlsx', exp: '2018/candidate_expenditures.xlsx', cont2: '2018/2018_cand_cont.xlsx', exp2: '2018/2018_cand_expend.xlsx' },
+];
+function legacyRows(rel) {
+  const f = path.join(RAW, ST, 'legacy', rel.replace('/', '_'));
+  if (!fs.existsSync(f) || !fs.statSync(f).size) { fs.mkdirSync(path.dirname(f), { recursive: true }); execFileSync('curl.exe', ['-s', '-f', '-L', '--max-time', '300', '-o', f, ARCH + rel], { windowsHide: true }); }
+  const X = require(path.join(__dirname, '../../../node_modules/xlsx'));
+  const wb = X.readFile(f);
+  // header names as printed, trimmed (" Amount ")
+  return X.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { raw: true, defval: '' }).map(r => Object.fromEntries(Object.entries(r).map(([k, v]) => [k.trim(), typeof v === 'string' ? ws(v) : v])));
+}
+// Excel serial day numbers, or "mm/dd/yyyy" text in some workbooks
+const xd = n => { if (typeof n === 'number') { const d = new Date(Math.round((n - 25569) * 864e5)); return isNaN(d) ? null : d.toISOString().slice(0, 10); } return mdy(n); };
+const amt = v => Math.round(Number(String(v).replace(/[$,\s]/g, '')) * 100);
+// one record of either layout: candidate, office, date, amount, counterparty name, city/state, type, purpose
+function legRec(r, kind) {
+  const g = (...k) => { for (const x of k) if (r[x] !== undefined && r[x] !== '') return r[x]; return ''; };
+  const cand = { last: g('CandLast', 'LastName'), first: g('CandFirst', 'FirstName'), middle: g('CandMiddle', 'MiddleName'), suffix: g('CandSuffix'), party: g('Party', 'PartyName'), office: g('Office', 'OfficeName'), district: g('District') };
+  const company = kind === 'c' ? g('Contributor Committee/Company', 'Contributor Committee/Company Name') : g('Recipient Committee/Company', 'Recipient Committee/Company Name');
+  let who;
+  if (kind === 'c') who = company || (r.ContrCP === 'Company' ? g('ContributorName') : ws([g('ContributorFirstName'), g('ContributorMiddleName'), g('ContributorName', 'ContributorLastName'), g('ContributorSuffix')].filter(Boolean).join(' ')));
+  else who = company || (r.ExpenCP === 'Company' ? g('RecipientName') : ws([g('RecipientFirst', 'RecipientFirstName'), g('RecipientMiddle', 'RecipientMiddleName'), g('RecipientName', 'RecipientLastName'), g('RecipientSuffix')].filter(Boolean).join(' ')));
+  return {
+    cand, who: ws(who), date: kind === 'c' ? g('ContrDate', 'ContributorDate') : g('ExpenDate', 'RecipientDate'),
+    cents: amt(kind === 'c' ? g('ContrAmount', 'ContributorAmount') : g('ExpenAmount', 'Amount')),
+    place: ws([g('ContributorCity', 'City', 'RecipientCity'), g('ContributorState', 'State', 'RecipientState')].filter(Boolean).join(', ')),
+    type: kind === 'c' ? g('ContrType', 'Contribution Type') : g('ExpenType', 'Expenditure Type'),
+    purpose: [g('PurposeCodeOneDescription', 'Purpose Code 1 Description'), g('PurposeCodeTwoDescription', 'Purpose Code 2 Description'), g('Purpose Code 3 Description', 'PurposeCodeThreeDescription')].filter(Boolean).join(' / '),
+  };
+}
+// records of the second file that the first does not already hold (as a multiset of candidate|date|amount|counterparty)
+function addMissing(a, b) {
+  const k = x => [x.cand.last.toUpperCase(), xd(x.date), x.cents, x.who.toUpperCase()].join('|'), n = new Map();
+  for (const x of a) n.set(k(x), (n.get(k(x)) || 0) + 1);
+  const extra = []; for (const x of b) { const c = n.get(k(x)) || 0; if (c) n.set(k(x), c - 1); else extra.push(x); }
+  return extra;
+}
+function legacy(roster, filers, notes) {
+  const years = [];
+  for (const L of LEG) {
+    let C = legacyRows(L.cont).map(r => legRec(r, 'c')), E = legacyRows(L.exp).map(r => legRec(r, 'e'));
+    if (L.cont2) { const x = addMissing(C, legacyRows(L.cont2).map(r => legRec(r, 'c'))); notes.push(`${L.y}: ${x.length} records of ${L.cont2} not in ${L.cont} added`); C = C.concat(x); }
+    if (L.exp2) { const x = addMissing(E, legacyRows(L.exp2).map(r => legRec(r, 'e'))); notes.push(`${L.y}: ${x.length} records of ${L.exp2} not in ${L.exp} added`); E = E.concat(x); }
+    // rows with no candidate are pieces of a wrapped record in the workbook (a purpose description on its own row)
+    const frag = [...C, ...E].filter(x => !x.cand.last);
+    if (frag.length) notes.push(`${L.y}: ${frag.length} workbook rows carry no candidate name or amount (continuation pieces of the row above): ${frag.slice(0, 5).map(x => JSON.stringify(x.cand) + ' ' + x.who).join(' | ')}`);
+    const by = new Map();
+    const keyOf = c => [c.last, c.first, c.middle, c.suffix, c.office, c.district, c.party].map(s => String(s).toUpperCase()).join('|');
+    for (const [kind, list] of [['c', C], ['e', E]]) for (const x of list) {
+      if (!x.cand.last) continue;
+      const k = keyOf(x.cand); if (!by.has(k)) by.set(k, { cand: x.cand, c: [], e: [] }); by.get(k)[kind].push(x);
+    }
+    for (const { cand, c, e } of by.values()) {
+      const name = ws([cand.first, cand.middle, cand.last, cand.suffix].filter(Boolean).join(' '));
+      const pm = /^State Representative, Position ([AB])$/.exec(cand.office);
+      const office = pm ? 'State Representative' : cand.office;
+      const district = pm ? `Legislative District ${cand.district} ${pm[1]}` : office === 'State Senator' && cand.district !== '' ? `Legislative District ${cand.district}` : (cand.district !== '' ? String(cand.district) : null);
+      // officeholder link: the roster member holding this same seat whose last and first name match
+      const ro = roster.find(o => {
+        const off = OFFICE[o.office] || o.office; if (off !== office) return false;
+        const m = /^(\d+)([AB])?$/.exec(String(o.district || ''));
+        if (m && district !== `Legislative District ${m[1]}${m[2] ? ' ' + m[2] : ''}`) return false;
+        return words(o.name).slice(-1)[0] === words(cand.last).slice(-1)[0] && firstOk(o.name, { firstName: cand.first, middleName: cand.middle });
+      });
+      const sumBy = (list, kind) => {
+        const m = new Map();
+        for (const x of list) {
+          const n = x.who || '(name not filed)', k = n.toUpperCase();
+          const v = m.get(k) || m.set(k, kind === 'c' ? [n, 0, 0, x.place || null, null] : [n, 0, 0, {}]).get(k);
+          v[1] += x.cents; v[2]++;
+          if (kind === 'e' && x.purpose) v[3][x.purpose] = (v[3][x.purpose] || 0) + 1;
+        }
+        return [...m.values()].sort((a, b) => b[1] - a[1]).map(v => kind === 'c' ? [v[0], v[1] / 100, v[2], v[3], v[4]] : [v[0], v[1] / 100, v[2], Object.keys(v[3]).sort((a, b) => v[3][b] - v[3][a]).join('; ') || null]);
+      };
+      const contributors = sumBy(c, 'c'), payees = sumBy(e, 'e');
+      const dates = [...c, ...e].map(x => xd(x.date)).filter(Boolean).sort();
+      const kinds = {}; for (const x of c) { const t = x.type || 'Contribution'; kinds[t] = (kinds[t] || 0) + x.cents; }
+      filers.push({
+        name, office, district, party: cand.party || null, committee: null, id: ro ? ro.id : null, cycle: L.y,
+        from: dates[0] || null, to: dates[dates.length - 1] || null,
+        raised: c.reduce((a, x) => a + x.cents, 0) / 100, spent: e.reduce((a, x) => a + x.cents, 0) / 100, cash: null,
+        top: contributors.slice(0, 10).map(v => [v[0], v[1]]), contributors, payees,
+        kinds: Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, v / 100])),
+        src: { url: `${ARCH}${L.cont}`, label: `Idaho Secretary of State campaign finance archive, ${L.y} candidate contributions and expenditures` },
+      });
+    }
+    years.push(L.y);
+  }
+  return years;
+}
+
 function main() {
   const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8'));
   const notes = [], checks = [], filers = [];
@@ -292,12 +391,14 @@ function main() {
     if (!list.length) notes.push(`${name} (${c.office}, ${cycle || 'filing cycle ' + c.filingYear}): registered, no reports filed`);
     filers.push(f);
   }
+  const legacyYears = legacy(roster, filers, notes);
   for (const n of notes) console.log('  note:', n);
   const cyc = [...new Set(regs.map(cycleOf).filter(Boolean))].sort();
   write(ST, {
     authority: 'Idaho Secretary of State (Sunshine campaign finance portal)',
-    cycle: cyc.length ? `${cyc[0]} – ${cyc[cyc.length - 1]}` : null,
+    cycle: cyc.length ? `${legacyYears[0]} – ${cyc[cyc.length - 1]}` : null,
     sources: [
+      ...legacyYears.map(y => ({ label: `Idaho Secretary of State, ${y} candidate contributions and expenditures (campaign finance archive)`, url: `${ARCH}${y}/index.html` })),
       { label: 'Idaho Sunshine portal — candidate registry and filed campaign finance disclosure reports (PDF)', url: `${SITE}/` },
       { label: 'Idaho Sunshine portal — public data download (Contributions and Loans; Expenditures), ' + years[0] + '–' + years[years.length - 1], url: `${SITE}/` },
     ],

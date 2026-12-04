@@ -197,7 +197,8 @@ async function main() {
     const c = L.unzip(L.get(ST, `${PS}/Docs/BulkDataDownloads/${y}_ContributionLoanExtract.csv.zip`, `${y}_ContributionLoanExtract.csv.zip`))[0];
     for (const x of extract(c)) {
       const b = bases.get(x['Org ID']); if (!b || !/^(Monetary|In-Kind Contribution|Pledge|Earmarked Monetary|Earmarked In-Kind)$/.test(x['Receipt Transaction/Contribution Type'])) continue;
-      const yr = +(iso(x['Receipt Date']) || '0').slice(0, 4); if (yr < 2021) continue;
+      // a receipt dated before 2021 on a FirstTuesday report (32 rows, mostly mistyped years) counts in the report's filing year
+      let yr = +(iso(x['Receipt Date']) || '0').slice(0, 4); if (yr < 2021) yr = y;
       const r = rec(b.key, yr, b), amt = cents(x['Receipt Amount']);
       const nm = [x['Contributor or Source Name (Individual Last Name)'], [x['First Name'], x['Middle Name'], x.Suffix].filter(Boolean).join(' ')].filter(Boolean).join(', ');
       add(r.contrib, nm, amt, { where: [x.City, x.State].filter(v => v && v !== '.').join(', '), work: [x.Employer, x.Occupation].filter(Boolean).join(' / ') });
@@ -206,7 +207,7 @@ async function main() {
     const e = L.unzip(L.get(ST, `${PS}/Docs/BulkDataDownloads/${y}_ExpenditureExtract.csv.zip`, `${y}_ExpenditureExtract.csv.zip`))[0];
     for (const x of extract(e)) {
       const b = bases.get(x['Org ID']); if (!b) continue;
-      const yr = +(iso(x['Expenditure Date']) || '0').slice(0, 4); if (yr < 2021) continue;
+      let yr = +(iso(x['Expenditure Date']) || '0').slice(0, 4); if (yr < 2021) yr = y;
       const nm = [x['Payee or Recipient or In-Kind Contributor Name'], [x['First Name'], x['Middle Name'], x.Suffix].filter(Boolean).join(' ')].filter(Boolean).join(', ') || x['Expenditure Transaction Type'];
       add(rec(b.key, yr, b).pay, nm, cents(x['Expenditure Amount']), { purpose: x.Description || x['Expenditure Transaction Type'] });
     }
@@ -228,13 +229,15 @@ async function main() {
   const legBase = new Map(); let noOffice = 0;
   for (const r of legB1.values()) {
     const c = cand.get(r[6]); const desc = c ? c[9].trim() : '';
-    if (!STATE_OFF.test(desc)) { if (!c) noOffice++; continue; }
-    const base = legBase.get(r[6]) || { key: 'leg' + r[6], name: `${c[4].trim()} ${c[5].trim() ? c[5].trim() + ' ' : ''}${c[3].trim()}`.replace(/\s+/g, ' '), office: desc === 'LEGISLATURE' ? 'legislature' : officeOf(desc), district: /^\d+$/.test(c[8].trim()) ? String(+c[8].trim()) : null, party: null, committee: r[0].trim(), legacyId: r[6], src: { url: 'https://www.nebraska.gov/nadc_data/nadc_data.zip', label: `NADC bulk data (previous system): committee ${r[6]} ${r[0].trim()}` } };
+    // a candidate committee with no FORMA1CAND record has no office on file: it ships with office null
+    if (c ? !STATE_OFF.test(desc) : false) continue;
+    if (!c) noOffice++;
+    const base = legBase.get(r[6]) || { key: 'leg' + r[6], name: c ? `${c[4].trim()} ${c[5].trim() ? c[5].trim() + ' ' : ''}${c[3].trim()}`.replace(/\s+/g, ' ') : r[0].trim(), office: !c ? null : desc === 'LEGISLATURE' ? 'legislature' : officeOf(desc), district: c && /^\d+$/.test(c[8].trim()) ? String(+c[8].trim()) : null, party: null, committee: r[0].trim(), legacyId: r[6], src: { url: 'https://www.nebraska.gov/nadc_data/nadc_data.zip', label: `NADC bulk data (previous system): committee ${r[6]} ${r[0].trim()}` } };
     legBase.set(r[6], base);
     const v = Object.fromEntries(F.map((f, i) => [f, Math.round(Number(r[18 + i] || 0) * 100)]));
     rec(base.key, +md(r[16]).slice(0, 4), base).st.push({ sys: 'old', desc: `statement received ${r[9]} (filing type ${r[13]}, nature ${r[14]})`, begin: md(r[16]), end: md(r[17]), v });
   }
-  if (noOffice) notes.push(`${noOffice} statements (2016-2020) of candidate committees with no office in FORMA1CAND could not be placed as state or local and are not included`);
+  if (noOffice) notes.push(`${noOffice} statements (2016-2020) are from candidate committees with no candidate/office record (FORMA1CAND) in the NADC data; they are listed under the committee name with no office`);
   const seenAB = new Set();
   for (const r of rd('formb1ab.txt').slice(1)) {
     const b = legBase.get(r[1]); if (!b) continue; const y = +md(r[5]).slice(0, 4); if (y < 2016 || y > 2020) continue;

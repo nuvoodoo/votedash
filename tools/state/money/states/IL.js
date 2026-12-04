@@ -107,7 +107,7 @@ async function main() {
   const want = new Set(d2.map(t => t.FiledDocID)); const docs = new Map();
   await each(get(ST, BASE + 'FiledDocs.txt'), r => {
     if (!want.has(r('ID'))) return;
-    docs.set(r('ID'), { DocName: r('DocName'), Amend: r('Amend') === 'True', beg: r('RptPdBegDate').slice(0, 10), end: r('RptPdEndDate').slice(0, 10), rcvd: r('RcvdDateTime'), Archived: r('Archived') === 'True' });
+    docs.set(r('ID'), { DocName: r('DocName'), Amend: r('Amend') === 'True', beg: r('RptPdBegDate').slice(0, 10), end: r('RptPdEndDate').slice(0, 10), rcvd: r('RcvdDateTime'), Archived: r('Archived') === 'True', paper: r('Source') === 'D' });
   });
 
   // per committee: reports in period order; one report per identical period (the agency's current version: a report whose
@@ -197,7 +197,7 @@ async function main() {
   for (const o of roster) if (!linkedPeople.has(o.id)) notes.push(`officeholder ${o.name} (${o.office}${o.district ? ' ' + o.district : ''}): no ISBE candidate committee matched by name + office${o.district ? ' + district' : ''} — not linked`);
 
   // filer records + checks
-  const filers = [], checks = [], keyOf = new Map();
+  const filers = [], checks = [], keyOf = new Map(), paper = [];
   for (const e of plan) {
     const m = cmtes.get(e.cid), cs = candsOf.get(e.cid), o = linkOf(e.cid);
     // the committee's candidates: candidate records whose surnames share a word are taken as one person, named by the
@@ -210,7 +210,8 @@ async function main() {
     const who = o ? o.id : ps.map(c => clean(`${c.FirstName} ${c.LastName}`)).join(' / ');
     for (const r of e.reps) {
       const t = r.t, s = e.sums.get(t.FiledDocID).cur, sa = e.sums.get(t.FiledDocID).arch;
-      const tag = `${prefix} ${r.d.DocName}${r.d.Amend ? ' (amended)' : ''} ${r.d.beg}..${r.d.end} (document ${t.FiledDocID})`;
+      const tag = `${prefix} ${r.d.DocName}${r.d.Amend ? ' (amended)' : ''} ${r.d.beg}..${r.d.end} (document ${t.FiledDocID}${r.d.paper ? ', filed on paper' : ''})`;
+      if (r.d.paper) paper.push({ committee: e.cid, document: t.FiledDocID, report: r.d.DocName, period: `${r.d.beg}..${r.d.end}`, url: `${SITE}D2Quarterly.aspx?id=${t.FiledDocID}` });
       for (const [p, [col, label]] of Object.entries(PART)) {
         const archNote = sa[p] ? ` [archived itemized rows on this report: $${usd(sa[p])}]` : '';
         checks.push({ who, what: `${tag}: itemized ${label} (${p}) = stated itemized line${archNote}`, ours: usd(s[p] || 0), official: usd(t[col]) });
@@ -240,6 +241,12 @@ async function main() {
     };
     filers.push(f); keyOf.set(f, prefix);
   }
+  // paper filings (FiledDocs Source "D"): ISBE keys their D-2 totals but publishes no itemized rows for them in Receipts.txt /
+  // Expenditures.txt (none of the agency's paper-filed D-2 reports since 2015 has a row); the itemization is in the scanned report
+  if (paper.length) {
+    notes.push(`${paper.length} of these D-2 reports were filed on paper. ISBE publishes their stated totals in its data files and their itemized receipts and expenditures as the scanned reports.`);
+    fs.writeFileSync(path.join(RAW, ST, 'paper_reports.json'), JSON.stringify(paper, null, 1));
+  }
   if (docArchUsed) notes.push(`${docArchUsed} D-2 reports are current in D2Totals.txt (not archived) while their filed document is marked archived in FiledDocs.txt; they are used where no other current report covers the same period`);
   for (const [t, s] of Object.entries(otherTypes)) notes.push(`${s.size} committees of type "${t}" are linked to state-office candidates; they are not candidate committees and are not included`);
 
@@ -262,8 +269,10 @@ async function main() {
   });
   // write() attaches failing checks by id/name, which repeats across a committee's cycles; keep each filer's own
   for (const f of out.filers) { const p = keyOf.get(f); const mine = out.checks.failed.filter(c => c.what.startsWith(p + ' ')); if (mine.length) f.issues = mine.map(c => ({ what: c.what, ours: c.ours, official: c.official })); else delete f.issues; }
-  fs.writeFileSync(path.join(__dirname, '..', 'data', ST + '.json'), JSON.stringify(out));
+  fs.writeFileSync(path.join(__dirname, '..', 'data', ST + '.json.gz'), require('zlib').gzipSync(JSON.stringify(out), { level: 9 }));
+  fs.rmSync(path.join(__dirname, '..', 'data', ST + '.json'), { force: true });
   console.log('filer records', filers.length, 'linked', filers.filter(f => f.id).length, 'officeholders linked', linkedPeople.size, '/', roster.length,
     'contributor rows', filers.reduce((a, f) => a + f.contributors.length, 0), 'payee rows', filers.reduce((a, f) => a + f.payees.length, 0), 'cycles', cycles.join(' '));
 }
 main().catch(e => { console.error(e); process.exit(1); });
+

@@ -13,6 +13,7 @@
 // balance = the next report's beginning balance.
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 const L = require('../lib');
 
 const ST = 'TN';
@@ -30,24 +31,27 @@ const norm = s => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toU
 const amt = s => { s = clean(s); if (!s) return null; const neg = /^\(.*\)$|^-/.test(s); const v = L.num(s.replace(/[()$,\-\s]/g, '')); return neg ? -v : v; };
 const mdy = s => { const m = /(\d{2})\/(\d{2})\/(\d{4})/.exec(s || ''); return m ? `${m[3]}-${m[1]}-${m[2]}` : null; };
 
-// --- a public search session (no login; the report pages need the session cookie the search sets)
-let ck = '';
-function jar(r) { const c = r.headers.getSetCookie().map(x => x.split(';')[0]); const m = new Map(ck.split('; ').filter(Boolean).map(x => [x.split('=')[0], x])); for (const x of c) m.set(x.split('=')[0], x); ck = [...m.values()].join('; '); }
-async function req(u, body) {
+// --- public search sessions (no login; the report pages need the session cookie the search sets). The server keeps
+// page state in the session (a report page fetched while another request runs in the same session can come back with
+// parts of the other report), so every concurrent worker has a session of its own.
+const G = { ck: '' };
+function jar(r, S) { const c = r.headers.getSetCookie().map(x => x.split(';')[0]); const m = new Map(S.ck.split('; ').filter(Boolean).map(x => [x.split('=')[0], x])); for (const x of c) m.set(x.split('=')[0], x); S.ck = [...m.values()].join('; '); }
+async function req(u, body, S = G) {
   for (let i = 0; ; i++) {
     try {
-      const r = await fetch(B + u, body ? { method: 'POST', headers: { 'User-Agent': UA, Cookie: ck, 'Content-Type': 'application/x-www-form-urlencoded' }, body, redirect: 'manual' } : { headers: { 'User-Agent': UA, Cookie: ck }, redirect: 'manual' });
-      jar(r);
-      if (r.status >= 300 && r.status < 400) { await r.text(); return req(r.headers.get('location').replace(B, '')); }
+      const r = await fetch(B + u, body ? { method: 'POST', headers: { 'User-Agent': UA, Cookie: S.ck, 'Content-Type': 'application/x-www-form-urlencoded' }, body, redirect: 'manual' } : { headers: { 'User-Agent': UA, Cookie: S.ck }, redirect: 'manual' });
+      jar(r, S);
+      if (r.status >= 300 && r.status < 400) { await r.text(); return req(r.headers.get('location').replace(B, ''), null, S); }
       if (!r.ok) throw new Error(`HTTP ${r.status} ${u}`);
       return await r.text();
     } catch (e) { if (i > 5) throw e; await new Promise(s => setTimeout(s, 4000 * (i + 1))); }
   }
 }
+const searchBody = (office, year) => new URLSearchParams({ searchType: 'candidate', name: '', officeSelection: office, districtSelection: '', electionYearSelection: year, partySelection: '', nameField: 'true', partyField: 'true', officeField: 'true', districtField: 'true', primaryField: 'true', generalField: 'true', electionYearField: 'true', _continue: 'Continue' }).toString();
+async function openSession(S) { S.ck = ''; await req('/tncamp/public/cpsearch.htm', null, S); await req('/tncamp/public/cpsearch.htm', searchBody('3', '230'), S); }
 async function candidates(office, year) {
   await req('/tncamp/public/cpsearch.htm');
-  const p = new URLSearchParams({ searchType: 'candidate', name: '', officeSelection: office, districtSelection: '', electionYearSelection: year, partySelection: '', nameField: 'true', partyField: 'true', officeField: 'true', districtField: 'true', primaryField: 'true', generalField: 'true', electionYearField: 'true', _continue: 'Continue' });
-  const h = await req('/tncamp/public/cpsearch.htm', p.toString());
+  const h = await req('/tncamp/public/cpsearch.htm', searchBody(office, year));
   if (/Please provide/.test(h)) throw new Error('candidate search refused');
   // results come 50 to a page
   const banner = (/<span class="pagebanner">([^<]+)/.exec(h) || [])[1] || '';
@@ -69,15 +73,19 @@ const cached = async (name, fn, fresh) => {
   const v = await fn(); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, v); return v;
 };
 const isReport = h => /ENDING BALANCE/.test(h) && /Beginning Balance/.test(h);
-async function reportPage(id, fresh) {
-  return cached(`report/${id}.html`, async () => {
-    for (let i = 0; ; i++) {
-      const h = await req('/tncamp/search/pub/report_full.htm?reportId=' + id);
-      if (isReport(h)) return h;
-      if (i > 3) throw new Error('report page not returned ' + id);
-      await candidates('3', '230'); // re-open a search session
-    }
-  }, fresh);
+// report pages are kept gzipped (about 12,000 of them, ~100 KB each)
+// a report page is accepted only when its heading names the report's submission date from the report list
+const reportOk = (h, r) => isReport(h) && (!r || !r.submitted || clean((/<h1>([\s\S]*?)<\/h1>/.exec(h) || [])[1]).includes('submitted on ' + r.submitted.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$2/$3/$1')));
+async function reportPage(id, r, fresh, S) {
+  const f = path.join(DIR, 'report', id + '.html.gz');
+  if (!fresh && fs.existsSync(f) && fs.statSync(f).size > 0) return zlib.gunzipSync(fs.readFileSync(f)).toString('utf8');
+  if (!S.ck) await openSession(S);
+  for (let i = 0; ; i++) {
+    const h = await req('/tncamp/search/pub/report_full.htm?reportId=' + id, null, S);
+    if (reportOk(h, r)) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, zlib.gzipSync(h)); return h; }
+    if (i > 3) throw new Error('report page not returned ' + id);
+    await openSession(S);
+  }
 }
 
 // ---- report page parsing
@@ -110,6 +118,8 @@ function parse(h) {
   };
   // unitemized expenditures are stated either as one amount or as a table of amounts by purpose
   if (v.expUnitem == null) { const t = between(between(h, 'Expenditures, Unitemized', 'Expenditures, Itemized'), '<table', '</table>'); if (t) v.expUnitem = r2(rows(t).reduce((s, td) => s + (amt(td[1]) || 0), 0)); }
+  // loan and obligation payments are stated either as one amount or as a table of payments (source, payment)
+  for (const [k, a, z] of [['loanPay', 'Loan Payments', 'Obligation Payments'], ['oblPay', 'Obligation Payments', 'TOTAL EXPENDITURES']]) if (v[k] == null) { const t = between(between(h, a, z), '<table', '</table>'); if (t) v[k] = r2(rows(t).reduce((s, td) => s + (amt(td[1]) || 0), 0)); }
   const ink = between(h, 'In-Kind Contributions are not included', 'TOTAL IN-KIND CONTRIBUTIONS');
   v.inkUnitem = value(ink, '> Unitemized') ?? value(ink, 'Unitemized');
   const money = s => amt(s);
@@ -137,15 +147,25 @@ function parse(h) {
   // each candidate's report list (one list per candidate id, all elections)
   const lists = new Map();
   const ids = [...new Set(cands.map(c => c.cid))];
-  const many = async (items, fn, n = 4) => { const q = items.slice(); let k = 0; await Promise.all(Array.from({ length: n }, async () => { while (q.length) { await fn(q.shift()); if (++k % 500 === 0) console.log(k, '/', items.length); } })); };
-  await many(ids, async id => {
+  const many = async (items, fn, n = 6) => { const q = items.slice(); let k = 0; await Promise.all(Array.from({ length: n }, async () => { const S = { ck: '' }; while (q.length) { await fn(q.shift(), S); if (++k % 500 === 0) console.log(k, '/', items.length); } })); };
+  await many(ids, async (id, S) => {
     const c = cands.find(x => x.cid === id);
     const fresh = cands.some(x => x.cid === id && x.eyear >= THIS_YEAR - 2);
-    const h = await cached(`replist/${id}.html`, () => req(`/tncamp/public/replist.htm?id=${id}&owner=${encodeURIComponent(c.name)}`), fresh);
-    const banner = (/<span class="pagebanner">([^<]+)/.exec(h) || [])[1] || '';
-    if (/results found/.test(banner) && !/displaying all results/.test(banner)) throw new Error('report list paged for ' + id + ': ' + banner);
-    lists.set(id, rows(between(h, 'id="results"', '</table>')).map(td => ({ election: clean(td[0]), id: (/reportId=(\d+)/.exec(td[1]) || [])[1], name: clean(td[1]), amended: clean(td[2]) === 'Y', submitted: mdy(clean(td[3])) })).filter(r => r.id));
+    // the report list comes 50 to a page: every page, kept as one JSON list
+    const list = JSON.parse(await cached(`replist/${id}.json`, async () => {
+      const all = [];
+      for (let pg = 1; ; pg++) {
+        const h = await req(`/tncamp/public/replist.htm?id=${id}&owner=${encodeURIComponent(c.name)}${pg > 1 ? '&d-1341904-p=' + pg : ''}`, null, S);
+        const banner = (/<span class="pagebanner">([^<]+)/.exec(h) || [])[1] || '';
+        all.push(...rows(between(h, 'id="results"', '</table>')).map(td => ({ election: clean(td[0]), id: (/reportId=(\d+)/.exec(td[1]) || [])[1], name: clean(td[1]), amended: clean(td[2]) === 'Y', submitted: mdy(clean(td[3])) })).filter(r => r.id));
+        const m = /([\d,]+) results found, displaying \d+ to (\d+)/.exec(banner);
+        if (!m || +m[2] >= +m[1].replace(/,/g, '')) { const tot = +((/([\d,]+) results found/.exec(banner) || [])[1] || '0').replace(/,/g, ''); if (tot && all.length !== tot) throw new Error(`report list ${id}: ${all.length} of ${tot}`); break; }
+      }
+      return JSON.stringify(all);
+    }, fresh));
+    lists.set(id, list);
   });
+  if (process.env.MONEY_DRY) { const n = new Set(cands.flatMap(c => (lists.get(c.cid) || []).filter(r => +r.election === c.eyear).map(r => r.id))); console.log('reports needed', n.size); return; }
 
   // one filer record per candidate per election year: a candidacy row (office, district, party) and the reports the
   // Registry files under that election. A person in two races in one year (a special and a regular election) shares
@@ -154,14 +174,14 @@ function parse(h) {
   for (const c of cands) { const k = c.cid + '|' + c.eyear + '|' + c.office + '|' + c.district; if (!groups.has(k)) groups.set(k, { ...c, elections: new Set([c.election]) }); else groups.get(k).elections.add(c.election); }
   const all = [...groups.values()];
   for (const g of all) g.reports = (lists.get(g.cid) || []).filter(r => +r.election === g.eyear);
-  const need = [...new Set(all.flatMap(g => g.reports.map(r => r.id)))];
+  let need = [...new Set(all.flatMap(g => g.reports.map(r => r.id)))];
+  if (process.env.MONEY_SAMPLE) { need = need.slice(0, +process.env.MONEY_SAMPLE); const s = new Set(need); for (const g of all) g.reports = g.reports.filter(r => s.has(r.id)); }
   console.log('filer records', all.length, 'reports', need.length);
-  await candidates('3', '230');
   const parsed = new Map();
   const byId = new Map([...lists.values()].flat().map(x => [x.id, x]));
-  await many(need, async id => { const r = byId.get(id); parsed.set(id, parse(await reportPage(id, r && r.submitted && r.submitted >= `${THIS_YEAR - 1}-01-01`))); });
+  await many(need, async (id, S) => { parsed.set(id, parse(await reportPage(id, byId.get(id), !!process.env.MONEY_FRESH, S))); });
 
-  const filers = [], checks = [], notes = [];
+  const filers = [], allChecks = [], notes = [];
   for (const g of all) {
     const district = /^\d+$/.test(g.district) ? String(+g.district) : (g.district || null);
     // officeholder link: same office and seat, same last name, roster first name = the filed first name
@@ -175,7 +195,8 @@ function parse(h) {
     });
     const p = hits.length === 1 ? hits[0] : null;
     const tagOf = r => `[report ${r.id}] ${r.name}`;
-    const who = p ? p.id : g.name;
+    const who = p ? p.id : g.name, cycle = [...g.elections].join(' / ');
+    const checks = { push: c => allChecks.push({ ...c, cycle, committee: g.name }) }; // a check belongs to this record only
     const reps = g.reports.map(r => ({ ...r, v: parsed.get(r.id) })).sort((a, b) => (a.submitted || '') < (b.submitted || '') ? -1 : (a.submitted || '') > (b.submitted || '') ? 1 : +a.id - +b.id);
     for (const [i, r] of reps.entries()) {
       const v = r.v, tag = tagOf(r), S = a => r2(a.reduce((s, x) => s + (x.amount || 0), 0));
@@ -198,13 +219,12 @@ function parse(h) {
     const last_ = ok[ok.length - 1];
     filers.push({
       name: p ? p.name : g.name, filed_as: g.name, candidate_id: g.cid, office: g.office, district, party: p ? p.party : (g.party || null), id: p ? p.id : null,
-      committee: g.name, cycle: [...g.elections].join(' / '), from: ok.length ? ok[0].submitted : null, to: ok.length ? last_.submitted : null,
+      committee: g.name, cycle, from: ok.length ? ok[0].submitted : null, to: ok.length ? last_.submitted : null,
       primary: g.primary || null, general: g.general || null,
       raised: ok.length ? r2(ok.reduce((s, r) => s + r.v.receipts, 0)) : null, spent: ok.length ? r2(ok.reduce((s, r) => s + r.v.disb, 0)) : null,
       cash: ok.length && last_.v.end != null ? r2(last_.v.end) : null,
       top: contributors.slice(0, 10).map(e => [e[0], e[1]]), contributors, payees,
-      src: { url: `${B}/tncamp/public/replist.htm?id=${g.cid}&owner=${encodeURIComponent(g.name)}`, label: `Tennessee Registry of Election Finance, reports for ${g.name} (${g.officeName}${district ? ' ' + district : ''}, ${[...g.elections].join(' / ')})` },
-      _reports: reps.map(r => r.id),
+      src: { url: `${B}/tncamp/public/replist.htm?id=${g.cid}&owner=${encodeURIComponent(g.name)}`, label: `Tennessee Registry of Election Finance, reports for ${g.name} (${g.officeName}${district ? ' ' + district : ''}, ${cycle})` },
     });
   }
   notes.push('from/to are the submission dates of the first and last report of the election (the report pages state no period dates).');
@@ -213,12 +233,8 @@ function parse(h) {
     authority: 'Tennessee Registry of Election Finance',
     cycle: `elections ${FIRST_YEAR}–${THIS_YEAR + 4} (one record per candidate per election)`,
     sources: [{ label: 'Tennessee Online Campaign Finance: candidate search, report lists and reports', url: B + '/tncamp/public/cpsearch.htm' }],
-    filers, checks, notes,
+    filers, checks: allChecks, notes,
   });
-  // write() attaches failing checks by id/name, shared by one person's records for different elections (and by
-  // namesakes): keep on each filer only the checks of its own reports
-  for (const f of out.filers) { if (f.issues) { f.issues = f.issues.filter(i => f._reports.some(id => i.what.startsWith(`[report ${id}] `))); if (!f.issues.length) delete f.issues; } delete f._reports; }
-  fs.writeFileSync(path.join(__dirname, '..', 'data', ST + '.json'), JSON.stringify(out));
   console.log('filers', filers.length, 'linked', filers.filter(f => f.id).length, 'people linked', new Set(filers.filter(f => f.id).map(f => f.id)).size, '/', roster.length,
     'contributor rows', filers.reduce((s, f) => s + f.contributors.length, 0), 'payee rows', filers.reduce((s, f) => s + f.payees.length, 0));
   console.log(notes.slice(0, 20).join('\n'));

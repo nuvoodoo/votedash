@@ -11,8 +11,8 @@
 // closing balance) and no committee-to-candidate link; both are on publicreporting.elections.ny.gov, which is behind a
 // Cloudflare challenge (see scratchpad blocked/NY.json). So raised/spent/cash are null and there are no agency-stated totals
 // to check against; the itemized sums are published as itemized_* fields. Committees carry no office/district/candidate
-// in the open data and are published unlinked (id null). Candidate filers are linked to the roster only on office +
-// district + surname + first name.
+// in the open data; they are linked only when one officeholder's full name appears in the committee name. Candidate
+// filers are linked to the roster only on office + district + surname + first name.
 const fs = require('fs'), path = require('path'), readline = require('readline');
 const { get, csv, write } = require('../lib');
 const ST = 'NY', API = 'https://data.ny.gov/resource/';
@@ -79,7 +79,13 @@ const add = (m, k, c, init) => { const e = m.get(k) || { ...init, amt: 0, n: 0 }
   // roster links: candidate filers only (office + district + surname + first name)
   const norm = s => clean(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
   const OFF = { 'Member of Assembly': 'lower', 'State Senator': 'upper', Governor: 'Governor', 'Lt. Governor': 'Lieutenant Governor', 'Attorney General': 'Attorney General', 'State Comptroller': 'Comptroller' };
+  // committees: the open data has no candidate link, so a committee is linked only when an officeholder's full roster name
+  // (first name, optional middle name/initial, rest of name) appears in the committee name and exactly one roster person matches.
+  const rx = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rosterRx = roster.map(p => { const t = norm(p.name).split(' '); return { id: p.id, re: new RegExp(`(^| )${rx(t[0])}( [a-z]+)? ${rx(t.slice(1).join(' '))}( |$)`) }; });
+  const linkCommittee = f => { const n = norm(f.filer_name), hits = rosterRx.filter(p => p.re.test(n)); return hits.length === 1 ? hits[0].id : null; };
   const link = f => {
+    if (f.compliance_type_desc === 'COMMITTEE') return linkCommittee(f);
     if (f.compliance_type_desc !== 'CANDIDATE') return null;
     const o = OFF[f.office_desc]; if (!o) return null;
     const fn = norm(f.filer_name).split(' ');
@@ -124,7 +130,7 @@ const add = (m, k, c, init) => { const e = m.get(k) || { ...init, amt: 0, n: 0 }
     notes: [
       'Filers: every State Board Authorized Single Candidate Committee and Public Campaign Finance Committee, and every State Board candidate for a state office filing as a candidate, with transactions for NYSBOE election years 2016 on; one record per filer per election year.',
       'Amounts are sums of itemized transactions (Schedules A–D, E, G, I, L, S for receipts; F for expenditures). Report summary pages (unitemized receipts, totals, cash on hand) are not in the open data, so raised, spent and cash are not stated.',
-      'Committees carry no candidate, office or district in the open data; they are published under the committee name without a roster link.',
+      'Committees are published under the committee name as filed; a committee is linked to an officeholder when the officeholder\'s full name appears in the committee name.',
       'contributors = Schedules A–D (monetary and in-kind) summed per contributor name as filed; Schedule O (LLC/partnership attribution) rows are not counted as contributions.',
       'from/to = earliest and latest transaction date filed for that election year.',
     ],

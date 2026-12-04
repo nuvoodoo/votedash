@@ -231,5 +231,6 @@ const many = async (items, fn, n = 6) => { const q = items.slice(); let k = 0; a
   // write() attaches failing checks by id/name, shared by one person's committees in different events (and by namesakes):
   // keep on each filer only the checks of its own reports
   for (const f of out.filers) { if (f.issues) { f.issues = f.issues.filter(i => f._nums.some(n => i.what.startsWith(n + ' ('))); if (!f.issues.length) delete f.issues; } delete f._nums; }
-  fs.writeFileSync(path.join(__dirname, '..', 'data', ST + '.json'), JSON.stringify(out));
+  // lib.write() writes data/{ST}.json.gz: rewrite it with the trimmed issues
+  fs.writeFileSync(path.join(__dirname, '..', 'data', ST + '.json.gz'), require('zlib').gzipSync(JSON.stringify(out), { level: 9 }));
 })();

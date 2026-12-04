@@ -237,15 +237,15 @@ async function main() {
       for (const r of badReps) notes.push(`${tag}: Disclosure Report ${r.url} could not be read (${r.bad}); its figures are not in the totals`);
       for (const r of ok) {
         const at = `${tag}, ${r.rname}`;
-        checks.push({ who, what: `${at}: cash at beginning + receipts − expenditures = cash at close (line 2 + 3 − 5 = 6)`, ours: usd(r.beg + r.recA - r.expA), official: usd(r.endA) });
-        checks.push({ who, what: `${at}: contributions + other receipts + loans = total receipts (lines 12 + 13 + 14 = 15)`, ours: usd(r.contA + r.otherA + r.loanA), official: usd(r.l15A) });
-        checks.push({ who, what: `${at}: expenditures + loans repaid + unpaid paid = subtotal (lines 16 + 17 + 18 = 19)`, ours: usd(r.schBA + r.l17A + r.l18A), official: usd(r.l19A) });
+        checks.push({ who, cycle: ep, committee: c.committee, what: `${at}: cash at beginning + receipts − expenditures = cash at close (line 2 + 3 − 5 = 6)`, ours: usd(r.beg + r.recA - r.expA), official: usd(r.endA) });
+        checks.push({ who, cycle: ep, committee: c.committee, what: `${at}: contributions + other receipts + loans = total receipts (lines 12 + 13 + 14 = 15)`, ours: usd(r.contA + r.otherA + r.loanA), official: usd(r.l15A) });
+        checks.push({ who, cycle: ep, committee: c.committee, what: `${at}: expenditures + loans repaid + unpaid paid = subtotal (lines 16 + 17 + 18 = 19)`, ours: usd(r.schBA + r.l17A + r.l18A), official: usd(r.l19A) });
       }
-      for (let i = 1; i < ok.length; i++) checks.push({ who, what: `${tag}, ${ok[i].rname}: cash at beginning = prior report's cash at close`, ours: usd(ok[i].beg), official: usd(ok[i - 1].endA) });
+      for (let i = 1; i < ok.length; i++) checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}, ${ok[i].rname}: cash at beginning = prior report's cash at close`, ours: usd(ok[i].beg), official: usd(ok[i - 1].endA) });
       const last = ok[ok.length - 1];
       if (last && !badReps.length) {
-        checks.push({ who, what: `${tag}: election-period receipts to date (line 3, column B) = sum of the period's reports`, ours: usd(ok.reduce((s, r) => s + r.recA, 0)), official: usd(last.recB) });
-        checks.push({ who, what: `${tag}: election-period expenditures to date (line 5, column B) = sum of the period's reports`, ours: usd(ok.reduce((s, r) => s + r.expA, 0)), official: usd(last.expB) });
+        checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}: election-period receipts to date (line 3, column B) = sum of the period's reports`, ours: usd(ok.reduce((s, r) => s + r.recA, 0)), official: usd(last.recB) });
+        checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}: election-period expenditures to date (line 5, column B) = sum of the period's reports`, ours: usd(ok.reduce((s, r) => s + r.expA, 0)), official: usd(last.expB) });
       }
       const con = conBy.get(c.reg + '|' + ep) || [], exp = expBy.get(c.reg + '|' + ep) || [];
       // itemized Schedule A / B against the last report the open data covers
@@ -253,8 +253,8 @@ async function main() {
       if (ref && !badReps.length) {
         const sa = con.filter(x => x.date.slice(0, 10) <= ref.to).reduce((s, x) => s + cents(x.amount), 0);
         const sb = exp.filter(x => x.date.slice(0, 10) <= ref.to).reduce((s, x) => s + cents(x.amount), 0);
-        checks.push({ who, what: `${tag}: itemized contributions (Schedule A, open data) through ${ref.rname} = stated election-period Schedule A total (lines 11(a)(ii) + 11(b)(ii), column B)`, ours: usd(sa), official: usd(ref.schAB) });
-        checks.push({ who, what: `${tag}: itemized expenditures (Schedule B, open data) through ${ref.rname} = stated election-period expenditures (line 16, column B)`, ours: usd(sb), official: usd(ref.schBB) });
+        checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}: itemized contributions (Schedule A, open data) through ${ref.rname} = stated election-period Schedule A total (lines 11(a)(ii) + 11(b)(ii), column B)`, ours: usd(sa), official: usd(ref.schAB) });
+        checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}: itemized expenditures (Schedule B, open data) through ${ref.rname} = stated election-period expenditures (line 16, column B)`, ours: usd(sb), official: usd(ref.schBB) });
       }
       const cm = new Map();
       for (const x of con) {

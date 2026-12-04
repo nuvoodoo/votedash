@@ -17,7 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { RAW, get, unzip, csv, text, write } = require('../lib');
+const { RAW, get, unzip, text, write } = require('../lib');
 
 const ST = 'OK';
 const BASE = 'https://guardian.ok.gov/PublicSite';
@@ -35,6 +35,37 @@ const MON = { Jan: 1, Feb: 2, Mar: 3, Apr: 4, May: 5, Jun: 6, Jul: 7, Aug: 8, Se
 const stamp = s => { const m = /(\w{3})\s+(\d+)\s+(\d{4})\s+(\d+):(\d\d)\s*(AM|PM)/.exec(s); if (!m) return ''; const h = (+m[4] % 12) + (m[6] === 'PM' ? 12 : 0); return m[3] + String(MON[m[1]]).padStart(2, '0') + m[2].padStart(2, '0') + '-' + String(h).padStart(2, '0') + m[5]; };
 const unhtml = s => s.replace(/<script[\s\S]*?<\/script>/g, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim();
 const hidden = h => { const f = {}; for (const m of h.matchAll(/<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"/g)) f[m[1]] = m[2].replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>'); return f; };
+
+// the extracts quote every field but do not escape quotes inside a field (KEEP OKLAHOM"S PROMISES), so a record is read as
+// the text between its outer quotes split on '","'; a line that does not open a new record ("{ID}","{Org ID}",...)
+// continues the previous one (a line break inside a field)
+function records(f) {
+  const out = []; let cur = null;
+  for (const line of text(f).split(/\r?\n/)) {
+    if (/^"[^"]*","\d*",/.test(line) || out.length === 0 && cur === null) { if (cur !== null) out.push(cur); cur = line; }
+    else if (cur !== null && line !== '') cur += '\n' + line;
+  }
+  if (cur !== null) out.push(cur);
+  return out.map(r => r.replace(/^"/, '').replace(/"$/, '').split('","'));
+}
+
+function parseCommittee(id, html) {
+  const t = unhtml(html);
+  const field = re => ((re.exec(t) || [])[1] || '').trim();
+  const rows = [];
+  for (const m of html.matchAll(/id="ctl00_Content_dgdFilingHistory_(ctl\d+)_lnkFilingHist"[^>]*>([^<]*)<\/a>([\s\S]*?)<\/tr>/g)) {
+    const cells = [...m[3].matchAll(/<span>\s*([^<]*?)\s*<\/span>/g)].map(x => x[1]);
+    rows.push({ ctl: m[1], desc: unhtml(m[2]), begin: iso(cells[0]), end: iso(cells[1]), filed: iso(cells[3]), status: cells[5] });
+  }
+  // Campaigns table: Election | Election Cycle | Campaign Status (a committee may carry more than one campaign)
+  const span = k => [...html.matchAll(new RegExp(`id="ctl00_Content_dgdCampaigns_ctl\\d+_lbl${k}"[^>]*>([^<]*)<`, 'g'))].map(m => unhtml(m[1]));
+  const els = span('Election'), cycs = span('ElectionCycle');
+  return {
+    id, rows, name: field(/Name:\s*(.*?)\s*Candidate ID:/), office: field(/Office:\s*(.*?)\s*Email:/), district: field(/District:\s*(.*?)\s*Party Affiliation:/),
+    party: field(/Party Affiliation:\s*(.*?)\s*Agencies/), election: els.join(' / '), cycle: cycs.join(' / '),
+    status: field(/Candidate Status:\s*(.*?)\s*Phone:/),
+  };
+}
 
 // an ASP.NET WebForms session (cookies + postbacks); the report PDF is served for the session's last viewed filing
 class Session {
@@ -57,25 +88,15 @@ class Session {
   }
   postback(p, target, extra = {}) { return this.go(p.url, new URLSearchParams({ ...hidden(p.html), __EVENTTARGET: target, __EVENTARGUMENT: '', ...extra }).toString()); }
 
-  // candidate committee page: candidate, office, district, party, election cycle, filing history (one page of up to 50)
+  // candidate committee page: candidate, office, district, party, election cycle, filing history (one page of up to 50);
+  // the page as served is kept in RAW/OK/committees/{id}.html
   async committee(id) {
     let p = await this.go(`${BASE}/SearchPages/OrganizationDetail.aspx?OrganizationID=${id}`);
     const sel = /name="(ctl00\$Content\$dgdFilingHistory\$ctl\d+\$dgdFilingHistoryPageSizeDropDown)"/.exec(p.html);
     if (sel && /dgdFilingHistory&#39;,&#39;Page\$2/.test(p.html)) p = await this.postback(p, sel[1], { [sel[1]]: '50' });
-    const t = unhtml(p.html);
-    const field = re => ((re.exec(t) || [])[1] || '').trim();
-    const rows = [];
-    for (const m of p.html.matchAll(/id="ctl00_Content_dgdFilingHistory_(ctl\d+)_lnkFilingHist"[^>]*>([^<]*)<\/a>([\s\S]*?)<\/tr>/g)) {
-      const cells = [...m[3].matchAll(/<span>\s*([^<]*?)\s*<\/span>/g)].map(x => x[1]);
-      rows.push({ ctl: m[1], desc: unhtml(m[2]), begin: iso(cells[0]), end: iso(cells[1]), filed: iso(cells[3]), status: cells[5] });
-    }
-    const camp = field(/Campaign Status (.*?) (?:Active|Inactive|Terminated)\s+Filing History/);
-    const cyc = (/(\d{4} (?:[A-Z]+ )?(?:ELECTION|FILING) CYCLE[^)]*\)?)\s*$/.exec(camp) || [])[1] || '';
-    return {
-      p, id, rows, name: field(/Name:\s*(.*?)\s*Candidate ID:/), office: field(/Office:\s*(.*?)\s*Email:/), district: field(/District:\s*(.*?)\s*Party Affiliation:/),
-      party: field(/Party Affiliation:\s*(.*?)\s*Agencies/), election: cyc ? camp.slice(0, camp.length - cyc.length).trim() : camp, cycle: cyc,
-      status: field(/Candidate Status:\s*(.*?)\s*Phone:/),
-    };
+    fs.mkdirSync(path.join(RAW, ST, 'committees'), { recursive: true });
+    fs.writeFileSync(path.join(RAW, ST, 'committees', id + '.html'), p.html);
+    return { p, ...parseCommittee(id, p.html) };
   }
 
   // one report as filed (latest amendment), cached as RAW/OK/reports/{FilingID}_{filed}.pdf
@@ -102,15 +123,19 @@ function summary(f) {
   const t = execFileSync('pdftotext', ['-raw', '-l', '1', f, '-'], { encoding: 'utf8', windowsHide: true });
   const L = {};
   const amt = /\(?-?\$-?[\d,]+\.\d\d\)?/g;
-  const lines = [['1', /1\. REPORTING PERIOD BEGINNING BALANCE:/], ['2', /2\. Surplus Funds Transferred from Prior Committee[^\n]*/], ['3', /3\. Monetary Contributions from Individuals[^\n]*/], ['4', /4\. Monetary Contributions from PACs[^\n]*/], ['5', /5\. Monetary Contributions from a Political Party[^\n]*/], ['8', /8\. TOTAL FUNDS RECEIVED:[^\n]*/], ['12', /12\. Campaign Expenditures Made[^\n]*/], ['13', /13\. Contributions to Candidate Committees[^\n]*/], ['14', /14\. Officeholder Expenses[^\n]*/], ['15', /15\. Surplus Funds \[[^\n]*/], ['16', /16\. TOTAL FUNDS EXPENDED:[^\n]*/], ['21', /21\. REPORTING PERIOD ENDING BALANCE:[\s\S]*?\[Line 1 \+ Line 8 - Line 16\]\s*/]];
+  // matched by label, not by line number: the form before 2017 numbers its lines differently (no "Transfer of Assets"
+  // lines; expenditures are lines 11–15 and the ending balance line 19). Keys are the current form's line numbers.
+  const lines = [['1', /\d+\. REPORTING PERIOD BEGINNING BALANCE:[^\n]*/], ['2', /\d+\. Surplus Funds Transferred from Prior Committee[^\n]*/], ['3', /\d+\. Monetary Contributions from Individuals[^\n]*/], ['4', /\d+\. Monetary Contributions from PACs[^\n]*/], ['5', /\d+\. Monetary Contributions from a Political Party[^\n]*/], ['8', /\d+\. TOTAL FUNDS RECEIVED:[^\n]*/], ['12', /\d+\. Campaign Expenditures Made[^\n]*/], ['13', /\d+\. Contributions to Candidate Committees[^\n]*/], ['14', /\d+\. Officeholder Expenses[^\n]*/], ['15', /\d+\. Surplus Funds \[[^\n]*/], ['16', /\d+\. TOTAL FUNDS EXPENDED:[^\n]*/]];
   for (const [n, re] of lines) {
     const m = re.exec(t); if (!m) { L[n] = [NaN, NaN]; continue; }
-    const own = n === '1' || n === '21';
-    const tail = t.slice(own ? m.index + m[0].length : m.index);
-    const line = own ? tail.split('\n')[0] : tail.split('\n')[0];
-    const v = (line.match(amt) || []).map(cents);
+    const v = (m[0].match(amt) || []).map(cents);
     L[n] = [v.length ? v[0] : NaN, v.length > 1 ? v[1] : NaN];
   }
+  // ending balance: the first amount after the ending-balance label (current form) or after the last numbered line that
+  // follows "Debt from Prior Committee" (earlier form, whose label is not in the text layer)
+  const e = /REPORTING PERIOD ENDING BALANCE:/.exec(t) || /Debt from Prior Committee[^\n]*\n\d+\.[^\n]*\n/.exec(t);
+  const ev = e ? (t.slice(e.index + e[0].length).match(amt) || [])[0] : null;
+  L['21'] = [ev ? cents(ev) : NaN, NaN];
   return L;
 }
 
@@ -124,10 +149,9 @@ function summary(f) {
     for (const kind of ['ContributionLoanExtract', 'ExpenditureExtract']) {
       const z = get(ST, `${BASE}/Docs/BulkDataDownloads/${y}_${kind}.csv.zip`);
       const f = unzip(z).find(x => /\.csv$/i.test(x));
-      const rows = csv(text(f)); const h = rows[0];
+      const rows = records(f); const h = rows[0];
       for (const r of rows.slice(1)) {
-        if (r.length === 1 && r[0] === '') continue;
-        if (r.length !== h.length) { bad++; continue; }
+        if (r.length !== h.length) { bad++; console.log('row not read (' + r.length + ' fields):', r.join('|').slice(0, 200)); continue; }
         const o = Object.fromEntries(h.map((k, i) => [k, r[i]]));
         if (o['Committee Type'] !== 'Candidate Committee') continue;
         const O = org(o['Org ID'], o);
@@ -141,7 +165,9 @@ function summary(f) {
           e.amt += a; e.n++; O.contributors.set(k, e);
         } else {
           const a = Math.round(Number(o['Expenditure Amount']) * 100), d = iso(o['Expenditure Date']);
-          O.exp += a; if (d < O.first) O.first = d; if (d > O.last) O.last = d;
+          // lines 12–14 exclude surplus / transfers to a new committee (line 15), in-kind (17) and asset transfers (18)
+          O.exp += a; if (!/^Surplus Funds$|to New Candidate Committee|Transfer of Assets|^In-Kind$/.test(o['Expenditure Type'])) O.exp1214 = (O.exp1214 || 0) + a;
+          if (d < O.first) O.first = d; if (d > O.last) O.last = d;
           (O.expRows || (O.expRows = {}))[o['Expenditure Type']] = ((O.expRows || {})[o['Expenditure Type']] || 0) + a;
           const nm = [o['First Name'], o['Middle Name'], o['Last Name'], o.Suffix].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() || '(name not filed)';
           const k = nm.toUpperCase();
@@ -156,42 +182,63 @@ function summary(f) {
   console.log('candidate committees in bulk data:', orgs.size, bad ? `(rows with a wrong field count skipped: ${bad})` : '');
 
   // committee pages + latest report, in parallel sessions
+  // pages and the latest report's location are cached in RAW/OK (committees/{id}.html, reports.json); a committee is
+  // fetched again only when either is missing
   const ids = [...orgs.keys()];
+  const IDX = path.join(RAW, ST, 'reports.json');
+  const idx = fs.existsSync(IDX) ? JSON.parse(fs.readFileSync(IDX, 'utf8')) : {};
+  const pick = c => {
+    const ce = c.rows.filter(r => /REPORT$/.test(r.desc) && !/Continuing|Registration/i.test(r.desc) && r.status === 'Filed' && r.end);
+    return { ce, latest: ce.reduce((a, b) => (!a || b.end > a.end || (b.end === a.end && b.filed > a.filed) ? b : a), null) };
+  };
+  const same = (x, l) => x && l && x.desc === l.desc && x.end === l.end && x.filed === l.filed;
   const info = new Map(); let done = 0;
   await Promise.all(Array.from({ length: WORKERS }, async () => {
     const s = new Session();
     while (ids.length) {
       const id = ids.shift();
       try {
-        const c = await s.committee(id);
-        const ce = c.rows.filter(r => /REPORT$/.test(r.desc) && !/Continuing|Registration/i.test(r.desc) && r.status === 'Filed' && r.end);
-        const latest = ce.reduce((a, b) => (!a || b.end > a.end || (b.end === a.end && b.filed > a.filed) ? b : a), null);
-        const rep = latest ? await s.report(c, latest) : null;
+        const page = path.join(RAW, ST, 'committees', id + '.html');
+        let c = fs.existsSync(page) ? parseCommittee(id, fs.readFileSync(page, 'utf8')) : null;
+        let { ce, latest } = c ? pick(c) : {};
+        let rep = null;
+        if (c && (!latest || (same(idx[id], latest) && fs.existsSync(path.join(RAW, ST, 'reports', idx[id].file))))) rep = latest ? { fid: idx[id].fid, f: path.join(RAW, ST, 'reports', idx[id].file) } : null;
+        else {
+          c = await s.committee(id); ({ ce, latest } = pick(c));
+          rep = latest ? await s.report(c, latest) : null;
+          if (rep) idx[id] = { desc: latest.desc, end: latest.end, filed: latest.filed, fid: rep.fid, file: path.basename(rep.f) };
+        }
         info.set(id, { c, ce, latest, rep, sum: rep ? summary(rep.f) : null });
       } catch (e) { info.set(id, { err: String(e.message || e) }); }
       if (++done % 100 === 0) console.error('committees', done, '/', orgs.size);
     }
   }));
+  fs.writeFileSync(IDX, JSON.stringify(idx));
 
   // officeholders: same office (and district), surname, given-name initial; for a legislative seat the only candidate for
   // the seat with the surname is accepted (listed); a person links to every one of their committees for that office
   const OFFICE = { lower: 'STATE REPRESENTATIVE', upper: 'STATE SENATOR' };
   const office = s => norm(s).replace(/^state /, '');
   const SUF = /\b(jr|sr|ii|iii|iv)\b/g;
+  // given names agree: same name, one a prefix of the other (Chris/Christopher), a common short form (Andy/Andrew), or an
+  // initial matching a name; the candidate filed under several spellings across committees (Cyndi Munson / Cyndi Ann
+  // Munson) links when every spelling agrees with the roster name
+  const NICK = { andy: 'andrew', dave: 'david', mike: 'michael', jim: 'james', josh: 'joshua', gabe: 'gabriel', danny: 'daniel', dan: 'daniel', cindy: 'cynthia', ronny: 'ronald', ron: 'ronald', dusty: 'dustin', tom: 'thomas', ken: 'kenneth', rick: 'richard', bill: 'william', bob: 'robert', stan: 'stanley' };
+  const given = (a, b) => a === b || a.startsWith(b) || b.startsWith(a) || (NICK[a] && NICK[a] === b) || (NICK[b] && NICK[b] === a) || ((a.length === 1 || b.length === 1) && a[0] === b[0]);
   const link = new Map(), loose = [], unlinked = [];
   for (const p of roster) {
-    const full = norm(p.name).replace(SUF, '').replace(/\s+/g, ' ').trim(), toks = full.split(' '), first = toks[0], last = toks[toks.length - 1];
+    const full = norm(p.name).replace(/[,.]/g, ' ').replace(SUF, '').replace(/\s+/g, ' ').trim(), toks = full.split(' '), last = toks[toks.length - 1], G = toks.slice(0, -1);
     const strict = [], seat = [];
     for (const [id, I] of info) {
       if (!I.c || office(I.c.office) !== office(OFFICE[p.office] || p.office)) continue;
       if (OFFICE[p.office] && I.c.district !== 'DISTRICT ' + Number(p.district)) continue;
       const ct = norm(I.c.name).replace(SUF, '').replace(/\s+/g, ' ').trim().split(' ');
-      if (!ct.includes(last)) continue;
-      (ct.slice(0, -1).some(t => t[0] === first[0]) ? strict : seat).push(id);
+      const at = ct.indexOf(last); if (at < 0) continue;
+      (ct.slice(0, at).some(h => G.some(g => given(g, h))) ? strict : seat).push(id);
     }
     const nameSet = l => new Set(l.map(id => norm(info.get(id).c.name)));
-    let got = strict.length && nameSet(strict).size === 1 ? strict : (!strict.length && OFFICE[p.office] && seat.length && nameSet(seat).size === 1 ? seat : null);
-    if (!got) { unlinked.push(`${p.name} (${p.office} ${p.district || ''}): ${strict.length + seat.length ? 'more than one candidate matches' : 'no candidate committee for this office in the 2016–2026 bulk data'}`); continue; }
+    let got = strict.length ? strict : (OFFICE[p.office] && seat.length && nameSet(seat).size === 1 ? seat : null);
+    if (!got) { unlinked.push(`${p.name} (${p.office} ${p.district || ''}): ${strict.length + seat.length ? 'more than one candidate matches: ' + [...nameSet(strict.concat(seat))].join(' | ') : 'no candidate committee for this office in the 2016–2026 bulk data'}`); continue; }
     if (!strict.length) loose.push(`${p.name} = ${info.get(got[0]).c.name} (${info.get(got[0]).c.office} ${info.get(got[0]).c.district})`);
     for (const id of got) link.set(id, p);
   }
@@ -201,13 +248,20 @@ function summary(f) {
     const I = info.get(id) || {};
     const c = I.c || {};
     if (I.err) missing.push(`${id} ${O.cand}: committee page/report could not be read (${I.err})`);
-    const p = link.get(id), who = p ? p.id : (c.name || O.cand);
+    const p = link.get(id), who = `committee ${id}`;
     const S = I.sum, A = n => (S ? S[n][1] : NaN), P = n => (S ? S[n][0] : NaN);
     const label = `${c.name || O.cand} committee ${id}${c.cycle ? ' (' + c.cycle + ')' : ''}`;
+    const mine = [];
     if (S) {
-      checks.push({ who, what: `${label}: latest report ${I.latest.desc}: line 1 + line 8 − line 16 = line 21`, ours: dollars(P('1') + P('8') - P('16')), official: dollars(P('21')) });
-      checks.push({ who, what: `${label}: Σ itemized monetary receipts in the bulk files = aggregate lines 3 + 4 + 5 on ${I.latest.desc}`, ours: dollars(O.mon), official: dollars(A('3') + A('4') + A('5')) });
+      mine.push({ who, what: `${label}: latest report ${I.latest.desc}: line 1 + line 8 − line 16 = line 21`, ours: dollars(P('1') + P('8') - P('16')), official: dollars(P('21')) });
+      mine.push({ who, what: `${label}: Σ itemized monetary receipts in the bulk files = aggregate lines 3 + 4 + 5 on ${I.latest.desc}`, ours: dollars(O.mon), official: dollars(A('3') + A('4') + A('5')) });
+      mine.push({ who, what: `${label}: Σ itemized expenditures in the bulk files = aggregate lines 12 + 13 + 14 on ${I.latest.desc} (surplus, new-committee transfers, in-kind and asset transfers excluded)`, ours: dollars(O.exp1214 || 0), official: dollars(A('12') + A('13') + A('14')) });
     }
+    // a check needs a figure the report states (a summary line missing from the report's text layer is not compared)
+    for (let i = mine.length - 1; i >= 0; i--) if (mine[i].official == null || mine[i].ours == null) mine.splice(i, 1);
+    checks.push(...mine);
+    // a committee's discrepancies stay on that committee (one candidate can have several committees under one name)
+    const issues = mine.filter(x => x.ours !== x.official).map(x => ({ what: x.what, ours: x.ours, official: x.official }));
     const contributors = [...O.contributors.values()].sort((a, b) => b.amt - a.amt).map(e => [e.nm, dollars(e.amt), e.n, e.place, e.job]);
     const ce = (I.ce || []).slice().sort((a, b) => a.begin.localeCompare(b.begin));
     filers.push({
@@ -220,6 +274,7 @@ function summary(f) {
       payees: [...O.payees.values()].sort((a, b) => b.amt - a.amt).map(e => [e.nm, dollars(e.amt), e.n, [...e.purpose].filter(Boolean).join('; ')]),
       totals_from: S ? `${I.latest.desc} (${I.latest.begin}–${I.latest.end}), aggregate column` : null,
       src: { url: `${BASE}/SearchPages/OrganizationDetail.aspx?OrganizationID=${id}`, label: `Oklahoma Ethics Commission Guardian — ${c.name || O.cand} (ID ${id})` },
+      ...(issues.length ? { issues } : {}),
     });
   }
   if (loose.length) console.log('linked by seat + surname, given name differs (' + loose.length + '):\n  ' + loose.join('\n  '));

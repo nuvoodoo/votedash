@@ -55,6 +55,10 @@ let elections = load(`${API}GetAllElections?methodName=GetAllElections`, 'electi
 elections = JSON.parse((Array.isArray(elections) ? elections : JSON.parse(elections))[0].ElectionData)
   .filter(e => +e.ElectionYear >= 2016 && +e.ElectionYear <= 2026);
 
+// Every district id seen per office (from the GetOfficeData files of all elections, cached or fetched) and the
+// last district name it carried: the active election (2026 General) answers GetOfficeData with an empty string while
+// it is being counted, but answers GetCountyBreak per district, so its districts are read from there.
+const DIDS = {}, OFFICE_NAME = {};
 const b = builder(st), checks = [], sources = {}, notes = [];
 for (const e of elections) {
   const y = +e.ElectionYear, eid = e.Electionid, et = e.ElectionType, active = e.ISActive === '1';
@@ -65,9 +69,30 @@ for (const e of elections) {
   for (const oid of OIDS) {
     const odUrl = `${API}GetOfficeData?officeId=${oid}&methodName=GetOfficeData${q}`;
     const od = load(odUrl, `${dir}/office-${oid}.json`);
-    const [officeName, groups] = Object.entries(od.Election || {})[0] || [];
+    let [officeName, groups] = Object.entries(od.Election || {})[0] || [];
+    if (groups) OFFICE_NAME[oid] = officeName;
+    for (const g of groups || []) for (const arr of Object.values(g)) for (const dist of arr) (DIDS[oid] = DIDS[oid] || new Set()).add(dist.DistrictId);
+    if (!groups && active) {
+      // build the district list from GetCountyBreak: candidate totals = the county rows summed (no stated total)
+      const arr = [];
+      for (const did of [...(DIDS[oid] || [])].sort((a, c) => a - c)) {
+        const cb = load(`${API}GetCountyBreak?officeId=${oid}&districtId=${did}&methodName=GetCountyBreak${q}`, `${dir}/county-${oid}-${did}.json`);
+        const [D, cgs] = Object.entries(cb.Election || {})[0] || [];
+        if (!cgs) continue;
+        const tot = new Map();
+        for (const cg of cgs) for (const rows of Object.values(cg)) for (const { r } of rowsOf(rows)) {
+          const k = key(r.CandidateName), t = tot.get(k) || { ...r, Votes: 0, YesVotes: 0, NoVotes: 0 };
+          t.Votes += Number(r.Votes); t.YesVotes += Number(r.YesVotes || 0); t.NoVotes += Number(r.NoVotes || 0); tot.set(k, t);
+        }
+        arr.push({ DistrictId: did, District: D, Candidates: [...tot.values()], fromCounties: true });
+      }
+      if (arr.length) { officeName = OFFICE_NAME[oid] || `Office ${oid}`; groups = [{ '': arr }]; }
+    }
     if (!groups) continue;
-    sources[y].push({ url: odUrl, label: `Pennsylvania DOS Election Returns, ${el}, ${officeName} (by district)${active ? ' (unofficial, still being counted)' : ''}` });
+    if (groups[0][''] && groups[0][''][0].fromCounties) {
+      for (const dist of groups[0]['']) sources[y].push({ url: `${API}GetCountyBreak?officeId=${oid}&districtId=${dist.DistrictId}&methodName=GetCountyBreak${q}`, label: `Pennsylvania DOS Election Returns, ${el}, ${officeName} ${dist.District.trim()} (by county, unofficial, still being counted)` });
+      notes.push({ y, text: `${el}, ${officeName}: still being counted; the Department of State's returns give these contests by county only, and the totals shown are the county figures added up.` });
+    } else sources[y].push({ url: odUrl, label: `Pennsylvania DOS Election Returns, ${el}, ${officeName} (by district)${active ? ' (unofficial, still being counted)' : ''}` });
     const isRet = /\(Retention\)/.test(officeName);
     for (const g of groups) for (const arr of Object.values(g)) for (const dist of arr) {
       const did = dist.DistrictId, D = dist.District.trim();
@@ -75,7 +100,7 @@ for (const e of elections) {
       const d = D === 'Statewide' ? null : (o === 'u' || o === 'l' || (o === 'f' && oid === 11)) ? (dnum(D) || D) : D;
       const cbUrl = `${API}GetCountyBreak?officeId=${oid}&districtId=${did}&methodName=GetCountyBreak${q}`;
       const cb = load(cbUrl, `${dir}/county-${oid}-${did}.json`);
-      const src = { url: odUrl, label: `Pennsylvania DOS Election Returns, ${el}, ${officeName}${d ? ' ' + D : ''}` };
+      const src = { url: dist.fromCounties ? cbUrl : odUrl, label: `Pennsylvania DOS Election Returns, ${el}, ${officeName}${d ? ' ' + D : ''}${dist.fromCounties ? ' (by county, unofficial, still being counted)' : ''}` };
       const where = `${y} ${el} ${officeName} ${D}`;
       // county rows summed per (group, candidate)
       const sums = new Map();
@@ -83,7 +108,7 @@ for (const e of elections) {
         const k = (grp || '') + '|' + key(r.CandidateName);
         const s = sums.get(k) || { v: 0, yes: 0, no: 0 }; s.v += Number(r.Votes); s.yes += Number(r.YesVotes || 0); s.no += Number(r.NoVotes || 0); sums.set(k, s);
       }
-      const hasCb = sums.size > 0;
+      const hasCb = sums.size > 0 && !dist.fromCounties;
       for (const { grp, r } of rowsOf(dist.Candidates)) {
         const k = (grp || '') + '|' + key(r.CandidateName), s = sums.get(k);
         const primary = et === 'P' ? (grp || r.PartyName || null) : null;

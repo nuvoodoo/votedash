@@ -86,8 +86,10 @@ function main() {
       e.amt += amt; e.n += k; e.purpose.add(clean(r.code) || clean(r.d));
     }
     for (const r of all('7qr9-q2c9', { $select: 'committee_id, report_number, report_from, report_through, metadata, url', $where: `committee_id in (${inl}) AND origin='C4' AND amended_by_report IS NULL`, $order: 'committee_id, report_number' }, `v2_c4_b${b}`)) {
-      const m = (JSON.parse(r.metadata || '{}').sums) || {};
-      if (!m.receipts || !m.cash_summary) continue;
+      // reports without cover-sheet sums in the dataset stay in the sequence (they break the previous-totals chain and
+      // date the campaign), but carry no figures
+      let m = (JSON.parse(r.metadata || '{}').sums) || {};
+      if (!m.receipts || !m.cash_summary) m = null;
       const c = String(r.committee_id), a = c4s.get(c) || []; c4s.set(c, a);
       a.push({ no: r.report_number, from: (r.report_from || '').slice(0, 10), to: (r.report_through || '').slice(0, 10), m });
     }
@@ -115,21 +117,26 @@ function main() {
   const filers = [], checks = [];
   for (const s of summ) {
     const p = link.get(s.id) || null, y = String(s.election_year), cid = s.committee_id ? String(s.committee_id) : null;
-    const who = p ? p.id : s.filer_name, tag = `${y} campaign${cid ? ` (PDC committee ${cid})` : ''}`;
+    const tag = `${y} campaign${cid ? ` (PDC committee ${cid})` : ''}`, committee = `${clean(s.filer_name)} (${tag}, PDC filer ${clean(s.filer_id)})`;
+    // checks are tied to this one filer record (person + cycle + committee), not to every campaign of the same person
+    const who = p ? p.id : clean(s.filer_name), chk = c => checks.push({ who, cycle: y, committee, ...c });
     const leg = /STATE (SENATOR|REPRESENTATIVE)/.test(s.office), judicial = /JUDGE|JUSTICE/.test(s.office);
     const c4 = (cid && c4s.get(cid) || []).sort((a, b) => a.to.localeCompare(b.to) || a.from.localeCompare(b.from) || a.no.localeCompare(b.no));
     if (cid) {
       const ct = ctot.get(cid) || { amt: 0, n: 0 };
-      if (s.contributions_amount != null || ct.n) checks.push({ who, what: `${tag}: itemized contributions (C3 + in-kind) = PDC summary total contributions`, ours: money(ct.amt), official: money(cents(s.contributions_amount)) });
-      if (s.expenditures_amount != null || etot.has(cid)) checks.push({ who, what: `${tag}: expenditure lines summed = PDC summary total expenditures`, ours: money(etot.get(cid) || 0), official: money(cents(s.expenditures_amount)) });
+      if (s.contributions_amount != null || ct.n) chk({ what: `${tag}: itemized contributions (C3 + in-kind) = PDC summary total contributions`, ours: money(ct.amt), official: money(cents(s.contributions_amount)) });
+      if (s.expenditures_amount != null || etot.has(cid)) chk({ what: `${tag}: expenditure lines summed = PDC summary total expenditures`, ours: money(etot.get(cid) || 0), official: money(cents(s.expenditures_amount)) });
     }
     for (let i = 0; i < c4.length; i++) {
-      const r = c4[i], g = (sec, k) => cents(((r.m[sec] || {})[k] || {}).amount);
-      checks.push({ who, what: `${tag}: C4 ${r.no} (${r.from}–${r.to}) cash on hand = campaign receipts − campaign expenses`, ours: money(g('receipts', 'campaign_receipts') - g('expenditures', 'campaign_expenses')), official: money(g('cash_summary', 'cash_on_hand')) });
-      if (i) {
-        const q = c4[i - 1], h = (sec, k) => cents(((q.m[sec] || {})[k] || {}).amount);
-        checks.push({ who, what: `${tag}: C4 ${r.no} previous receipts = C4 ${q.no} campaign receipts`, ours: money(h('receipts', 'campaign_receipts')), official: money(g('receipts', 'previous_receipts')) });
-        checks.push({ who, what: `${tag}: C4 ${r.no} previous expenditures = C4 ${q.no} campaign expenses`, ours: money(h('expenditures', 'campaign_expenses')), official: money(g('expenditures', 'previous_expenditures')) });
+      const r = c4[i]; if (!r.m) continue;
+      const g = (sec, k) => cents(((r.m[sec] || {})[k] || {}).amount);
+      chk({ what: `${tag}: C4 ${r.no} (${r.from}–${r.to}) cash on hand = campaign receipts − campaign expenses`, ours: money(g('receipts', 'campaign_receipts') - g('expenditures', 'campaign_expenses')), official: money(g('cash_summary', 'cash_on_hand')) });
+      // previous totals are checked only against the report immediately before it, and only when that report's sums are published
+      const q = c4[i - 1];
+      if (q && q.m) {
+        const h = (sec, k) => cents(((q.m[sec] || {})[k] || {}).amount);
+        chk({ what: `${tag}: C4 ${r.no} previous receipts = C4 ${q.no} campaign receipts`, ours: money(h('receipts', 'campaign_receipts')), official: money(g('receipts', 'previous_receipts')) });
+        chk({ what: `${tag}: C4 ${r.no} previous expenditures = C4 ${q.no} campaign expenses`, ours: money(h('expenditures', 'campaign_expenses')), official: money(g('expenditures', 'previous_expenditures')) });
       }
     }
     const lastC4 = c4[c4.length - 1];
@@ -137,11 +144,11 @@ function main() {
     const payees = [...((cid && exp.get(cid)) || new Map()).values()].sort((a, b) => b.amt - a.amt || a.nm.localeCompare(b.nm)).map(e => [e.nm, money(e.amt), e.n, [...e.purpose].filter(Boolean).join('; ')]);
     const district = leg ? String(Number(s.legislative_district)) : judicial ? [clean(s.jurisdiction), s.position ? `Pos. ${clean(s.position)}` : ''].filter(Boolean).join(' ') : null;
     filers.push({ name: clean(s.filer_name), office: s.office, district, party: clean(s.party) || null,
-      committee: `${clean(s.filer_name)} (${tag}, PDC filer ${clean(s.filer_id)})`, id: p ? p.id : null, cycle: y,
+      committee, id: p ? p.id : null, cycle: y,
       from: c4.length ? c4[0].from : null, to: lastC4 ? lastC4.to : null,
       raised: s.contributions_amount != null ? money(cents(s.contributions_amount)) : null,
       spent: s.expenditures_amount != null ? money(cents(s.expenditures_amount)) : null,
-      cash: lastC4 && lastC4.m.cash_summary.cash_on_hand ? money(cents(lastC4.m.cash_summary.cash_on_hand.amount)) : null,
+      cash: lastC4 && lastC4.m && lastC4.m.cash_summary.cash_on_hand ? money(cents(lastC4.m.cash_summary.cash_on_hand.amount)) : null,
       top: contributors.filter(e => e[1] > 0).slice(0, 10).map(e => [e[0], e[1]]), contributors, payees,
       src: { url: (s.url || {}).url || 'https://www.pdc.wa.gov/political-disclosure-reporting-data', label: `Washington PDC, ${clean(s.filer_name)} ${y} campaign` } });
   }

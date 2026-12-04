@@ -193,7 +193,8 @@ function addContest({ y, el, status = 'official', id, cols, rows, total, primary
     let s = 0;
     for (const [, v] of rows) {
       s += v[c];
-      b.add({ y, el, status, o: id.o, office: id.office, d: id.d || null, jur: id.jur || null, sp: id.sp, primary, name, party: wi ? '' : partyName(party), votes: v[c], writein: wi, src });
+      // in a partisan primary every candidate is of the primary's party (the certification prints it once, over the contest)
+      b.add({ y, el, status, o: id.o, office: id.office, d: id.d || null, jur: id.jur || null, sp: id.sp, primary, name, party: wi ? '' : partyName(party) || (primary && primary !== 'nonpartisan' ? primary : ''), votes: v[c], writein: wi, src });
       if (id.ticket && id.office === 'GOVERNOR' && mate) b.add({ y, el, status, o: 'x', office: 'LIEUTENANT GOVERNOR', primary, name: mate, party: wi ? '' : partyName(party), votes: v[c], writein: wi, src });
     }
     if (total) checks.push({ what: `${y} ${el}: ${id.office}${id.d ? ' ' + id.d : ''}${id.jur ? ' ' + id.jur : ''}${primary ? ' (' + primary + ' primary)' : ''} ${name}: counties vs Total Votes`, ours: s, official: total[c] });
@@ -241,6 +242,135 @@ for (const [y, kind, url, label] of CERT) {
     if (DEBUG) console.log(y, kind, 'p' + c.page, id.o, id.office, id.d || id.jur || '', primary || '', cols.map(x => `${x.name}${x.mate ? ' / ' + x.mate : ''} [${x.party}]`).join('; '));
     addContest({ y, el, id, cols, rows: c.rows, total: c.total, primary, src });
   }
+}
+
+// ---------- 2. scanned certifications, read page by page into RAW/KY/transcribed/ ----------
+// Long files (page,office,district,party,candidate,running_mate,county,votes) and wide files (C = contest heading with its
+// parties and candidates as printed, R = county row with the figures in candidate order). Every figure carries its page.
+const OFFICE_ALIASES = { 'GOVERNOR AND LIEUTENANT GOVERNOR': 'Governor', GOVERNOR: 'Governor', 'OFFICE OF THE SECRETARY OF STATE': 'Secretary of State',
+  'US REPRESENTATIVE': 'United States Representative in Congress', 'UNITED STATES REPRESENTATIVE IN CONGRESS': 'United States Representative in Congress',
+  'CIRCUIT JUDGE "FAMILY COURT"': 'Circuit Judge Family Court', 'STATE SENATE': 'State Senator' };
+const KNOWN = ['United States Senator', 'State Senator', 'State Representative', 'Secretary of State', 'Attorney General', 'Auditor of Public Accounts', 'State Treasurer', 'Commissioner of Agriculture', 'Justice of the Supreme Court', 'Judge of the Court of Appeals', 'Circuit Judge', 'Circuit Judge Family Court', 'District Judge', "Commonwealth's Attorney", 'Constitutional Amendment'];
+const tidy = s => s === s.toUpperCase() ? s.toLowerCase().replace(/(^|[\s(])([a-z])/g, (m, a, c) => a + c.toUpperCase()) : s;
+function scanContest(office, district) {
+  const U = sp(office).toUpperCase();
+  let O = OFFICE_ALIASES[U] || KNOWN.find(k => k.toUpperCase() === U);
+  const parts = sp(district).split(/\s*\|\s*|,\s*/).filter(Boolean);
+  if (parts.some(p => /^"?FAMILY COURT"?$/i.test(p))) O = 'Circuit Judge Family Court';
+  if (!O) throw new Error('transcribed office ' + office);
+  const subs = parts.filter(p => !/^"?FAMILY COURT"?$/i.test(p)).map(p => tidy(p).replace(/\b(\d+)(St|Nd|Rd|Th|ST|ND|RD|TH)\b/g, (m, n, x) => n + x.toLowerCase()));
+  return { office: O, subs };
+}
+const scanParty = p => { const u = sp(p).toUpperCase(); return !u ? '' : /^REP/.test(u) ? 'Republican Party' : /^DEM/.test(u) ? 'Democratic Party' : /^LIB/.test(u) ? 'Libertarian Party' : /^IND/.test(u) ? 'Independent' : /^NON/.test(u) ? 'Nonpartisan' : /^WRITE/.test(u) ? 'Write-In' : sp(p); };
+// rows of every transcription file with this prefix, as { page, office, district, party, candidate, mate, county, votes, date, doc }
+function scanRows(prefix) {
+  const dir = path.join(RAW, st, 'transcribed'), out = [];
+  for (const fn of fs.readdirSync(dir).filter(f => f.startsWith(prefix + '-') || f === prefix + '.csv' || f === prefix + '.wide.csv').sort()) {
+    const R = csv(text(path.join(dir, fn))).filter(r => r.length > 1 && !/^#/.test(r[0])); const h = R.shift();
+    if (h[0] === 'kind') { // wide
+      let c = null;
+      for (const r of R) {
+        if (r[0] === 'C') { const [, date, doc, page, office, district, parties, cands, mates = ''] = r; c = { date, doc, page: +page, office, district, parties: parties.split('|'), cands: cands.split('|'), mates: mates.split('|') }; continue; }
+        if (r[0] !== 'R' || !c) throw new Error(`${fn}: row ${r.join(',')}`);
+        const vs = r.slice(2).filter(v => v !== ''); if (vs.length !== c.cands.length) throw new Error(`${fn}: ${r[1]} has ${vs.length} figures for ${c.cands.length} candidates (${c.office} ${c.district})`);
+        vs.forEach((v, i) => out.push({ page: c.page, office: c.office, district: c.district, party: c.parties[i] || '', candidate: c.cands[i], mate: c.mates[i] || '', county: r[1], votes: num(v), date: c.date, doc: c.doc }));
+      }
+    } else {
+      const ix = k => h.indexOf(k);
+      for (const r of R) out.push({ page: +r[ix('page')], office: r[ix('office')], district: r[ix('district')], party: r[ix('party')], candidate: r[ix('candidate')], mate: r[ix('running_mate')] || '', county: r[ix('county')], votes: num(r[ix('votes')]), date: ix('date') >= 0 ? r[ix('date')] : null, doc: ix('doc') >= 0 ? r[ix('doc')] : null });
+    }
+  }
+  return out;
+}
+// group transcribed rows into contests and add them; Total Votes rows become checks
+function addScanned(rowsIn, { y, el, kind, src, status = 'official', sp: spAll = false }) {
+  const groups = new Map();
+  for (const r of rowsIn) {
+    if (!Number.isFinite(r.votes)) throw new Error(`transcribed figure ${r.votes} p${r.page} ${r.office} ${r.candidate} ${r.county}`);
+    const party = scanParty(r.party);
+    const primary = kind === 'Primary' ? (/Nonpartisan/.test(party) ? 'nonpartisan' : partyName(party)) : null;
+    const k = [r.office.toUpperCase(), sp(r.district).toUpperCase(), primary].join('|');
+    if (!groups.has(k)) groups.set(k, { r, primary, cands: new Map() });
+    const ck = sp(r.candidate).toUpperCase() + '|' + party;
+    const g = groups.get(k); if (!g.cands.has(ck)) g.cands.set(ck, { name: sp(r.candidate), mate: sp(r.mate), party, rows: [], total: null, pages: new Set() });
+    const c = g.cands.get(ck); c.pages.add(r.page);
+    if (/^\**total votes\**$/i.test(sp(r.county))) c.total = r.votes; else c.rows.push([sp(r.county), r.votes]);
+  }
+  for (const { r, primary, cands } of groups.values()) {
+    const sc = scanContest(r.office, r.district), id = classify(sc);
+    if (spAll) id.sp = true;
+    for (const c of cands.values()) {
+      const wi = c.party === 'Write-In'; let s = 0;
+      for (const [, v] of c.rows) {
+        s += v;
+        b.add({ y, el, status, o: id.o, office: id.office, d: id.d || null, jur: id.jur || null, sp: id.sp, primary, name: c.name, party: wi ? '' : partyName(c.party), votes: v, writein: wi, src });
+        if (id.ticket && id.office === 'GOVERNOR' && c.mate) b.add({ y, el, status, o: 'x', office: 'LIEUTENANT GOVERNOR', primary, name: c.mate, party: wi ? '' : partyName(c.party), votes: v, writein: wi, src });
+      }
+      if (c.total != null) checks.push({ what: `${y} ${el}: ${id.office}${id.d ? ' ' + id.d : ''}${id.jur ? ' ' + id.jur : ''}${primary ? ' (' + primary + ' primary)' : ''} ${c.name}: counties vs Total Votes (scan p${[...c.pages].join('/')})`, ours: s, official: c.total });
+    }
+  }
+}
+const SCANS = [
+  ['g2018', 2018, 'General', `${E}/results/2010-2019/Documents/2018GeneralElectionCertified.pdf`, 'Official Results - November 20, 2018 Certification'],
+  ['p2018', 2018, 'Primary', `${E}/results/Documents/June%205%202018%20Certification.pdf`, 'Official Results - June 5, 2018 Certification'],
+  ['g2019', 2019, 'General', `${E}/results/2010-2019/Documents/2019%20General%20Certified%20Results.pdf`, '2019 General Certified Election Results'],
+  ['p2019', 2019, 'Primary', `${E}/results/2010-2019/Documents/2019PrimaryCertifiedResults.pdf`, '2019 Primary Certified Election Results'],
+  ['g2022', 2022, 'General', `${E}/results/2020-2029/Documents/1.17.2023%20Certified%20General%20Election%20Results.pdf`, 'Certified 2022 General Election Results (January 17, 2023)'],
+];
+for (const [pre, y, kind, url, label] of SCANS) {
+  get(st, url, 'docs/' + decodeURIComponent(url.split('/').pop()));
+  const rs = scanRows(pre); if (!rs.length) continue;
+  const src = src_(y, label + ' (scanned; transcribed)', url);
+  addScanned(rs, { y, el: `${y} ${kind} Election`, kind, src });
+  notes.push({ y, text: `Read from the scanned ${label}` });
+}
+
+// ---------- 3. special elections (the Board's Special Elections page and year pages) ----------
+const SPECIAL_URL = {
+  '11_08_2016 1st cong special.pdf': `${E}/results/Documents/11_08_2016%201st%20cong%20special.pdf`,
+  '54th Senatorial District Vote Totals.pdf': `${E}/results/Documents/54th%20Senatorial%20District%20Vote%20Totals.pdf`,
+  '62nd Representative District Vote Totals.pdf': `${E}/results/Documents/62nd%20Representative%20District%20Vote%20Totals.pdf`,
+  '8th Representative District Vote Totals.pdf': `${E}/results/Documents/8th%20Representative%20District%20Vote%20Totals.pdf`,
+  '98th Representative District Vote Totals.pdf': `${E}/results/Documents/98th%20Representative%20District%20Vote%20Totals.pdf`,
+  'siteassets-Certified Election Results (SBE approved 2-27-2018).pdf': `${E}/results/SiteAssets/Pages/Special-Elections/Certified%20Election%20Results%20%28SBE%20approved%202-27-2018%29.pdf`,
+  'siteassets-89th Representative District.pdf': `${E}/results/SiteAssets/Pages/Special-Elections/89th%20Representative%20District.pdf`,
+  '2019_special_31st_senatorial.pdf': `${E}/results/Documents/2019_special_31st_senatorial.pdf`,
+  '2019_11_5_18thRepresentativeDistrict.pdf': `${E}/results/Documents/2019_11_5_18thRepresentativeDistrict.pdf`,
+  '2019_11_5_63rdRepresentativeDistrict.pdf': `${E}/results/Documents/2019_11_5_63rdRepresentativeDistrict.pdf`,
+  '2020_01_14_38thSenatorialDistrict.pdf': `${E}/results/Documents/2020_01_14_38thSenatorialDistrict.pdf`,
+  'House District 67 Special 2-25-2020.pdf': `${E}/results/Documents/House%20District%2067%20Special%202-25-2020.pdf`,
+  'House District 99 Special 2-25-2020.pdf': `${E}/results/Documents/House%20District%2099%20Special%202-25-2020.pdf`,
+  '26th Senatorial District Vote Totals.pdf': `${E}/results/Documents/26th%20Senatorial%20District%20Vote%20Totals.pdf`,
+  '22nd Senatorial District.pdf': `${E}/results/Documents/22nd%20Senatorial%20District.pdf`,
+  '51st Representative District.pdf': `${E}/results/Documents/51st%20Representative%20District.pdf`,
+  '89th Representative District.pdf': `${E}/results/Documents/89th%20Representative%20District.pdf`,
+  '42nd State Representative Vote Totals.pdf': `${E}/results/Documents/42nd%20State%20Representative%20Vote%20Totals.pdf`,
+  '5-16-23 Certification of Election Results for 28th Senatorial District State Senate Special Election.pdf': `${E}/results/2020-2029/Documents/5-16-23%20Certification%20of%20Election%20Results%20for%2028th%20Senatorial%20District%20State%20Senate%20Special%20Election.pdf`,
+  'State Representative 93rd Representative Distict Vote Totals.pdf': `${E}/results/2020-2029/2023ElectionReports/State%20Representative%2093rd%20Representative%20Distict%20Vote%20Totals.pdf`,
+  'Certification of Election Results for 2024 Special Election 24th Representative District.pdf': `${E}/Documents/Certification%20of%20Election%20Results%20for%202024%20Special%20Election%2024th%20Representative%20District.pdf`,
+  'Certification of Election Results for 2024 Special Election 26th Representative District.pdf': `${E}/Documents/Certification%20of%20Election%20Results%20for%202024%20Special%20Election%2026th%20Representative%20District.pdf`,
+};
+// The 2019 general certification itself carries the two November 5, 2019 unexpired-term House contests (same figures as
+// the stand-alone special-election sheets): those ship once, from the certification; the sheets are compared with it.
+const inGeneralCert = d => d === '2019-11-05';
+const specials = scanRows('specials'); // specials.csv + specials.wide.csv
+const byDoc = new Map(); for (const r of specials) { const k = r.date + '|' + r.doc; if (!byDoc.has(k)) byDoc.set(k, []); byDoc.get(k).push(r); }
+for (const [k, rs] of byDoc) {
+  const [date, doc] = k.split('|'), y = +date.slice(0, 4), url = SPECIAL_URL[doc];
+  if (!url) throw new Error('special document without URL ' + doc);
+  const scanned = !/Vote Totals|Certification of Election Results for 2024|siteassets-89th/.test(doc);
+  const src = src_(y, `${date} Special Election: ${doc.replace(/\.pdf$/, '')}${scanned ? ' (scanned; transcribed)' : ''}`, url);
+  if (inGeneralCert(date)) {
+    const gen = b.contests().filter(c => c.el === `${y} General Election` && c.o === 'l');
+    for (const r of rs.filter(r => /^total votes$/i.test(r.county))) {
+      const d = (/(\d+)(st|nd|rd|th)/i.exec(r.district) || [])[1], c = gen.find(c => c.d === d && c.sp);
+      const e = c && c.c.find(x => x[0] === sp(r.candidate).toUpperCase());
+      checks.push({ what: `${y} ${date} special-election sheet vs ${y} general certification: State Representative ${d} ${r.candidate}`, ours: e ? e[2] : null, official: r.votes });
+    }
+    continue;
+  }
+  addScanned(rs, { y, el: `${date} Special Election`, kind: 'Special', src, sp: true }); // every contest here is a special election for an unexpired term (each sheet's heading)
+  if (scanned) notes.push({ y, text: `Read from the scanned ${date} special-election sheet "${doc}"` });
 }
 
 write(st, { authority: 'Kentucky State Board of Elections', sources, contests: b.contests(), checks, notes });

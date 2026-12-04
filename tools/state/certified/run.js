@@ -52,7 +52,7 @@ for (const f of fs.readdirSync(DATA).filter(f => /^[A-Z]{2}\.json$/.test(f))) {
     // that went to a runoff
     const decides = c.o !== 'b' && !c.primary && !(!c.runoff && runoffs.has(rk(c))) && cands.length > 0;
     list.push({ y: c.y, el: c.el || undefined, st: c.status || undefined, o: c.o, office: c.office, d: c.o === 'x' ? null : (c.d == null ? null : normDist(c.d)), jur: c.jur || undefined,
-      sp: c.sp || undefined, runoff: c.runoff || undefined, pr: c.primary || undefined, mag: mag > 1 ? mag : undefined, rcv: c.rcv ? 1 : undefined, tot, w: c.w || undefined,
+      sp: c.sp || undefined, runoff: c.runoff || undefined, pr: c.primary || undefined, mag: mag > 1 ? mag : undefined, rcv: c.rcv ? 1 : undefined, rounds: c.rounds || undefined, tot, w: c.w || undefined,
       c: cands.map((x, i) => [x[0], x[1], x[2], decides && (won ? won.has(x[0]) : i < mag) ? 1 : 0]) });
   }
   list.sort((a, b) => b.y - a.y || String(a.el || '').localeCompare(String(b.el || '')) || a.o.localeCompare(b.o) || String(a.jur || '').localeCompare(String(b.jur || '')) || String(a.d).localeCompare(String(b.d), 'en', { numeric: true }));

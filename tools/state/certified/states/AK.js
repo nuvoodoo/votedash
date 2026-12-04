@@ -1,39 +1,67 @@
 'use strict';
-// Alaska Division of Elections: official general-election results by precinct.
-// Candidate figures are first-choice votes as printed in the precinct files; from 2022 contests are ranked-choice and
-// each contest also carries its official final round (contest.rcv) from the Division's RCV Detailed Reports (see below).
-// Checks, per year, against the Division's own stated totals:
+// Alaska Division of Elections: official results of every state-run election 2016-2026 that the Division publishes:
+// general elections, primary elections (partisan ballots ADL/AD and REP through 2020; the nonpartisan top-four primary
+// from 2022), the 2022 special primary and special general election for U.S. Representative, and every contest on them
+// (federal, governor / lieutenant governor, legislature, judicial retention, ballot measures). REAA (regional school
+// board) elections are below the statewide ones.
+// Candidate figures are first-choice votes as printed in the Division's precinct files; from the 2022 special general
+// election on, contests are ranked-choice: each carries its official final round (contest.rcv) and every round of the
+// Division's RCV Detailed Report (contest.rounds).
+// Checks, per election, against the Division's own stated totals:
 //   2016, 2018  statewide results summary (results.txt), every candidate and write-in line
-//   2020        Election Summary Report XML (OFFICIAL RESULTS), every candidate line (the precinct file has no write-in
-//               rows; write-ins are taken from the XML's Write-in line)
+//   2020        Election Summary Report XML (OFFICIAL RESULTS), every candidate line
 //   2022        the precinct report's own "Total" row per contest, and the Election Summary Report XML
 //   2024, 2026  Election Summary Report PDF (OFFICIAL RESULTS), every candidate line and the contest's Total Votes
 // Recounted contests take the Division's official recount results instead of the canvass figures, checked against the
-// recount document's own Total Votes.
+// recount document's own Total Votes; the canvass figures are quoted in a note.
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { get, text, csv, num, builder, write } = require('../lib');
 const st = 'AK';
-const b = builder(st), checks = [], sources = {};
+const b = builder(st), checks = [], sources = {}, notes = [];
 const pdfRaw = f => execFileSync('pdftotext', ['-raw', f, '-'], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true });
-const clean = s => String(s || '').replace(/\s+/g, ' ').trim();
+const clean = s => String(s || '').replace(/&#xD;&#xA;|&#xA;|&#xD;/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/[\u0096–—�]/g, '-').replace(/\s+/g, ' ').trim();
 const nk = s => String(s || '').toUpperCase().replace(/[^A-Z]/g, ''); // name key for matching across files
+const addSrc = (y, label, url) => { const l = sources[y] ||= []; if (!l.some(s => s.url === url)) l.push({ label, url }); };
+const fmt = n => n == null ? 'none' : Number(n).toLocaleString('en-US');
 
-// race title -> { o, office, d } or null
-function classify(race) {
-  const r = clean(race).replace(/\s*\(Vote for \d+\)$/i, '').toUpperCase();
-  if (/^GOVERNOR ?\/ ?(LT\.|LIEUTENANT) GOVERNOR$/.test(r)) return { o: 'x', office: 'GOVERNOR', d: null };
-  let m = r.match(/^SENATE DISTRICT ([A-T])$/); if (m) return { o: 'u', office: 'STATE SENATE', d: m[1] };
-  m = r.match(/^HOUSE DISTRICT (\d+)$/); if (m) return { o: 'l', office: 'STATE HOUSE', d: m[1] };
-  return null;
+// ---------- contest titles ----------
+// title as printed -> { o, office, d, ballot, sp, ticket } or null (statistics rows). Unknown titles stop the import.
+function classify(title) {
+  let r = clean(title).replace(/^"+|"+$/g, '').replace(/\s*\(Vote for\s+\d+\)$/i, '');
+  let ballot = null, sp = false, m;
+  if ((m = r.match(/^(.*?)\s*\((ADL|AD|R|REP)\)$/)) || (m = r.match(/^(.*?) (ADL|AD|REP)$/))) { r = m[1]; ballot = m[2] === 'R' ? 'REP' : m[2]; }
+  if ((m = r.match(/^(.*?)\s*\(Special General\)$/i))) { r = m[1]; sp = true; }
+  const U = r.toUpperCase();
+  const out = (o, office, d = null, extra = {}) => ({ o, office, d, ballot, sp, ...extra });
+  if (/^RACE STATISTICS$/.test(U)) return null;
+  if (/^U\.?S\.? PRESIDENT/.test(U)) return out('f', 'U.S. PRESIDENT');
+  if (/^U\.?S\.? SENATOR$/.test(U)) return out('f', 'U.S. SENATE');
+  if (/^U\.?S\.? REPRESENTATIVE$/.test(U)) return out('f', 'U.S. HOUSE');
+  if (/^GOVERNOR ?\/ ?(LT\.?|LIEUTENANT) GOVERNOR$/.test(U)) return out('x', 'GOVERNOR', null, { ticket: true });
+  if (U === 'GOVERNOR') return out('x', 'GOVERNOR');
+  if (U === 'LIEUTENANT GOVERNOR') return out('x', 'LIEUTENANT GOVERNOR');
+  if ((m = U.match(/^SENATE DISTRICT ([A-T])$/))) return out('u', 'STATE SENATE', m[1]);
+  if ((m = U.match(/^HOUSE DISTRICT (\d+)$/))) return out('l', 'STATE HOUSE', m[1]);
+  if (/^(BALLOT MEASURE|BM ?#)/.test(U)) return out('b', 'BALLOT MEASURE', r);
+  // judicial retention: "Supreme Crt-Justice Bolger", "Sup Court JD1 George", "Superior Court JD3 - Morse", "Dis Court JD3 Chung"
+  if ((m = r.match(/^(Supreme (?:Crt|Court)|Court of Appeals|Sup(?:erior)? Court|Dis(?:trict)? Court)\s*(JD\d)?\s*-?\s*(?:Justice |Judge )?(.+)$/i))) {
+    const court = /^Supreme/i.test(m[1]) ? 'SUPREME COURT' : /Appeals/i.test(m[1]) ? 'COURT OF APPEALS' : /^Sup/i.test(m[1]) ? 'SUPERIOR COURT' : 'DISTRICT COURT';
+    return out('c', court + (m[2] ? ', ' + m[2].toUpperCase() + ' (JUDICIAL DISTRICT ' + m[2].slice(2) + ')' : ''), clean(m[3]));
+  }
+  throw new Error(`unknown contest title "${title}"`);
 }
-const ck = c => `${c.o}|${c.d || c.office}`;
+const ck = c => [c.o, c.office, String(c.d || '').toUpperCase().replace(/[^A-Z0-9]/g, ''), c.ballot || '', c.sp ? 'SP' : ''].join('|');
+const lab = c => `${c.office}${c.d ? ' ' + c.d : ''}${c.ballot ? ' (' + c.ballot + ' ballot)' : ''}${c.sp ? ' (special)' : ''}`;
 const isWrite = n => /^write-?in/i.test(clean(n));
-const isStat = n => /^(Number of Precincts|Registered Voters|Times Counted|Times Cast|Total Votes)/i.test(clean(n));
+const isStat = n => /^(Number of Precincts|Registered Voters|Times Counted|Times Cast|Total Votes|Cards Cast|Overvotes|Undervotes)/i.test(clean(n));
 const PARTY = { NA: 'NO PARTY', NON: 'NO PARTY', N: 'NO PARTY', UN: 'NO PARTY', UND: 'NO PARTY', U: 'NO PARTY', GRE: 'GREEN', GRN: 'GREEN' };
 const party = p => PARTY[clean(p).toUpperCase()] || clean(p);
+// "Sullivan, Dan - R" / "Blatchford, Edgar - DEM": name and the party code printed after it
+const splitParty = n => { const m = clean(n).match(/^(.*?) - ([A-Z]{1,4}(?:\/[A-Z]{2,4})?)$/); return m ? [m[1], m[2]] : [clean(n), '']; };
+const ticketName = n => clean(n).replace(/\s*\/\s*/g, '/');
 
-// per-year accumulation: contest key -> { c, cand: Map(nameKey -> { name, party, v }), w }
+// per-election accumulation: contest key -> { c, cand: Map(nameKey -> { name, party, v }), w }
 function acc() {
   const m = new Map();
   return {
@@ -41,22 +69,24 @@ function acc() {
     add(c, name, p, v, w) {
       const e = m.get(ck(c)) || { c, cand: new Map(), w: 0 }; m.set(ck(c), e);
       if (w) { e.w += v; return; }
-      const k = nk(name), x = e.cand.get(k) || { name: clean(name), party: p, v: 0 }; x.v += v; e.cand.set(k, x);
+      const k = nk(name), x = e.cand.get(k) || { name: ticketName(name), party: p, v: 0 }; x.v += v; if (!x.party && p) x.party = p; e.cand.set(k, x);
     },
   };
 }
-// official totals: contest key -> { cand: Map(nameKey -> v), w, total? }
-function offAdd(o, c, name, v, w) { const e = o[ck(c)] ||= { cand: new Map(), w: 0 }; if (w) e.w += v; else e.cand.set(nk(name), (e.cand.get(nk(name)) || 0) + v); }
+// official totals: contest key -> { c, cand: Map(nameKey -> v), w, total? }
+function offAdd(o, c, name, v, w) { const e = o[ck(c)] ||= { c, cand: new Map(), w: 0 }; if (w) e.w += v; else e.cand.set(nk(name), (e.cand.get(nk(name)) || 0) + v); }
 
-function compare(y, ours, off, label, { writeins = true, total = false } = {}) {
+function compare(E, ours, off, label, { writeins = true, total = false } = {}) {
+  const P = `${E.y} ${E.tag}`;
   for (const [k, e] of ours.m) {
-    const o = off[k];
-    if (!o) { checks.push({ what: `${y} ${k} present in ${label}`, ours: 1, official: 0 }); continue; }
-    for (const [n, x] of e.cand) checks.push({ what: `${y} ${k} ${x.name} vs ${label}`, ours: x.v, official: o.cand.has(n) ? o.cand.get(n) : null });
-    for (const n of o.cand.keys()) if (!e.cand.has(n)) checks.push({ what: `${y} ${k} ${n} only in ${label}`, ours: null, official: o.cand.get(n) });
-    if (writeins) checks.push({ what: `${y} ${k} write-in vs ${label}`, ours: e.w, official: o.w });
-    if (total) checks.push({ what: `${y} ${k} Total Votes vs ${label}`, ours: [...e.cand.values()].reduce((a, x) => a + x.v, 0) + e.w, official: o.total });
+    const o = off[k], L = lab(e.c);
+    if (!o) { checks.push({ what: `${P} ${L} present in ${label}`, ours: 1, official: 0 }); continue; }
+    for (const [n, x] of e.cand) checks.push({ what: `${P} ${L} ${x.name} vs ${label}`, ours: x.v, official: o.cand.has(n) ? o.cand.get(n) : null });
+    for (const n of o.cand.keys()) if (!e.cand.has(n)) checks.push({ what: `${P} ${L} ${n} only in ${label}`, ours: null, official: o.cand.get(n) });
+    if (writeins) checks.push({ what: `${P} ${L} write-in vs ${label}`, ours: e.w, official: o.w });
+    if (total) checks.push({ what: `${P} ${L} Total Votes vs ${label}`, ours: [...e.cand.values()].reduce((a, x) => a + x.v, 0) + e.w, official: o.total });
   }
+  for (const [k, o] of Object.entries(off)) if (!ours.m.has(k)) checks.push({ what: `${P} ${lab(o.c)} in ${label} but not in the precinct file`, ours: 0, official: 1 });
 }
 
 // Election Summary Report (Dominion) PDF, -raw text: blocks "Candidate Party Total" ... "Total Votes N" then the contest title
@@ -72,13 +102,29 @@ function summaryPdf(f) {
       if (!m) { if (held.length > 120) throw new Error(`${f}: unparsed line "${line}"`); held = line; continue; } // long name wrapped onto the next line
       held = '';
       const pm = m[1].match(/^(.*) ([A-Z]{2,4}(?:\/[A-Z]{2,4})?)$/); // party, or a ticket's two parties "DEM/NON"
-      rows.push({ name: pm && !isWrite(m[1]) ? pm[1] : m[1], v: num(m[2]) });
+      rows.push({ name: pm && !isWrite(m[1]) && !/^(YES|NO)$/i.test(m[1]) ? pm[1] : m[1], party: pm ? pm[2] : '', v: num(m[2]) });
     }
-    // contest title: first line after the next "Precincts Reported:" line
+    // contest title: the line after the next "Precincts Reported:" line, or the line before it when a page break follows
     let k = j; while (k < L.length && !/^Precincts Reported:/.test(L[k])) k++;
-    const c = classify(L[k + 1]); if (!c) continue;
-    const e = out[ck(c)] = { cand: new Map(), w: 0, total, rows };
+    const t = /^(\d+\/\d+\/\d{4} |Page: |Candidate Party Total|Voters Cast)/.test(L[k + 1] || '') ? L[k - 1] : L[k + 1];
+    const c = classify(t); if (!c) continue;
+    if (out[ck(c)]) throw new Error(`${f}: contest ${t} twice: ${JSON.stringify(rows[0])} line ${k} [${L.slice(k - 2, k + 3).join(' | ')}] prev ${JSON.stringify(out[ck(c)].rows[0])}`);
+    const e = out[ck(c)] = { c, cand: new Map(), w: 0, total, rows };
     for (const r of rows) if (isWrite(r.name)) e.w += r.v; else e.cand.set(nk(r.name), r.v);
+  }
+  return out;
+}
+// Election Summary Report XML: per contest, candidate name + total (vot8)
+function summaryXml(f) {
+  const s = text(f), out = {};
+  for (const m of s.matchAll(/<ContestIdGroup contestId="([^"]*)">([\s\S]*?)<\/ContestIdGroup>/g)) {
+    const c = classify(m[1]); if (!c) continue;
+    const e = out[ck(c)] = { c, cand: new Map(), w: 0, rows: [] };
+    for (const x of m[2].matchAll(/<candidateNameTextBox4 candidateNameTextBox4="([^"]*)">[\s\S]*?<Textbox13 vot8="(\d+)"/g)) {
+      const [n, p] = splitParty(x[1]);
+      e.rows.push({ name: n, party: p, v: +x[2] });
+      if (isWrite(n)) e.w += +x[2]; else e.cand.set(nk(n), +x[2]);
+    }
   }
   return out;
 }
@@ -92,11 +138,14 @@ function sovcTotals(f) {
     const hdr = []; let j = i + 1; for (; j < L.length && L[j] !== 'State'; j++) hdr.push(L[j]);
     if (hdr.some(h => /Registered|Times Cast|Cards Cast|Undervotes/.test(h))) continue;
     const cols = [];
+    // a column starts with "Last, First", "Write-in" or "Total Votes"; other lines continue a long name wrapped onto the
+    // next line ('J. "Kathy" - R', "Jr. - R"); "(REP)" is the column's party
     for (const h of hdr) {
       if (/^\(.*\)$/.test(h)) cols[cols.length - 1].party = h.slice(1, -1);
-      else if (/^"/.test(h) && cols.length) cols[cols.length - 1].name += ' ' + h; // nickname wrapped onto its own line
+      else if (cols.length && !h.includes(',') && !isWrite(h) && h !== 'Total Votes' && !/^(Total Votes|Write-in)$/i.test(cols[cols.length - 1].name)) cols[cols.length - 1].name += ' ' + h;
       else cols.push({ name: h });
     }
+    for (const c of cols) c.name = splitParty(c.name)[0];
     let k = j; while (k < L.length && !/^State of Alaska - Total /.test(L[k])) k++;
     const nums = L[k].replace('State of Alaska - Total ', '').split(' ').filter(x => !/%$/.test(x)).map(num);
     if (nums.length !== cols.length) throw new Error(`${f}: ${cols.length} columns, ${nums.length} totals`);
@@ -116,147 +165,224 @@ function recount2018(f) {
   }
   return out;
 }
-function summaryRecount(f) { const s = Object.values(summaryPdf(f)); if (s.length !== 1) throw new Error(f + ': expected one contest'); return { cand: s[0].rows.filter(r => !isWrite(r.name)).map(r => ({ name: r.name, party: '', v: r.v })), w: s[0].w, total: s[0].total }; }
+// GEMS "Election Summary Report" HTML (2016/2018 recounts): "Total Votes n" then "Name PARTY votes pct%"
+function gemsHtm(f) {
+  const t = clean(text(f).replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' '));
+  const out = { cand: [], w: 0, total: num(t.match(/Total Votes ([\d,]+)/)[1]) };
+  const body = t.slice(t.indexOf('Total Votes'));
+  for (const m of body.matchAll(/([A-Z][A-Za-z.'" -]+, [A-Za-z.'" -]+?) ([A-Z]{2,4}) ([\d,]+) [\d.]+%/g)) out.cand.push({ name: m[1].trim(), party: m[2], v: num(m[3]) });
+  const wm = body.match(/Write-in Votes ([\d,]+)/); if (wm) out.w = num(wm[1]);
+  return out;
+}
+// one contest of a recount Summary Report (a report may hold several recounted contests)
+function summaryRecount(f, k) { const s = [summaryPdf(f)[k]]; if (!s[0]) throw new Error(f + ': no contest ' + k); return { cand: s[0].rows.filter(r => !isWrite(r.name)).map(r => ({ name: r.name, party: r.party, v: r.v })), w: s[0].w, total: s[0].total }; }
 
-// emit one year: precinct sums, except recounted contests which take the recount document's figures
-function emit(y, ours, src, recounts = {}) {
-  if (!ours.m.size) throw new Error(`${y}: no contests parsed`);
-  for (const k of Object.keys(recounts)) if (!ours.m.has(k)) throw new Error(`${y}: recount contest ${k} not in precinct file`);
+// ---------- emit one election: precinct sums, except recounted contests which take the recount document's figures ----------
+function emit(E, ours, src, recounts = {}) {
+  if (!ours.m.size) throw new Error(`${E.el}: no contests parsed`);
+  const P = `${E.y} ${E.tag}`;
+  for (const k of Object.keys(recounts)) if (!ours.m.has(k)) throw new Error(`${E.el}: recount contest ${k} not in precinct file`);
   for (const [k, e] of ours.m) {
+    const c = e.c, el = c.sp ? E.spEl : E.el;
+    const primary = c.o === 'b' ? null : E.primary === 'ballot' ? c.ballot : E.primary || null;
+    const base = { y: E.y, el, o: c.o, office: c.office, d: c.d, sp: c.sp, primary };
     const rc = recounts[k];
     if (rc) {
-      const r = rc.read();
+      const docs = (Array.isArray(rc) ? rc : [rc]).map(x => ({ ...x, r: x.read() })), fin = docs[docs.length - 1];
+      for (const d of docs) addSrc(E.y, d.src.label, d.src.url);
       // party from the precinct file when the recount document prints none
       const pk = new Map([...e.cand.values()].map(x => [nk(x.name).slice(0, 6), x.party]));
-      for (const x of r.cand) b.add({ y, o: e.c.o, office: e.c.office, d: e.c.d, name: x.name, party: party(x.party) || pk.get(nk(x.name).slice(0, 6)) || '', votes: x.v, src: rc.src });
-      b.add({ y, o: e.c.o, office: e.c.office, d: e.c.d, name: 'Write-in', votes: r.w, writein: true, src: rc.src });
-      checks.push({ what: `${y} ${k} recount: candidates + write-in vs recount Total Votes`, ours: r.cand.reduce((a, x) => a + x.v, 0) + r.w, official: r.total });
-      checks.push({ what: `${y} ${k} recount: same candidates as canvass`, ours: r.cand.length, official: e.cand.size });
+      for (const x of fin.r.cand) b.add({ ...base, name: x.name, party: party(x.party) || pk.get(nk(x.name).slice(0, 6)) || '', votes: x.v, src: fin.src });
+      b.add({ ...base, name: 'Write-in', votes: fin.r.w, writein: true, src: fin.src });
+      for (const d of docs) {
+        checks.push({ what: `${P} ${lab(c)} ${d.kind || 'recount'}: candidates + write-in vs its Total Votes`, ours: d.r.cand.reduce((a, x) => a + x.v, 0) + d.r.w, official: d.r.total });
+        checks.push({ what: `${P} ${lab(c)} ${d.kind || 'recount'}: same candidates as canvass`, ours: d.r.cand.length, official: e.cand.size });
+      }
+      const fig = (cands, w) => cands.map(x => `${x.name} ${fmt(x.v)}`).join(', ') + (w ? `, write-in ${fmt(w)}` : '');
+      notes.push({ y: E.y, text: `${E.el}, ${lab(c)}: the canvass (${src.label}) gives ${fig([...e.cand.values()], e.w)}; ` + docs.map(d => `${d.src.label} gives ${fig(d.r.cand, d.r.w)}`).join('; ') + `. The ${fin.kind || 'recount'} figures are published.` });
       continue;
     }
-    for (const x of e.cand.values()) b.add({ y, o: e.c.o, office: e.c.office, d: e.c.d, name: x.name, party: x.party, votes: x.v, src });
-    if (e.w) b.add({ y, o: e.c.o, office: e.c.office, d: e.c.d, name: 'Write-in', votes: e.w, writein: true, src });
+    for (const x of e.cand.values()) b.add({ ...base, name: x.name, party: party(x.party), votes: x.v, src });
+    if (e.w) b.add({ ...base, name: 'Write-in', votes: e.w, writein: true, src });
   }
 }
 
-// ---------- 2016, 2018: comma text, one row per precinct x race x candidate ----------
-for (const [y, file, sum] of [[2016, 'https://www.elections.alaska.gov/results/16GENR/data/resultsbyprct.txt', 'https://www.elections.alaska.gov/results/16GENR/data/results.txt'], [2018, 'https://www.elections.alaska.gov/results/18GENR/data/resultsbyprecinct.txt', 'https://www.elections.alaska.gov/results/18GENR/data/results.txt']]) {
-  const src = { url: file, label: `Alaska Division of Elections, ${y} General Election official results by precinct` };
-  sources[y] = [{ label: src.label, url: file }, { label: `Alaska Division of Elections, ${y} General Election official results summary`, url: sum }];
-  const ours = acc();
-  for (const r of csv(text(get(st, file, `${y}_${file.split('/').pop()}`)))) {
-    if (r.length < 6) continue;
-    const c = classify(r[1]); if (!c) continue;
-    const n = clean(r[2]); if (isStat(n)) continue;
-    ours.add(c, n, party(r[3]), num(r[5]), isWrite(n));
-  }
-  const off = {};
-  for (const r of csv(text(get(st, sum, `${y}_results.txt`)))) {
-    if (r.length < 5) continue;
-    const c = classify(r[0]); if (!c) continue;
-    const n = clean(r[1]); if (isStat(n)) continue;
-    offAdd(off, c, n, num(r[4]), isWrite(n));
-  }
-  compare(y, ours, off, 'results summary');
-  const recounts = y === 2018 ? { 'l|1': { src: { url: 'https://www.elections.alaska.gov/results/18GENR/data/results1rc.pdf', label: 'Alaska Division of Elections, 2018 House District 1 Official Recount Results' }, read() { return recount2018(get(st, this.src.url, '2018_results1rc.pdf')); } } } : {};
-  for (const r of Object.values(recounts)) sources[y].push({ label: r.src.label, url: r.src.url });
-  emit(y, ours, src, recounts);
-}
-
-// ---------- 2020: comma text with broken doubled quotes; names hold no commas ("Lebon  Barton S.") ----------
-{
-  const y = 2020, file = 'http://www.elections.alaska.gov/results/20GENR/resultsbyprecinct.txt', xml = 'http://www.elections.alaska.gov/results/20GENR/data/sovc/ElectionSummaryReportRPT24.xml';
-  const src = { url: file, label: 'Alaska Division of Elections, 2020 General Election official results by precinct' };
-  sources[y] = [{ label: src.label, url: file }, { label: 'Alaska Division of Elections, 2020 General Election Summary Report (OFFICIAL RESULTS, XML)', url: xml }];
-  const ours = acc();
-  for (const l of text(get(st, file, '2020_resultsbyprecinct.txt')).split(/\r?\n/)) {
-    const f = l.replace(/"/g, '').split(','); if (f.length < 8) continue;
-    const c = classify(f[1]); if (!c) continue;
-    const n = clean(f[4].replace(/ {2}/g, ', ')); if (isStat(n)) continue;
-    ours.add(c, n, party(f[5]), num(f[7]), isWrite(n));
-  }
-  // the 2020 precinct file carries no write-in rows: write-ins come from the Summary Report's Write-in line
-  const off = summaryXml(get(st, xml, '2020_ElectionSummaryReportRPT24.xml'));
-  for (const [k, e] of ours.m) if (off[k]) e.w = off[k].w;
-  compare(y, ours, off, 'summary XML', { writeins: false });
-  const recounts = { 'l|27': { src: { url: 'http://www.elections.alaska.gov/results/20GENR/data/sovc/HD27Recount.pdf', label: 'Alaska Division of Elections, 2020 House District 27 Official Recount Results (Statement of Votes Cast)' }, read() { return sovcTotals(get(st, this.src.url, '2020_HD27Recount.pdf')); } } };
-  for (const r of Object.values(recounts)) sources[y].push({ label: r.src.label, url: r.src.url });
-  emit(y, ours, src, recounts);
-}
-
-// Election Summary Report XML: per contest, candidate name + total (vot8)
-function summaryXml(f) {
-  const s = text(f), out = {};
-  for (const m of s.matchAll(/<ContestIdGroup contestId="([^"]*)">([\s\S]*?)<\/ContestIdGroup>/g)) {
-    const c = classify(m[1].replace(/&quot;/g, '"')); if (!c) continue;
-    const e = out[ck(c)] = { cand: new Map(), w: 0 };
-    for (const x of m[2].matchAll(/<candidateNameTextBox4 candidateNameTextBox4="([^"]*)">[\s\S]*?<Textbox13 vot8="(\d+)"/g)) {
-      const n = x[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-      if (isWrite(n)) e.w += +x[2]; else e.cand.set(nk(n), +x[2]);
-    }
+// ---------- 2016, 2018: GEMS comma text (summary results.txt and one row per precinct x race x candidate) ----------
+// columns end "...,name,party,"Total",votes"; primaries carry the ballot (ADL / REP) before "NP" and the name
+function gems(f, prim, prct) {
+  const out = [];
+  for (const r of csv(text(f))) {
+    const iT = r.findIndex(x => clean(x) === 'Total'); if (iT < 3) continue;
+    if (prct && clean(r[0]) === 'Election Total') continue; // the 2016 primary precinct file repeats the statewide totals
+    const c = classify(r[iT - (prim ? 5 : 3)]); if (!c) continue;
+    const n = clean(r[iT - 2]); if (isStat(n)) continue;
+    if (prim && clean(r[iT - 4]) !== c.ballot) throw new Error(`${f}: ballot column ${r[iT - 4]} vs title ${r[iT - 5]}`);
+    out.push({ c, n, p: party(r[iT - 1]), v: num(r[iT + 1]) });
   }
   return out;
 }
+const EL = [];
+for (const [y, tag, prim, base, prct, rc] of [
+  [2016, 'GENR', false, 'https://www.elections.alaska.gov/results/16GENR/data/', 'resultsbyprct.txt', {}],
+  [2018, 'GENR', false, 'https://www.elections.alaska.gov/results/18GENR/data/', 'resultsbyprecinct.txt', { 'l|STATE HOUSE||': { kind: 'recount', src: { url: 'https://www.elections.alaska.gov/results/18GENR/data/results1rc.pdf', label: 'Alaska Division of Elections, 2018 General Election House District 1 Official Recount Results' }, read() { return recount2018(get(st, this.src.url, '2018_results1rc.pdf')); } } }],
+  [2016, 'PRIM', true, 'https://www.elections.alaska.gov/results/16PRIM/data/', 'resultsbyprct.txt', {}],
+  [2018, 'PRIM', true, 'https://www.elections.alaska.gov/results/18PRIM/data/', 'resultsbyprecinct.txt', {}],
+]) {
+  const E = { y, tag, el: `${y} ${tag === 'GENR' ? 'General' : 'Primary'} Election`, primary: prim ? 'ballot' : null };
+  const name = tag === 'GENR' ? `${y}_` : `${y % 100}PRIM_`;
+  const src = { url: base + prct, label: `Alaska Division of Elections, ${E.el} official results by precinct` };
+  addSrc(y, src.label, src.url); addSrc(y, `Alaska Division of Elections, ${E.el} official results summary`, base + 'results.txt');
+  const ours = acc(), off = {};
+  for (const x of gems(get(st, base + prct, name + prct), prim, true)) ours.add(x.c, x.n, x.p, x.v, isWrite(x.n));
+  for (const x of gems(get(st, base + 'results.txt', name + 'results.txt'), prim)) offAdd(off, x.c, x.n, x.v, isWrite(x.n));
+  compare(E, ours, off, 'results summary');
+  const recounts = {};
+  const K = (o, office, d, ballot) => ck({ o, office, d, ballot });
+  if (y === 2018 && tag === 'GENR') recounts[K('l', 'STATE HOUSE', '1')] = rc['l|STATE HOUSE||'];
+  if (y === 2016 && tag === 'PRIM') recounts[K('l', 'STATE HOUSE', '40', 'ADL')] = [
+    { kind: 'recount', src: { url: 'https://www.elections.alaska.gov/results/16PRIM/data/Recount/resultsHD40Recount-1.htm', label: 'Alaska Division of Elections, 2016 Primary Election House District 40 Recount Official Results (Sep 12, 2016)' }, read() { return gemsHtm(get(st, this.src.url, '16PRIM_resultsHD40Recount-1.htm')); } },
+    { kind: 'post-court result', src: { url: 'https://www.elections.alaska.gov/results/16PRIM/data/PostCourt/results-1.htm', label: 'Alaska Division of Elections, 2016 Primary Election House District 40 Official Results after the Supreme Court ruling in Nageak v. Mallott & Bahnke (Oct 17, 2016)' }, read() { return gemsHtm(get(st, this.src.url, '16PRIM_PostCourt_results-1.htm')); } },
+  ];
+  if (y === 2018 && tag === 'PRIM') recounts[K('l', 'STATE HOUSE', '29', 'REP')] = { kind: 'recount', src: { url: 'https://www.elections.alaska.gov/results/18PRIM/data/recount.htm', label: 'Alaska Division of Elections, 2018 Primary Election House District 29 (R) Official Recount Results' }, read() { return gemsHtm(get(st, this.src.url, '18PRIM_recount.htm')); } };
+  emit(E, ours, src, recounts);
+  EL.push(E);
+}
 
-// ---------- 2022: tab-delimited "Results per Precinct" blocks with a Total row ----------
-{
-  const y = 2022, file = 'https://elections.alaska.gov/results/22GENR/Results_per_Precinct_2022_11_30T14_17_52_To%20Excel.txt', xml = 'https://elections.alaska.gov/results/22GENR/ElectionSummaryReportRPT.xml';
-  const src = { url: file, label: 'Alaska Division of Elections, 2022 General Election results per precinct (report of 2022-11-30)' };
-  sources[y] = [{ label: src.label, url: file }, { label: 'Alaska Division of Elections, 2022 General Election Summary Report (OFFICIAL RESULTS, XML)', url: xml }];
-  const ours = acc(), stated = {};
-  // this report is UTF-16LE
-  const L = fs.readFileSync(get(st, file, '2022_Results_per_Precinct.txt'), 'utf16le').replace(/^﻿/, '').split(/\r?\n/).map(l => l.split('\t'));
+// ---------- 2020: comma text with broken doubled quotes; names hold no commas ("Lebon  Barton S.") ----------
+function prct2020(f) {
+  const out = [];
+  for (const l of text(f).split(/\r?\n/)) {
+    const r = l.replace(/"/g, '').split(','); if (r.length < 8) continue;
+    const c = classify(r[1]); if (!c) continue;
+    const raw = clean(r[4].replace(/ {2}/g, ', ')); if (isStat(raw)) continue;
+    const [n, letter] = splitParty(raw), col = clean(r[5]);
+    // primary AD ballot: the party column holds the ballot code; the candidate's own party is the letter after the name
+    out.push({ c, n, p: party(col === c.ballot && letter ? letter : col), v: num(r[7]) });
+  }
+  return out;
+}
+for (const [tag, file, xml, recountDefs] of [
+  ['GENR', 'http://www.elections.alaska.gov/results/20GENR/resultsbyprecinct.txt', 'http://www.elections.alaska.gov/results/20GENR/data/sovc/ElectionSummaryReportRPT24.xml',
+    [[['l', 'STATE HOUSE', '27'], 'http://www.elections.alaska.gov/results/20GENR/data/sovc/HD27Recount.pdf', 'House District 27', '2020_HD27Recount.pdf']]],
+  ['PRIM', 'http://www.elections.alaska.gov/results/20PRIM/data/sovc/resultsbyprecinct20.txt', 'http://www.elections.alaska.gov/results/20PRIM/ElectionSummaryReportRPT20.xml',
+    [[['u', 'STATE SENATE', 'B', 'REP'], 'http://www.elections.alaska.gov/results/20PRIM/RecountSenateB.pdf', 'Senate District B (REP)', '20PRIM_RecountSenateB.pdf'],
+     [['l', 'STATE HOUSE', '23', 'REP'], 'http://www.elections.alaska.gov/results/20PRIM/HD23%20RECOUNT.pdf', 'House District 23 (REP)', '20PRIM_HD23 RECOUNT.pdf']]],
+]) {
+  const y = 2020, E = { y, tag, el: `2020 ${tag === 'GENR' ? 'General' : 'Primary'} Election`, primary: tag === 'PRIM' ? 'ballot' : null };
+  const pre = tag === 'GENR' ? '2020_' : '20PRIM_';
+  const src = { url: file, label: `Alaska Division of Elections, ${E.el} official results by precinct` };
+  addSrc(y, src.label, file); addSrc(y, `Alaska Division of Elections, ${E.el} Summary Report (OFFICIAL RESULTS, XML)`, xml);
+  const ours = acc();
+  for (const x of prct2020(get(st, file, pre + decodeURIComponent(file.split('/').pop())))) ours.add(x.c, x.n, x.p, x.v, isWrite(x.n));
+  // the 2020 precinct files carry no write-in rows: write-ins come from the Summary Report's Write-in line
+  const off = summaryXml(get(st, xml, pre + xml.split('/').pop()));
+  for (const [k, e] of ours.m) if (off[k]) e.w = off[k].w;
+  compare(E, ours, off, 'summary XML', { writeins: false });
+  const recounts = {};
+  for (const [[o, office, d, ballot], url, name, fname] of recountDefs) recounts[ck({ o, office, d, ballot })] = { kind: 'recount', src: { url, label: `Alaska Division of Elections, ${E.el} ${name} Official Recount Results (Statement of Votes Cast)` }, read() { return sovcTotals(get(st, url, fname)); } };
+  emit(E, ours, src, recounts);
+  EL.push(E);
+}
+
+// ---------- 2022: tab-delimited "Results per Precinct" blocks with a Total row (UTF-16LE) ----------
+// The primary's report also holds the special general election for U.S. Representative held the same day.
+function tab2022(f) {
+  const L = fs.readFileSync(f, 'utf16le').replace(/^﻿/, '').split(/\r?\n/).map(l => l.split('\t'));
+  const rows = [], stated = {};
   let c = null, cols = null;
   for (let i = 0; i < L.length; i++) {
-    const f = L[i];
-    if (/\(Vote for \d+\)$/.test(clean(f[0]))) { c = classify(f[0]); cols = null; continue; }
+    const f0 = L[i];
+    if (/\((Vote for \d+|Special General)\)$/.test(clean(f0[0]))) { c = classify(f0[0]); cols = null; continue; }
     if (!c) continue;
-    if (f[0] === 'Precinct') {
-      cols = f.slice(1).map(clean).filter(Boolean).map(h => { h = h.replace(/^"|"$/g, '').replace(/""/g, '"'); const m = h.match(/^(.*) - ([A-Z]{2,4})$/); return m ? { name: m[1], party: party(m[2]) } : { name: h, party: '' }; });
-      continue;
-    }
-    if (!cols || !clean(f[0])) continue;
-    if (f[0] === 'Total') { cols.forEach((h, j) => offAdd(stated, c, h.name, num(f[j + 1]), isWrite(h.name))); c = null; continue; }
-    cols.forEach((h, j) => ours.add(c, h.name, h.party, num(f[j + 1]), isWrite(h.name)));
+    if (f0[0] === 'Precinct') { cols = f0.slice(1).map(clean).filter(Boolean).map(h => { h = h.replace(/^"|"$/g, '').replace(/""/g, '"'); const [n, p] = splitParty(h); return { name: n, party: party(p) }; }); continue; }
+    if (!cols || !clean(f0[0])) continue;
+    if (f0[0] === 'Total') { cols.forEach((h, j) => offAdd(stated, c, h.name, num(f0[j + 1]), isWrite(h.name))); c = null; continue; }
+    cols.forEach((h, j) => rows.push({ c, n: h.name, p: h.party, v: num(f0[j + 1]) }));
   }
-  compare(y, ours, stated, 'report Total row');
-  compare(y, ours, summaryXml(get(st, xml, '2022_ElectionSummaryReportRPT.xml')), 'summary XML');
-  const recounts = {
-    'u|E': { src: { url: 'https://elections.alaska.gov/results/22GENR/SENATE%20E_recount.pdf', label: 'Alaska Division of Elections, 2022 Senate District E Official Recount Results (Statement of Votes Cast)' }, read() { return sovcTotals(get(st, this.src.url, '2022_SENATE E_recount.pdf')); } },
-    'l|15': { src: { url: 'https://elections.alaska.gov/results/22GENR/HD15_recount.pdf', label: 'Alaska Division of Elections, 2022 House District 15 Official Recount Results (Statement of Votes Cast)' }, read() { return sovcTotals(get(st, this.src.url, '2022_HD15_recount.pdf')); } },
-  };
-  for (const r of Object.values(recounts)) sources[y].push({ label: r.src.label, url: r.src.url });
-  emit(y, ours, src, recounts);
+  return { rows, stated };
+}
+{
+  const y = 2022;
+  const SSPG = { y, tag: 'SSPG', el: '2022 Special General Election for U.S. Representative', primary: null };
+  for (const [tag, file, xmls, rcs] of [
+    ['GENR', 'https://elections.alaska.gov/results/22GENR/Results_per_Precinct_2022_11_30T14_17_52_To%20Excel.txt', ['https://elections.alaska.gov/results/22GENR/ElectionSummaryReportRPT.xml'], [
+      [['u', 'STATE SENATE', 'E'], 'https://elections.alaska.gov/results/22GENR/SENATE%20E_recount.pdf', 'Senate District E', '2022_SENATE E_recount.pdf'],
+      [['l', 'STATE HOUSE', '15'], 'https://elections.alaska.gov/results/22GENR/HD15_recount.pdf', 'House District 15', '2022_HD15_recount.pdf']]],
+    ['PRIM', 'https://www.elections.alaska.gov/results/22PRIM/Results_per_Precinct_2022_09_02T11_47_17_To%20Excel.txt', ['https://www.elections.alaska.gov/results/22PRIM/ElectionSummaryReportRPT.xml', 'https://www.elections.alaska.gov/results/22SSPG/ElectionSummaryReportRPTS.xml'], []],
+  ]) {
+    const E = { y, tag, el: `2022 ${tag === 'GENR' ? 'General' : 'Primary'} Election`, primary: tag === 'PRIM' ? 'nonpartisan' : null, spEl: SSPG.el };
+    const pre = tag === 'GENR' ? '2022_' : '22PRIM_';
+    const src = { url: file, label: `Alaska Division of Elections, ${E.el} results per precinct` + (tag === 'PRIM' ? ' (also holds the Special General Election for U.S. Representative)' : '') };
+    addSrc(y, src.label, file);
+    const { rows, stated } = tab2022(get(st, file, pre + 'Results_per_Precinct.txt'));
+    // the special general contest goes to its own election
+    const main = acc(), spec = acc();
+    for (const x of rows) (x.c.sp ? spec : main).add(x.c, x.n, x.p, x.v, isWrite(x.n));
+    const off = {};
+    for (const x of xmls) { Object.assign(off, summaryXml(get(st, x, (/22SSPG/.test(x) ? '22SSPG_' : pre) + x.split('/').pop()))); addSrc(y, `Alaska Division of Elections, ${/22SSPG/.test(x) ? SSPG.el : E.el} Summary Report (OFFICIAL RESULTS, XML)`, x); }
+    const part = (o, keep) => Object.fromEntries(Object.entries(o).filter(([, v]) => keep(v.c)));
+    compare(E, main, part(stated, c => !c.sp), 'report Total row');
+    compare(E, main, part(off, c => !c.sp), 'summary XML');
+    const recounts = {};
+    for (const [[o, office, d], url, name, fname] of rcs) recounts[ck({ o, office, d })] = { kind: 'recount', src: { url, label: `Alaska Division of Elections, ${E.el} ${name} Official Recount Results (Statement of Votes Cast)` }, read() { return sovcTotals(get(st, url, fname)); } };
+    emit(E, main, src, recounts);
+    EL.push(E);
+    if (spec.m.size) {
+      compare(SSPG, spec, part(stated, c => c.sp), 'report Total row');
+      compare(SSPG, spec, part(off, c => c.sp), 'summary XML');
+      emit({ ...SSPG, spEl: SSPG.el }, spec, { ...src, label: `Alaska Division of Elections, ${SSPG.el} results per precinct (report shared with the 2022 Primary Election)` });
+      EL.push(SSPG);
+    }
+  }
+  // 2022 special primary (June 11): the Division's per-counting-group table (.txt) and the Summary Report XML
+  const E = { y, tag: 'SSPE', el: '2022 Special Primary Election', primary: 'nonpartisan' };
+  const txt = 'https://www.elections.alaska.gov/results/22SPECPRIM/ElectionSummaryReportRPT.txt', xml = 'https://www.elections.alaska.gov/results/22SPECPRIM/ElectionSummaryReportRPT.xml';
+  const src = { url: txt, label: `Alaska Division of Elections, ${E.el} results by district and counting group` };
+  addSrc(y, src.label, txt); addSrc(y, `Alaska Division of Elections, ${E.el} Summary Report (OFFICIAL RESULTS, XML)`, xml);
+  const c = classify('U.S. Representative (Vote for 1)');
+  const T = csv(text(get(st, txt, '22SPECPRIM_ElectionSummaryReportRPT.txt')), '\t'), hdr = T[0].slice(1).map(h => splitParty(h));
+  const ours = acc(), stated = {};
+  for (const r of T.slice(1)) {
+    if (!clean(r[0])) continue;
+    if (clean(r[0]) === 'Total') { hdr.forEach(([n], j) => offAdd(stated, c, n, num(r[j + 1]), isWrite(n))); continue; }
+    hdr.forEach(([n, p], j) => ours.add(c, n, p, num(r[j + 1]), isWrite(n)));
+  }
+  compare(E, ours, stated, 'table Total row');
+  compare(E, ours, summaryXml(get(st, xml, '22SPECPRIM_ElectionSummaryReportRPT.xml')), 'summary XML');
+  emit(E, ours, src);
+  EL.push(E);
 }
 
 // ---------- 2024, 2026: CSV with header, one row per precinct x contest x candidate (no write-in rows) ----------
-for (const [y, file, sum, rcs] of [
-  [2024, 'https://www.elections.alaska.gov/results/24GENR/ENRbyPrecinct.csv', 'https://www.elections.alaska.gov/results/24GENR/ElectionSummaryReport.pdf', { 'l|28': ['https://www.elections.alaska.gov/results/24GENR/ElectionSummaryReport-Recount-Result.pdf', 'House District 28'] }],
-  [2026, 'https://www.elections.alaska.gov/enr/26GENR/results/GA_ENR_Precinct_State_of_Alaska.csv', 'https://www.elections.alaska.gov/enr/26GENR/results/ElectionSummaryReportRPT.pdf', { 'l|6': ['https://www.elections.alaska.gov/enr/26GENR/results/ElectionSummaryReportRPT%20HD6%20Recount.pdf', 'House District 6'], 'l|29': ['https://www.elections.alaska.gov/enr/26GENR/results/ElectionSummaryReportRPT%20HD29%20Recount.pdf', 'House District 29'], 'l|30': ['https://www.elections.alaska.gov/enr/26GENR/results/ElectionSummaryReportRPT%20HD30%20Recount.pdf', 'House District 30'] }],
+for (const [y, tag, file, sum, rcs] of [
+  [2024, 'GENR', 'https://www.elections.alaska.gov/results/24GENR/ENRbyPrecinct.csv', 'https://www.elections.alaska.gov/results/24GENR/ElectionSummaryReport.pdf', [[['l', 'STATE HOUSE', '28'], 'https://www.elections.alaska.gov/results/24GENR/ElectionSummaryReport-Recount-Result.pdf', 'House District 28 and Ballot Measure 2'], [['b', 'BALLOT MEASURE', 'BM#2 - 22AKHE'], 'https://www.elections.alaska.gov/results/24GENR/ElectionSummaryReport-Recount-Result.pdf', 'House District 28 and Ballot Measure 2']]],
+  [2024, 'PRIM', 'https://www.elections.alaska.gov/results/24PRIM/ENRbyPrecinct.csv', 'https://www.elections.alaska.gov/results/24PRIM/ElectionSummaryReport.pdf', []],
+  [2026, 'GENR', 'https://www.elections.alaska.gov/enr/26GENR/results/GA_ENR_Precinct_State_of_Alaska.csv', 'https://www.elections.alaska.gov/enr/26GENR/results/ElectionSummaryReportRPT.pdf', [[['l', 'STATE HOUSE', '6'], 'https://www.elections.alaska.gov/enr/26GENR/results/ElectionSummaryReportRPT%20HD6%20Recount.pdf', 'House District 6'], [['l', 'STATE HOUSE', '29'], 'https://www.elections.alaska.gov/enr/26GENR/results/ElectionSummaryReportRPT%20HD29%20Recount.pdf', 'House District 29'], [['l', 'STATE HOUSE', '30'], 'https://www.elections.alaska.gov/enr/26GENR/results/ElectionSummaryReportRPT%20HD30%20Recount.pdf', 'House District 30']]],
+  [2026, 'PRIM', 'https://www.elections.alaska.gov/enr/26PRIM/results/GA_ENR_Precinct_State_of_Alaska.csv', 'https://www.elections.alaska.gov/enr/26PRIM/results/ElectionSummaryReportRPT.pdf', []],
 ]) {
-  const src = { url: file, label: `Alaska Division of Elections, ${y} General Election official results by precinct (CSV)` };
-  sources[y] = [{ label: src.label, url: file }, { label: `Alaska Division of Elections, ${y} General Election Summary Report (OFFICIAL RESULTS)`, url: sum }];
+  const E = { y, tag, el: `${y} ${tag === 'GENR' ? 'General' : 'Primary'} Election`, primary: tag === 'PRIM' ? 'nonpartisan' : null };
+  const pre = tag === 'GENR' ? `${y}_` : `${y % 100}PRIM_`;
+  const src = { url: file, label: `Alaska Division of Elections, ${E.el} official results by precinct (CSV)` };
+  addSrc(y, src.label, file); addSrc(y, `Alaska Division of Elections, ${E.el} Summary Report (OFFICIAL RESULTS)`, sum);
   const ours = acc();
-  const rows = csv(text(get(st, file, `${y}_${decodeURIComponent(file.split('/').pop())}`))), h = rows[0], I = k => h.indexOf(k);
+  const rows = csv(text(get(st, file, pre + decodeURIComponent(file.split('/').pop())))), h = rows[0], I = k => h.indexOf(k);
   for (const r of rows.slice(1)) {
     if (r.length < h.length - 1) continue;
     const c = classify(r[I('Contest_title')]); if (!c) continue;
     const n = clean(r[I('candidate_name')]);
     ours.add(c, n, party(r[I('Party_Code')]), num(r[I('total_votes')]), isWrite(n));
   }
-  const off = summaryPdf(get(st, sum, `${y}_${decodeURIComponent(sum.split('/').pop())}`));
+  const off = summaryPdf(get(st, sum, pre + decodeURIComponent(sum.split('/').pop())));
   // the precinct CSV carries no write-in rows: write-ins come from the Summary Report's Write-in line
   for (const [k, e] of ours.m) if (off[k]) e.w = off[k].w;
-  compare(y, ours, off, 'Summary Report', { writeins: false, total: true });
+  compare(E, ours, off, 'Summary Report', { writeins: false, total: true });
   const recounts = {};
-  for (const [k, [url, name]] of Object.entries(rcs)) {
-    recounts[k] = { src: { url, label: `Alaska Division of Elections, ${y} ${name} Official Recount Results` }, read() { return summaryRecount(get(st, url, `${y}_${decodeURIComponent(url.split('/').pop())}`)); } };
-    sources[y].push({ label: recounts[k].src.label, url });
-  }
-  emit(y, ours, src, recounts);
+  for (const [[o, office, d], url, name] of rcs) { const k = ck({ o, office, d }); recounts[k] = { kind: 'recount', src: { url, label: `Alaska Division of Elections, ${E.el} ${name} Official Recount Results` }, read() { return summaryRecount(get(st, url, `${y}_${decodeURIComponent(url.split('/').pop())}`), k); } }; }
+  emit(E, ours, src, recounts);
+  EL.push(E);
 }
 
-// ---------- ranked-choice final rounds (2022-2026) ----------
+// ---------- ranked-choice rounds (general elections from 2022, and the 2022 special general) ----------
 // The Division tabulates ranked choices only where no candidate has a majority of first choices ("Alaska law requires
 // tabulation to continue until two candidates remain, unless a candidate achieves a majority in the first round"), and
 // publishes an RCV Detailed Report for each contest it tabulated. Contests without a report were decided in round 1, so
@@ -264,17 +390,22 @@ for (const [y, file, sum, rcs] of [
 // Recounted contests use the recount's RCV report. 2022 reports also come as a tab-separated export, which states the
 // rounds a second time; the final round is checked against it there.
 const RCV = {
-  2022: { base: 'https://elections.alaska.gov/results/22GENR/', pdf: { 'l|11': '11', 'l|15': '15_recount_rcv', 'l|18': '18', 'l|28': '28', 'l|30': '30', 'l|31': '31', 'l|34': '34', 'u|D': 'D', 'u|E': 'E_recount_rcv', 'u|N': 'N' }, txt: ['l|11', 'l|15', 'l|18', 'l|30', 'l|31', 'l|34', 'u|D', 'u|E', 'u|N'] },
-  2024: { base: 'https://www.elections.alaska.gov/results/24GENR/', pdf: { 'l|6': 'RCV-HD6', 'l|28': 'RcvDetailedReport-HD28-Recount', 'l|36': 'RCV-HD36', 'l|38': 'RCV-HD38', 'l|40': 'RCV-HD40', 'u|D': 'RCV-SenD', 'u|F': 'RCV-SenF', 'u|L': 'RCV-SenL' }, txt: [] },
-  2026: { base: 'https://www.elections.alaska.gov/enr/26GENR/results/', pdf: { 'u|M': 'RCV-SenM', 'u|O': 'RCV-SenO', 'u|S': 'RCV-SenS', 'l|23': 'RCV-HD23', 'l|24': 'RCV-HD24', 'l|25': 'RCV-HD25', 'l|28': 'RCV-HD28', 'l|29': 'RCV-HD29%20Recount', 'l|30': 'HD30%20Recount', 'l|33': 'RCV-HD33', 'l|37': 'RCV-HD37', 'l|38': 'RCV-HD38', 'l|39': 'RCV-HD39' }, txt: [] },
+  '2022 General Election': { base: 'https://elections.alaska.gov/results/22GENR/', pre: '2022_rcv_', pdf: { 'f|U.S. SENATE': 'US%20SEN', 'f|U.S. HOUSE': 'US%20REP', 'l|11': '11', 'l|15': '15_recount_rcv', 'l|18': '18', 'l|28': '28', 'l|30': '30', 'l|31': '31', 'l|34': '34', 'u|D': 'D', 'u|E': 'E_recount_rcv', 'u|N': 'N' }, txt: ['f|U.S. SENATE', 'f|U.S. HOUSE', 'l|11', 'l|15', 'l|18', 'l|30', 'l|31', 'l|34', 'u|D', 'u|E', 'u|N'] },
+  '2022 Special General Election for U.S. Representative': { base: 'https://www.elections.alaska.gov/results/22SSPG/', pre: '22SSPG_', pdf: { 'f|U.S. HOUSE': 'RcvDetailedReport' }, txt: ['f|U.S. HOUSE'] },
+  '2024 General Election': { base: 'https://www.elections.alaska.gov/results/24GENR/', pre: '2024_rcv_', pdf: { 'f|U.S. HOUSE': 'RCV-USRep', 'l|6': 'RCV-HD6', 'l|28': 'RcvDetailedReport-HD28-Recount', 'l|36': 'RCV-HD36', 'l|38': 'RCV-HD38', 'l|40': 'RCV-HD40', 'u|D': 'RCV-SenD', 'u|F': 'RCV-SenF', 'u|L': 'RCV-SenL' }, txt: [] },
+  '2026 General Election': { base: 'https://www.elections.alaska.gov/enr/26GENR/results/', pre: '2026_rcv_', pdf: { 'f|U.S. HOUSE': 'RCV-USRep', 'u|M': 'RCV-SenM', 'u|O': 'RCV-SenO', 'u|S': 'RCV-SenS', 'l|23': 'RCV-HD23', 'l|24': 'RCV-HD24', 'l|25': 'RCV-HD25', 'l|28': 'RCV-HD28', 'l|29': 'RCV-HD29%20Recount', 'l|30': 'HD30%20Recount', 'l|33': 'RCV-HD33', 'l|37': 'RCV-HD37', 'l|38': 'RCV-HD38', 'l|39': 'RCV-HD39' }, txt: [] },
 };
-// RCV Detailed Report PDF, -raw text -> { title, rounds: [Map(name -> votes)], continuing: [n],
+// local file names already cached under other names
+const RCV_FILE = { '2022_rcv_US%20SEN': '2022_rcv_US SEN', '2022_rcv_US%20REP': '2022_rcv_US REP', '22SSPG_RcvDetailedReport': '22SSPG_RcvDetailedReport' };
+const short = c => c.o === 'f' || c.o === 'x' ? `${c.o}|${c.office}` : `${c.o}|${c.d}`;
+const TITLE = k => k === 'f|U.S. SENATE' ? /^U\.S\. Senator$/ : k === 'f|U.S. HOUSE' ? /^U\.S\. Representative( \(Special General\))?$/ : new RegExp(`^${k[0] === 'l' ? 'House' : 'Senate'} District ${k.slice(2)}$`);
+// RCV Detailed Report PDF, -raw text -> { title, rounds: [Map(name -> votes)], continuing: [n], prose: [text after each round],
 //   eliminatedBefore: Set(nameKey) of candidates eliminated for fewest votes in a round before the last, elected: [names] }
 function rcvPdf(f) {
   const L = pdfRaw(f).split(/\r?\n/).map(clean).filter(l => l && !/^\d\d\/\d\d\/\d{4} \d/.test(l) && !/^Page: \d/.test(l));
   const out = { title: null, rounds: [], continuing: [], prose: [], eliminatedBefore: new Set(), elected: [] };
   let i = 0;
-  for (; i < L.length; i++) { if (/^(House|Senate) District \w+$/.test(L[i]) && !out.title) out.title = L[i]; if (/^Round \d+$/.test(L[i])) break; }
+  for (; i < L.length; i++) { if (/^((House|Senate) District \w+|U\.S\. (Senator|Representative)( \(Special General\))?)$/.test(L[i]) && !out.title) out.title = L[i]; if (/^Round \d+$/.test(L[i])) break; }
   for (; i < L.length; i++) {
     if (/^Round \d+$/.test(L[i])) {
       if (L[i + 1] !== 'Candidate Votes Percentage') throw new Error(`${f}: no candidate header after ${L[i]}`);
@@ -295,7 +426,7 @@ function rcvPdf(f) {
   for (const n of names) if (out.prose[R - 1].includes(`${n} is elected because`)) out.elected.push(n);
   return out;
 }
-// the 2022 tab-separated RCV export (UTF-16 or UTF-8): rows "<area>\tRound n\t<name>\t<votes>\t..." (first listing per round)
+// the tab-separated RCV export (UTF-16 or UTF-8): rows "<area>\tRound n\t<name>\t<votes>\t..." (first listing per round)
 function rcvTxt(f) {
   const rounds = [], buf = fs.readFileSync(f);
   const s = buf[0] === 0xff && buf[1] === 0xfe ? buf.toString('utf16le').slice(1) : text(f);
@@ -307,54 +438,72 @@ function rcvTxt(f) {
 }
 const NOT_CAND = /^(Blanks|Exhausted|Overvotes|Remainder Points|Write-?ins?)$/i;
 function addRcv(contests) {
-  for (const [y, cfg] of Object.entries(RCV)) {
-    const yc = contests.filter(c => c.y === +y);
-    for (const k of Object.keys(cfg.pdf)) if (!yc.some(c => ck(c) === k)) throw new Error(`${y}: RCV report for ${k} has no contest`);
+  for (const [el, cfg] of Object.entries(RCV)) {
+    const yc = contests.filter(c => c.el === el && ['u', 'l', 'x', 'f'].includes(c.o) && !c.primary);
+    const y = yc[0].y;
+    for (const k of Object.keys(cfg.pdf)) if (!yc.some(c => short(c) === k)) throw new Error(`${el}: RCV report for ${k} has no contest`);
     for (const c of yc) {
-      const k = ck(c), lab = `${y} ${k}`, byKey = new Map(c.c.map(x => [nk(x[0]), x]));
+      const k = short(c), L = `${y} ${el} ${k}`, byKey = new Map(c.c.map(x => [nk(x[0]), x]));
       const name = cfg.pdf[k];
       if (!name) { // decided in round 1
         const all = c.c.reduce((a, x) => a + x[2], 0) + (c.w || 0);
-        checks.push({ what: `${lab} no RCV tabulation: round-1 leader holds a majority of first choices`, ours: c.c[0][2] * 2 > all, official: true });
+        checks.push({ what: `${L} no RCV tabulation: round-1 leader holds a majority of first choices`, ours: c.c[0][2] * 2 > all, official: true });
         c.rcv = c.c.map(x => [x[0], x[2]]);
         continue;
       }
-      const url = cfg.base + name + '.pdf', rep = rcvPdf(get(st, url, `${y}_rcv_${decodeURIComponent(name)}.pdf`));
-      sources[y].push({ label: `Alaska Division of Elections, ${y} General Election RCV Detailed Report, ${rep.title}`, url });
-      const want = k[0] === 'l' ? `House District ${k.slice(2)}` : `Senate District ${k.slice(2)}`;
-      if (rep.title !== want) throw new Error(`${url}: report is for "${rep.title}", expected ${want}`);
+      const url = cfg.base + name + '.pdf', local = (RCV_FILE[cfg.pre + name] || cfg.pre + decodeURIComponent(name)) + '.pdf';
+      const rep = rcvPdf(get(st, url, local));
+      addSrc(y, `Alaska Division of Elections, ${el} RCV Detailed Report, ${rep.title}`, url);
+      if (!TITLE(k).test(rep.title || '')) throw new Error(`${url}: report is for "${rep.title}", expected ${k}`);
       const toOurs = n => byKey.get(nk(n));
       // the report's round 1 is not the first-choice count: under AS 15.15.350(e)(2) a ballot whose first ranking is
-      // skipped counts its next ranking, so round-1 votes are not compared with the canvass; only the candidates are
+      // skipped counts its next ranking, so round-1 votes are not checked against the canvass; where a candidate's
+      // round-1 figure is below the canvass first-choice count both figures are published in a note
       const r1 = rep.rounds[0];
-      for (const [n] of r1) { if (NOT_CAND.test(n)) continue; checks.push({ what: `${lab} RCV report candidate ${n} is a contest candidate`, ours: !!toOurs(n), official: true }); }
-      for (const x of c.c) if (![...r1.keys()].some(n => nk(n) === nk(x[0]))) checks.push({ what: `${lab} RCV round 1 ${x[0]} missing from report`, ours: x[2], official: null });
+      for (const [n] of r1) { if (NOT_CAND.test(n)) continue; checks.push({ what: `${L} RCV report candidate ${n} is a contest candidate`, ours: !!toOurs(n), official: true }); }
+      for (const x of c.c) if (![...r1.keys()].some(n => nk(n) === nk(x[0]))) checks.push({ what: `${L} RCV round 1 ${x[0]} missing from report`, ours: x[2], official: null });
+      const below = c.c.filter(x => { const n = [...r1.keys()].find(n => nk(n) === nk(x[0])); return n && r1.get(n) < x[2]; });
+      if (below.length) notes.push({ y, text: `${el}, ${lab(c)}: the RCV Detailed Report's round 1 is below the certified first-choice count for ${below.map(x => { const n = [...r1.keys()].find(n => nk(n) === nk(x[0])); return `${n} (round 1 ${fmt(r1.get(n))}, first choices ${fmt(x[2])})`; }).join(', ')}. Both documents are the Division's; both figures are published.` });
       // final round: every candidate not eliminated before it
       const last = rep.rounds[rep.rounds.length - 1], before = rep.eliminatedBefore;
-      if (before.size !== rep.rounds.length - 1) throw new Error(`${lab}: ${before.size} eliminations found for ${rep.rounds.length} rounds`);
+      if (before.size !== rep.rounds.length - 1) throw new Error(`${L}: ${before.size} eliminations found for ${rep.rounds.length} rounds`);
       const fin = [...last].filter(([n]) => !NOT_CAND.test(n) && !before.has(nk(n)));
-      for (const [n, v] of last) if (!NOT_CAND.test(n) && before.has(nk(n))) checks.push({ what: `${lab} RCV final round: eliminated ${n} holds no votes`, ours: v, official: 0 });
-      checks.push({ what: `${lab} RCV final round: finalists sum to the report's Continuing Ballots Total`, ours: fin.reduce((a, [, v]) => a + v, 0), official: rep.continuing[rep.continuing.length - 1] });
-      c.rcv = fin.map(([n, v]) => { const x = toOurs(n); if (!x) throw new Error(`${lab}: finalist ${n} not a candidate`); return [x[0], v]; });
+      for (const [n, v] of last) if (!NOT_CAND.test(n) && before.has(nk(n))) checks.push({ what: `${L} RCV final round: eliminated ${n} holds no votes`, ours: v, official: 0 });
+      checks.push({ what: `${L} RCV final round: finalists sum to the report's Continuing Ballots Total`, ours: fin.reduce((a, [, v]) => a + v, 0), official: rep.continuing[rep.continuing.length - 1] });
+      c.rcv = fin.map(([n, v]) => { const x = toOurs(n); if (!x) throw new Error(`${L}: finalist ${n} not a candidate`); return [x[0], v]; });
+      // every round as the report prints it: candidates (our spelling) and the report's other lines
+      c.rounds = rep.rounds.map((r, i) => {
+        const cand = [...r].filter(([n]) => !NOT_CAND.test(n)).map(([n, v]) => [toOurs(n) ? toOurs(n)[0] : n.toUpperCase(), v]);
+        const other = Object.fromEntries([...r].filter(([n]) => NOT_CAND.test(n)));
+        for (const [, v] of cand) if (!(v >= 0)) throw new Error(`${L}: bad round value`);
+        return { c: cand, other, cont: rep.continuing[i] };
+      });
+      checks.push({ what: `${L} RCV rounds: each round's candidates sum to its Continuing Ballots Total`, ours: c.rounds.every(r => r.c.reduce((a, [, v]) => a + v, 0) + (r.other['Write-in'] || r.other['Write-ins'] || 0) === r.cont), official: true });
       const top = [...c.rcv].sort((a, b) => b[1] - a[1])[0];
-      checks.push({ what: `${lab} RCV final-round leader is the candidate the report declares elected`, ours: nk(top[0]), official: rep.elected.length === 1 ? nk(rep.elected[0]) : `elected: ${rep.elected.join(' | ')}` });
+      checks.push({ what: `${L} RCV final-round leader is the candidate the report declares elected`, ours: nk(top[0]), official: rep.elected.length === 1 ? nk(rep.elected[0]) : `elected: ${rep.elected.join(' | ')}` });
       if (cfg.txt.includes(k)) {
-        const tname = name, turl = cfg.base + tname + '.txt', tr = rcvTxt(get(st, turl, `${y}_rcv_${tname}.txt`));
-        sources[y].push({ label: `Alaska Division of Elections, ${y} General Election RCV Detailed Report (text export), ${rep.title}`, url: turl });
-        checks.push({ what: `${lab} RCV rounds in the text export`, ours: rep.rounds.length, official: tr.length });
+        const turl = cfg.base + name + '.txt', tr = rcvTxt(get(st, turl, (RCV_FILE[cfg.pre + name] || cfg.pre + decodeURIComponent(name)) + '.txt'));
+        addSrc(y, `Alaska Division of Elections, ${el} RCV Detailed Report (text export), ${rep.title}`, turl);
+        checks.push({ what: `${L} RCV rounds in the text export`, ours: rep.rounds.length, official: tr.length });
         const tl = tr[tr.length - 1] || new Map();
-        for (const [n, v] of fin) checks.push({ what: `${lab} RCV final round ${n} vs text export`, ours: v, official: tl.has(n) ? tl.get(n) : null });
+        for (const [n, v] of fin) checks.push({ what: `${L} RCV final round ${n} vs text export`, ours: v, official: tl.has(n) ? tl.get(n) : null });
       }
     }
   }
   return contests;
 }
 
-// Left out: 2024 House District 38. Its RCV report's round 1 is below the certified first-choice count for every
-// candidate (e.g. Jimmie 1,295 vs 1,380), which a skipped first ranking cannot produce, and no official document found
-// explains it.
-const LEFT_OUT = ['2024 l|38'];
-const kept = addRcv(b.contests()).filter(c => !LEFT_OUT.includes(`${c.y} ${ck(c)}`));
-const keptChecks = checks.filter(x => !LEFT_OUT.some(p => x.what.startsWith(p + ' ')));
-sources[2024] = sources[2024].filter(s => !/RCV-HD38\.pdf$/.test(s.url));
-write(st, { authority: 'Alaska Division of Elections', sources, contests: kept, checks: keptChecks });
+// ---------- Lieutenant Governor: its own contest. Where governor and lieutenant governor run as a joint ticket the
+// ticket's figures are the lieutenant governor's too, with the running mate's name (the part after "/"). ----------
+function addLtGov(contests) {
+  const out = [];
+  for (const c of contests) {
+    if (c.o !== 'x' || c.office !== 'GOVERNOR' || !c.c.some(x => x[0].includes('/'))) continue;
+    const mate = n => n.includes('/') ? n.split('/').slice(1).join('/').trim() : n;
+    out.push({ ...c, office: 'LIEUTENANT GOVERNOR', c: c.c.map(x => [mate(x[0]), x[1], x[2]]), rcv: c.rcv ? c.rcv.map(x => [mate(x[0]), x[1]]) : undefined, rounds: c.rounds ? c.rounds.map(r => ({ ...r, c: r.c.map(x => [mate(x[0]), x[1]]) })) : undefined });
+  }
+  return contests.concat(out);
+}
+
+const all = addLtGov(addRcv(b.contests()));
+write(st, { authority: 'Alaska Division of Elections', sources, contests: all, checks, notes });

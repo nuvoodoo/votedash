@@ -85,6 +85,10 @@ function office(o) {
     const p = link.get(c.filerId);
     const who = p ? p.id : c.name; // lib attaches checks by id, or by name for unlinked filers
     const cyc = `${c.year} ${[...c.types].join('/')}`;
+    // the public list occasionally carries a superseded version of a report next to its amendment (each report's
+    // `versions` lists the whole amendment chain, newest first): keep only the newest listed version
+    const vpos = (d, id) => (d.versions || []).findIndex(v => v.id === id);
+    const superseded = new Set(reps.filter((id, i) => det.some((o, j) => j !== i && vpos(o, id) > vpos(o, reps[j]) && vpos(o, reps[j]) >= 0)));
     const rows = det.map((d, i) => {
       const o = d.overview || {}; const [a, b] = String(d.filingPeriod || '').split('-').map(s => iso(s));
       const inc = (o.income || []).find(x => x.type === 'Total'), exp = (o.expenditures || []).find(x => x.type === 'Total');
@@ -97,7 +101,11 @@ function office(o) {
         start: fund && fund.startingBalance, end: fund && fund.endingBalance,
         items: (d.contributions || {}).details || [], paid: (d.expenditures || {}).details || [],
       };
-    }).sort((x, y) => (x.from || '') < (y.from || '') ? -1 : 1);
+    }).filter(x => !superseded.has(x.id))
+      // balance chain order: the Initial Report opens the campaign account; then by the date each ending balance is
+      // stated as of (period end), and for equal period ends the shorter period first. (Ordering by period start put a
+      // quarterly report ahead of the one-day Initial Report filed inside that quarter.)
+      .sort((x, y) => (/^Initial Report/i.test(y.name) - /^Initial Report/i.test(x.name)) || (x.to || '').localeCompare(y.to || '') || (y.from || '').localeCompare(x.from || ''));
     for (const [i, x] of rows.entries()) {
       const tag = `[campaign ${c.campaignId}] ${c.officeName} ${cyc} ${x.name}`;
       if (x.start == null || x.inc == null) { notes.push(`${c.name} ${tag}: report summary not published`); continue; }
@@ -135,5 +143,6 @@ function office(o) {
   // write() attaches failing checks by id/name, shared by one person's campaigns in different elections (and by namesakes):
   // keep on each filer only the checks tagged with its own campaign
   for (const f of out.filers) if (f.issues) { f.issues = f.issues.filter(i => i.what.startsWith(`[campaign ${f.campaign_id}] `)); if (!f.issues.length) delete f.issues; }
-  fs.writeFileSync(path.join(__dirname, '..', 'data', ST + '.json'), JSON.stringify(out));
+  fs.writeFileSync(path.join(L.DATA || path.join(__dirname, '..', 'data'), ST + '.json.gz'), require('zlib').gzipSync(JSON.stringify(out), { level: 9 }));
+  console.log('filers with published discrepancies:', out.filers.filter(f => f.issues).length);
 })();

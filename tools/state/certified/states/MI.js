@@ -60,4 +60,44 @@ for (const [y, id] of Object.entries(IDS)) {
   sources[y] = [src];
 }
 
-write(st, { authority: 'Michigan Department of State, Bureau of Elections', sources, contests: b.contests(), checks });
+const notes = [];
+// The 2022 file prints State Proposals 22-2 and 22-3 as "(RECOUNT)" with the Recount(*) flag set; the Bureau's "Official
+// Recount Results" scans give the recount's net change in the recounted precincts.
+notes.push({ y: 2022, text: 'Read from the scanned Official Recount Results for Proposal 2022-2 (Kalamazoo, Macomb, Muskegon, Oakland): recounted precincts Yes 37,527 in the canvass, 37,541 on recount (+14); No 22,234 in the canvass, 22,254 on recount (+20). The results file marks this proposal "(RECOUNT)".' });
+notes.push({ y: 2022, text: 'Read from the scanned Official Recount Results for Proposal 2022-3 (37 counties): recounted precincts Yes 418,657 in the canvass, 418,773 on recount (+116); No 207,539 in the canvass, 207,547 on recount (+8). The results file marks this proposal "(RECOUNT)".' });
+sources[2022].push({ url: 'https://www.michigan.gov/sos/-/media/Project/Websites/sos/Election-Results-and-Statistics/Recount-results/Official-22-2-recount-results.pdf', label: 'Michigan Bureau of Elections, Official Recount Results, Proposal 2022-2 (scan)' });
+sources[2022].push({ url: 'https://www.michigan.gov/sos/-/media/Project/Websites/sos/Election-Results-and-Statistics/Recount-results/Official-22-3-recount-results.pdf', label: 'Michigan Bureau of Elections, Official Recount Results, Proposal 2022-3 (scan)' });
+
+// 2022 special elections for four State House seats (partial terms ending Jan 1, 2023): the March 1 special primary and
+// the May 3 special general, read from the Bureau's scanned official results (county canvass reports and statements of
+// votes), transcribed in RAW/MI/transcribed/2022_special_elections.csv with page numbers. Each district lies in one county.
+// The May 3 county reports also carry that county's local proposals (school and city), which ship as printed (the county's
+// own figures; districts that cross a county line show that county's portion).
+{
+  const DOCS = {
+    'SpecPrimOfficialResults.pdf': { url: 'https://www.michigan.gov/sos/-/media/Project/Websites/sos/Election-Results-and-Statistics/Election-Results/SpecPrimOfficialResults.pdf', label: 'Michigan Bureau of Elections, March 1, 2022 Special Primary official results (scan)' },
+    '2022SpecGenOfficial.pdf': { url: 'https://www.michigan.gov/sos/-/media/Project/Websites/sos/Election-Results-and-Statistics/Election-Results/2022SpecGenOfficial.pdf', label: 'Michigan Bureau of Elections, May 3, 2022 Special General official results (scan)' },
+  };
+  const rows = require('../lib').csv(text(local(st, 'transcribed/2022_special_elections.csv'))).filter(r => r.length > 5);
+  const H = Object.fromEntries(rows[0].map((k, i) => [k, i])), R = rows.slice(1).map(r => Object.fromEntries(Object.entries(H).map(([k, i]) => [k, (r[i] || '').trim()])));
+  const sums = new Map();
+  for (const r of R) {
+    const src = DOCS[r.doc];
+    const [yy, mm, dd] = r.date.split('-');
+    const el = `${+mm}/${+dd}/${yy} ${r.election}`;
+    const prop = !r.district;
+    const c = prop ? { o: 'b', office: 'LOCAL PROPOSAL', d: r.office, jur: r.county + ' COUNTY' } : { o: 'l', office: 'REPRESENTATIVE IN STATE LEGISLATURE', d: r.district };
+    b.add({ y: 2022, el, o: c.o, office: c.office, d: c.d, jur: c.jur, sp: !prop, primary: r.primary || null, name: r.candidate, party: r.party, votes: +r.votes, writein: r.writein === 'W', src });
+    const k = [r.doc, r.page, el, r.office, r.primary].join('|');
+    const s = sums.get(k) || { v: 0, t: r.printed_total, r }; s.v += +r.votes; sums.set(k, s);
+    if (!sources[2022].includes(src)) sources[2022].push(src);
+  }
+  for (const s of sums.values()) if (s.t) checks.push({ what: `2022 ${s.r.election} ${s.r.date} ${s.r.county} ${s.r.office}${s.r.primary ? ' (' + s.r.primary + ')' : ''}: sum of rows vs printed Total Votes (${s.r.doc} p.${s.r.page})`, ours: s.v, official: +s.t });
+  // the 36th District primary statement prints one total for both parties' candidates
+  checks.push({ what: '2022 Special Primary 2022-03-01 MACOMB 36th District: sum of both parties\' rows vs printed TOTAL (SpecPrimOfficialResults.pdf p.2)', ours: R.filter(r => r.doc === 'SpecPrimOfficialResults.pdf' && r.district === '36').reduce((a, r) => a + +r.votes, 0), official: 12491 });
+  notes.push({ y: 2022, text: 'Read from the scanned March 1, 2022 Special Primary and May 3, 2022 Special General official results (county canvass reports and statements of votes).' });
+  notes.push({ y: 2022, text: 'May 3, 2022, 74th District (Kent County report p.27): Write-in 1,117 including qualified write-in Mike Milanowski\'s 1,062; Total Votes 14,102. Milanowski ships as a candidate; the other 55 write-ins are not itemized on the report.' });
+  notes.push({ y: 2022, text: 'March 1, 2022, 74th District (Kent County report p.4): the printed Total Votes (DEM 3,756; REP 7,310) leave out the 6 write-in votes printed in each party\'s contest.' });
+}
+
+write(st, { authority: 'Michigan Department of State, Bureau of Elections', sources, contests: b.contests(), checks, notes });

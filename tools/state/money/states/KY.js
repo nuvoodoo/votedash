@@ -250,6 +250,6 @@ const out = write(ST, {
 // write() keys issues by id || name, which is shared by one person's accounts in different elections (and by namesakes):
 // keep on each filer only the issues tagged with its own KREF account
 for (const f of out.filers) if (f.issues) { f.issues = f.issues.filter(i => i.what.startsWith(`[KREF account ${f.acct},`)); if (!f.issues.length) delete f.issues; }
-fs.writeFileSync(path.join(DATA, ST + '.json'), JSON.stringify(out));
+fs.writeFileSync(path.join(DATA, ST + '.json.gz'), require('zlib').gzipSync(JSON.stringify(out), { level: 9 }));
 console.log('linked', filers.filter(f => f.id).length, 'of', filers.length, '; contributor rows', filers.reduce((s, f) => s + f.contributors.length, 0), '; payee rows', filers.reduce((s, f) => s + f.payees.length, 0));
 console.log(out.notes.join('\n'));

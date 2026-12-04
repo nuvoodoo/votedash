@@ -59,12 +59,13 @@ function page(rel, name, ok) {
 }
 
 // ---- every candidate committee: Committee Search by registration date, exported as CSV
-function searchCsv(b, e, { office = '-32768', district = '', cname = '' } = {}) {
-  const name = `search/reg-${b.replace(/\//g, '-')}_${e.replace(/\//g, '-')}${office !== '-32768' ? '-o' + office : ''}${district ? '-d' + district : ''}${cname ? '-n' + cname : ''}.csv`;
+function searchCsv(b, e, { office = '-32768', district = '', cname = '', begins = false } = {}) {
+  const fn = cname.replace(/[^A-Z0-9]/g, c => '_' + c.charCodeAt(0).toString(16));
+  const name = `search/reg-${b.replace(/\//g, '-')}_${e.replace(/\//g, '-')}${office !== '-32768' ? '-o' + office : ''}${district ? '-d' + district : ''}${cname ? (begins ? '-b' : '-n') + fn : ''}.csv`;
   const f = path.join(DIR, name);
   if (fs.existsSync(f) && fs.statSync(f).size) return fs.readFileSync(f, 'utf8');
   fs.mkdirSync(path.dirname(f), { recursive: true });
-  const url = `${SITE}SearchPages/CommitteeSearch.aspx?results=true&CommitteeName=${encodeURIComponent(cname)}&NameSearchType=1&CommitteeType=1&FileNumber=&Purpose=&PurposeType=1&ContributionFromAmount=-32768&ContributionToAmount=-32768&ExpenditureFromAmount=-32768&ExpenditureToAmount=-32768&SearchLifetimeTotals=0&CommitteePartySelectedValue=-32768&CommitteeOfficeSelectedValue=${office}&CommitteeDistrictNumber=${district}&RegDateBegin=${encodeURIComponent(b)}&RegDateEnd=${encodeURIComponent(e)}&Exploratory=`;
+  const url = `${SITE}SearchPages/CommitteeSearch.aspx?results=true&CommitteeName=${encodeURIComponent(cname)}&NameSearchType=${begins ? 0 : 1}&CommitteeType=1&FileNumber=&Purpose=&PurposeType=1&ContributionFromAmount=-32768&ContributionToAmount=-32768&ExpenditureFromAmount=-32768&ExpenditureToAmount=-32768&SearchLifetimeTotals=0&CommitteePartySelectedValue=-32768&CommitteeOfficeSelectedValue=${office}&CommitteeDistrictNumber=${district}&RegDateBegin=${encodeURIComponent(b)}&RegDateEnd=${encodeURIComponent(e)}&Exploratory=`;
   const jar = path.join(DIR, 'search/jar.txt'), res = path.join(DIR, 'search/results.html'), body = path.join(DIR, 'search/body.txt');
   if (fs.existsSync(jar)) fs.unlinkSync(jar); // a fresh session per search (the site keeps the previous search's results in the session)
   if (!curl(['-c', jar, '-b', jar, url], res, h => /matching record|too many|No committees|no records|CommitteeDetail\.aspx%3fOrgID%3d\d+/i.test(h))) throw new Error('committee search failed ' + b);
@@ -94,7 +95,14 @@ function committees() {
     // not used): search that day by office, then district, then the name's leading characters; and separately by the
     // name's leading characters alone (committees with no office or district)
     const OFFICES = ['3', '10', '9', '7', '6', '8', '4', '5', '2', '1', '11', '12', '13'], CH = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'];
-    const byName = flt => { for (const ch of CH) { const nm = (flt.cname || '') + ch; const x = searchCsv(s(b), s(e), { ...flt, cname: nm }); if (x != null) take(x); else if (nm.length < 3) byName({ ...flt, cname: nm }); else throw new Error('too many committees on ' + s(b) + ' ' + JSON.stringify(flt)); } };
+    // names that BEGIN with each prefix (an exact partition of the day's committees by their leading characters; the
+    // children of a prefix are prefix + one character, and prefix + space + one character since the site trims a
+    // trailing space)
+    const PUN = [...".-'&,()/#"]; // punctuation as it appears in committee names
+    const byName = flt => {
+      const p = flt.cname || '', kids = [...CH, ...PUN].map(c => p + c).concat(p ? CH.map(c => p + ' ' + c) : []);
+      for (const nm of kids) { const x = searchCsv(s(b), s(e), { ...flt, cname: nm, begins: true }); if (x != null) take(x); else if (nm.length < 60) byName({ ...flt, cname: nm }); else throw new Error('too many committees on ' + s(b) + ' ' + JSON.stringify(flt)); }
+    };
     for (const o of OFFICES) {
       const x = searchCsv(s(b), s(e), { office: o }); if (x != null) { take(x); continue; }
       const n = o === '1' ? 100 : o === '2' ? 50 : 0;
@@ -238,17 +246,17 @@ function main() {
       let to = isCur && d.end ? d.end : `${y}-12-31`;
       if (!isCur && d.disband && d.disband < to && d.disband >= from) to = d.disband;
       // checks
-      checks.push({ who, what: `${tag}: beginning balance + contributions - expenditures = stated ending balance (Financial Summary)`, ours: usd(c.beg + c.con - c.exp), official: usd(c.end) });
+      checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: beginning balance + contributions - expenditures = stated ending balance (Financial Summary)`, ours: usd(c.beg + c.con - c.exp), official: usd(c.end) });
       const prev = sorted[sorted.indexOf(c) - 1];
-      if (prev) checks.push({ who, what: `${tag}: beginning balance = ending balance of the ${prev.cycle} reporting cycle (Financial Summary)`, ours: usd(c.beg), official: usd(prev.end) });
+      if (prev) checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: beginning balance = ending balance of the ${prev.cycle} reporting cycle (Financial Summary)`, ours: usd(c.beg), official: usd(prev.end) });
       if (isCur) for (const [f, l] of [['beg', 'beginning balance'], ['con', 'total contributions'], ['exp', 'total expenditures'], ['end', 'ending balance']])
-        checks.push({ who, what: `${tag}: committee page ${l} (through ${d.asOf}) = Financial Summary page ${l}`, ours: usd(d.cur[f]), official: usd(c[f]) });
+        checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: committee page ${l} (through ${d.asOf}) = Financial Summary page ${l}`, ours: usd(d.cur[f]), official: usd(c[f]) });
       const inC = C.filter(r => r.ContributionDate.slice(0, 10) >= from && r.ContributionDate.slice(0, 10) <= to);
       const inE = E.filter(r => r.Expenditure_Date.slice(0, 10) >= from && r.Expenditure_Date.slice(0, 10) <= to);
       const counted = inC.filter(r => CONTRIB.has(r.Type)), other = inC.filter(r => !CONTRIB.has(r.Type));
       const otherTypes = [...new Set(other.map(r => r.Type))];
-      checks.push({ who, what: `${tag}: contributions in the bulk download dated ${from}..${to} (${[...CONTRIB].join(', ')}) = stated total contributions${otherTypes.length ? `; not counted: ${otherTypes.join(', ')}` : ''}`, ours: usd(counted.reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.con) });
-      checks.push({ who, what: `${tag}: expenditures in the bulk download dated ${from}..${to} (all but Loan Payment) = stated total expenditures`, ours: usd(inE.filter(SPENT).reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.exp) });
+      checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: contributions in the bulk download dated ${from}..${to} (${[...CONTRIB].join(', ')}) = stated total contributions${otherTypes.length ? `; not counted: ${otherTypes.join(', ')}` : ''}`, ours: usd(counted.reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.con) });
+      checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: expenditures in the bulk download dated ${from}..${to} (all but Loan Payment) = stated total expenditures`, ours: usd(inE.filter(SPENT).reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.exp) });
       // every contributor (receipts of the counted types), summed by name + city/state as filed
       const cmap = new Map();
       for (const r of counted) {

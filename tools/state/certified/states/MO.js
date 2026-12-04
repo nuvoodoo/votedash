@@ -112,8 +112,9 @@ function emit(doc, c, src) {
       const yes = it[i], no = it[i + 1] && it[i + 1].t === 'rno' ? it[i + 1] : null, tot = it[i + 2] && it[i + 2].t === 'total' ? it[i + 2] : null;
       const d = (k.d ? k.d + ': ' : '') + yes.name;
       add({ ...base, d, name: 'YES', votes: yes.votes });
-      if (no) add({ ...base, d, name: 'NO', votes: no.votes });
-      checks.push({ what: `${where} ${yes.name}: Yes + No vs Total Votes`, ours: yes.votes + (no ? no.votes : 0), official: tot ? tot.votes : 'missing' });
+      if (no && no.votes != null) add({ ...base, d, name: 'NO', votes: no.votes });
+      else if (no) notes.push({ y, text: `${c.office}, ${yes.name}: the ${src.label} prints "No Votes" with a percentage only and no vote figure (and no Total Votes line); YES is published as printed.` });
+      checks.push({ what: `${where} ${yes.name}: Yes + No vs Total Votes`, ours: yes.votes + (no && no.votes != null ? no.votes : 0), official: tot ? tot.votes : 'missing' });
     }
     return;
   }
@@ -168,12 +169,18 @@ const b = builder(st), checks = [], sources = {}, notes = [];
 // Recount certifications (scanned, no text layer): read from the images and transcribed, with page numbers, into
 // RAW/MO/transcribed/recounts.csv. The recount figures replace the canvass figures for the candidates they certify;
 // write-ins, which the certifications do not list, stay as canvassed. Both figures are kept in a note.
-const RECOUNT_DOCS = { 2020: 'StateRepresentative21RecountCertification.pdf', 2022: '2022HD17RecountCertification.pdf' };
-const recount = new Map(csv(text(local(st, 'transcribed/recounts.csv'))).slice(1).filter(r => r.length > 6)
-  .map(r => [`${r[0]}|${r[4]}|${r[5].toUpperCase()}`, { votes: Number(r[6]), doc: r[1], page: r[2] }]));
+// The 2018 certifications (HD 14 general, HD 102 Republican and Democratic primaries) are linked from the index's
+// "Recount - State Representative, District 14 / 102" pages (default.aspx?PageID=9536 / 9479). Column `election` =
+// general | primary, as each certification is headed.
+const RECOUNT_DOCS = { 2018: ['RecountCertification-HD14.pdf', 'RecountCertifications-HD102.pdf'], 2020: ['StateRepresentative21RecountCertification.pdf'], 2022: ['2022HD17RecountCertification.pdf'] };
+for (const y in RECOUNT_DOCS) for (const f of RECOUNT_DOCS[y]) get(st, B + f);
+const recount = new Map(csv(text(local(st, 'transcribed/recounts.csv'))).slice(1).filter(r => r.length > 7)
+  .map(r => [`${r[0]}|${r[7]}|${r[4]}|${r[5].toUpperCase()}`, { votes: Number(r[6]), doc: r[1], page: r[2] }]));
 const canvassed = new Map();
 const add = a => {
-  const rc = a.o === 'l' && !a.writein && recount.get(`${a.y}|${a.d}|${String(a.name).replace(/\s+/g, ' ').trim().toUpperCase()}`);
+  const kind = /^Primary Election/.test(a.el || '') ? 'primary' : /^General Election/.test(a.el || '') ? 'general' : '';
+  const rc = a.o === 'l' && !a.writein && recount.get(`${a.y}|${kind}|${a.d}|${String(a.name).replace(/\s+/g, ' ').trim().toUpperCase()}`);
+  if (rc) rc.used = true;
   if (rc) {
     canvassed.set(`${a.y}|${a.d}|${a.name}`, a.votes);
     notes.push({ y: a.y, text: `State Representative District ${a.d}: ${a.name} ${rc.votes.toLocaleString('en-US')} per the recount certification (${rc.doc}, p. ${rc.page}), which supersedes the canvass figure of ${a.votes.toLocaleString('en-US')} in ${a.src.label}. Read from the scanned ${rc.doc}.` });
@@ -181,7 +188,7 @@ const add = a => {
   }
   b.add(a);
 };
-for (const [y, doc] of Object.entries(RECOUNT_DOCS)) (sources[y] = sources[y] || []).push({ url: B + doc, label: `Missouri SoS ${y} recount certification, ${doc} (scanned; figures transcribed from the image)` });
+for (const [y, docs] of Object.entries(RECOUNT_DOCS)) for (const doc of docs) (sources[y] = sources[y] || []).push({ url: B + doc, label: `Missouri SoS ${y} recount certification, ${doc} (scanned; figures transcribed from the image)` });
 
 // election names as the SoS results index (https://www.sos.mo.gov/elections/results) lists them
 const GEN_EL = { 2016: 'General Election - November 8, 2016', 2018: 'General Election - November 6, 2018', 2020: 'General Election - November 3, 2020', 2022: 'General Election - November 8, 2022', 2024: 'General Election - November 5, 2024' };
@@ -295,12 +302,20 @@ const OTHER = [
   { y: 2016, el: 'Presidential Preference Primary - March 15, 2016', f: 'PresidentialPreferencePrimary2016.pdf', primary: true },
   { y: 2016, el: 'Primary Election - August 2, 2016', f: 'PrimaryElectionAugust2_2016.pdf', primary: true },
   { y: 2016, el: 'Special Election - September 16, 2016 State Representative, District 78 (Democratic Party Primary)', f: 'SpecialElectionSeptember16_2016StateRepresentative-District78.pdf', primary: true, sp: true },
+  { y: 2016, el: 'Special Election - November 8, 2016 Circuit Judge, Circuit 23', f: 'SpecialElectionNovember8_2016CurcuitJudge-Circuit23.pdf', sp: true },
+  { y: 2016, el: 'Special Election - November 8, 2016 Circuit Judge, Circuit 28', f: 'SpecialElectionNovember8_2016CurcuitJudge-Circuit28.pdf', sp: true },
   { y: 2017, el: 'Special Elections - August 8, 2017 State Senator, District 28', f: 'SpecialElectionAugust8_2017StateSenator-District28.pdf', sp: true },
+  { y: 2017, el: 'Special Elections - August 8, 2017 State Representative, District 50', f: '2017SpecialElectionStateRep50.pdf', sp: true },
   { y: 2017, el: 'Special Elections - November 7, 2017 State Senator, District 8', f: 'SpecialElectionNovember7_2017StateSenator-District8.pdf', sp: true },
+  { y: 2017, el: 'Special Elections - November 7, 2017 State Representative, District 23', f: 'SpecialElectionNovember7_2017StateRepresentative-District23.pdf', sp: true },
+  { y: 2017, el: 'Special Elections - November 7, 2017 State Representative, District 151', f: 'SpecialElectionNovember7_2017StateRepresentative-District151.pdf', sp: true },
   { y: 2018, el: 'Special Elections - February 6, 2018 State Representative, District 39', f: 'SpecialElectionFebruary6_2018StateRepresentative-District39.pdf', sp: true },
+  { y: 2018, el: 'Special Elections - February 6, 2018 State Representative, District 97', f: 'SpecialElectionFebruary6_2018StateRepresentative-District97.pdf', sp: true },
+  { y: 2018, el: 'Special Elections - February 6, 2018 State Representative, District 129', f: 'SpecialElectionFebruary6_2018StateRepresentative-District129.pdf', sp: true },
+  { y: 2018, el: 'Special Elections - February 6, 2018 State Representative, District 144', f: 'SpecialElectionFebruary6_2018StateRepresentative-District144.pdf', sp: true },
   { y: 2018, el: 'Special Election - June 5, 2018 State Senator, District 17', f: 'SpecialElectionJune5_2018StateSenator-District17.pdf', sp: true },
   { y: 2018, el: 'Primary Election - August 7, 2018', f: '2018PrimaryElection.pdf', primary: true },
-  { y: 2019, el: 'Special Elections - November 5, 2019 State Representative, District 22', f: 'November5_2019SpecialElection-LegislativeDistrict22.pdf', sp: true },
+  ...[22, 36, 74, 78, 99, 158].map(d => ({ y: 2019, el: `Special Elections - November 5, 2019 State Representative, District ${d}`, f: `November5_2019SpecialElection-LegislativeDistrict${d}.pdf`, sp: true })),
   { y: 2020, el: 'Presidential Preference Primary - March 10, 2020', f: '2020_Presidential_Preference_Primary_All_Results.pdf', primary: true, scan: 'transcribed/ppp2020.csv' },
   { y: 2020, el: 'Primary Election - August 4, 2020', f: 'All_Results_2020_Primary_8_4_2020.pdf', primary: true },
   { y: 2021, el: 'Special Election - April 6, 2021 State Representative, District 45', f: '2021SpecialElectionStateRep45.pdf', sp: true },
@@ -326,4 +341,5 @@ for (const doc of OTHER) {
   for (const c of gtParse(get(st, url))) emit(doc, c, src);
 }
 
+for (const [k, r] of recount) if (!r.used) throw new Error('recount row matched no candidate: ' + k);
 write(st, { authority: 'Missouri Secretary of State, Elections Division (returns certified by the Board of State Canvassers)', sources, contests: b.contests(), checks, notes });

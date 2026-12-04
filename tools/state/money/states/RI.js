@@ -259,5 +259,5 @@ async function exportCsv(kind, from, to) {
   // write() attaches failing checks by id/name, shared across one organization's cycles (and by namesakes): keep each
   // record's own
   for (const f of out.filers) { if (f.issues) { f.issues = f.issues.filter(i => i.what.startsWith(`[key ${f.key} cycle ${f.cycle.slice(0, 4)}]`)); if (!f.issues.length) delete f.issues; } }
-  fs.writeFileSync(path.join(__dirname, '..', 'data', ST + '.json'), JSON.stringify(out));
+  fs.writeFileSync(path.join(__dirname, '..', 'data', ST + '.json.gz'), require('zlib').gzipSync(JSON.stringify(out), { level: 9 }));
 })();
