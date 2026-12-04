@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // Washington: Secretary of State results exports (results.vote.wa.gov, 2016-2024; results.votewa.gov All Results, 2026).
 // Contests are built by summing the county rows (AllCounties.csv / 'Precinct Results' sheet, which is per county) and checked
 // candidate by candidate against the statewide/district totals the same authority publishes (Legislative.csv +
@@ -26,8 +26,6 @@ function race(r) {
   if (EXEC.test(e)) return { o: 'x', office: OFFICE[e] || e, d: null };
   return null;
 }
-// 2022 Secretary of State was a special election for the unexpired term (the only statewide executive race that year)
-const special = (y, r) => +y === 2022 && r.office === 'SECRETARY OF STATE';
 const key = r => [r.o, r.office, r.d].join('|');
 // 2022 LD 10 State Representative Pos. 1 went to a mandatory machine recount; the SoS "Amended Canvass of the Returns"
 // (Dec 16, 2022) supersedes the canvass totals in these exports, but it exists only as a scanned image (no text layer), so the
@@ -65,7 +63,7 @@ for (const [y, d] of Object.entries(YEARS)) {
     if (!offc) throw new Error(`${y} county race not in statewide export: ${o.Race}`);
     const wi = isWrite(o.Candidate), name = o.Candidate.trim();
     const p = wi ? '' : (offc.cand.get(name) || {}).p ?? partyOf(o.Party);
-    b.add({ y: +y, o: r.o, office: r.office, d: r.d, sp: special(y, r), name, party: p, votes: o.Votes, writein: wi, src: srcC });
+    b.add({ y: +y, o: r.o, office: r.office, d: r.d, name, party: p, votes: o.Votes, writein: wi, src: srcC });
     if (!ours.has(k)) ours.set(k, { cand: new Map(), w: 0 });
     const t = ours.get(k); if (wi) t.w += num(o.Votes); else t.cand.set(name, (t.cand.get(name) || 0) + num(o.Votes));
   }

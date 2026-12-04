@@ -65,7 +65,8 @@ const nameKey = n => slugify(String(n).replace(/\b(jr|sr|ii|iii|iv)\b\.?/gi, '')
 const rows = fs.existsSync(STATIC) ? fs.readdirSync(STATIC).filter(f => /^executives-.*\.json$/.test(f)).flatMap(f => JSON.parse(fs.readFileSync(path.join(STATIC, f), 'utf8'))) : [];
 const loose = (a, b) => { const x = nameKey(a).split('-'), y = nameKey(b).split('-'); return x[x.length - 1] === y[y.length - 1] && x[0][0] === y[0][0]; };
 for (const r of rows) {
-  // only holders confirmed on an official source; 2026 winners only when the result was confirmed
+  // the winner of an office that has no single holder to attach to (a new office, or one of several seats)
+  if (r.incoming && r.state) { const s = (states[r.state.toUpperCase()] ||= { vacancies: [] }); (s.incoming ||= []).push({ office: r.office, name: r.incoming.name, party: r.incoming.party || null, takes: r.incoming.takes_office || null }); continue; }
   if (!r.name || !r.state || r.verified !== true) continue;
   // "Keith Regan (acting)": the person is Keith Regan, the office is held in an acting capacity
   if (/\s*\(acting\)$/i.test(r.name)) { r.name = r.name.replace(/\s*\(acting\)$/i, ''); r.office += ' (acting)'; }
@@ -94,8 +95,6 @@ for (const r of rows) {
   const role = OS_ROLE(r.office); if (!role) continue;
   for (let i = people.length - 1; i >= 0; i--) { const q = people[i]; if (q.state === r.state.toUpperCase() && q.kind === 'exec' && q.role === role && !q.curated) people.splice(i, 1); }
 }
-// executives are shown only when the office was verified against a source quote; an Open States-only listing is dropped
-for (let i = people.length - 1; i >= 0; i--) if (people[i].kind === 'exec' && !people[i].curated) people.splice(i, 1);
 // title every term of a curated office the way the state does
 for (const p of people) if (p.office) for (const t of p.terms) if (t.type === p.role) t.office = p.office;
 

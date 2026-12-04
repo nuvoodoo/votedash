@@ -144,7 +144,7 @@ for (const [y0, [p, label]] of Object.entries(BOOKS)) {
       checks.push({ what: `${what} ${c.name}: sum of ${r.rows} counties vs stated Total`, ours: c.sum, official: c.total });
       const writein = /write-?in|scatter/i.test(c.name);
       b.add({ y, o: bl.sec === 'x' ? 'x' : 'j', office: bl.sec === 'x' ? bl.office : 'MEMBER OF THE LEGISLATURE', d: bl.sec === 'x' ? null : bl.d, sp: !!bl.sp,
-        name: bl.sec === 'x' && bl.office === 'GOVERNOR' ? c.name.replace(/\s*&.*$/, '') : c.name, party: bl.sec === 'x' ? c.party : 'Nonpartisan', votes: c.total, writein, src });
+        name: (bl.sec === 'x' && bl.office === 'GOVERNOR' ? c.name.replace(/\s*&.*$/, '') : c.name).replace(/(\w)- (?=\w)/g, '$1-'), party: bl.sec === 'x' ? c.party : 'Nonpartisan', votes: c.total, writein, src });
     }
     nb++;
   }

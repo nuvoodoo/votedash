@@ -47,6 +47,7 @@ function build() {
       const vac = ((meta[st] || {}).vacancies || []).filter(v => v.chamber === role);
       g.chambers[role] = { role, name: chamberName(st, role), members: list, vacancies: vac, seats: list.length + vac.length };
     }
+    g.incoming = (meta[st] || {}).incoming || [];
     g.committees = Object.values(committees).filter(c => c.state === st && !c.sub).sort((a, b) => a.name.localeCompare(b.name));
     g.byDistrict = {};
     for (const p of g.leg) ((g.byDistrict[p.role === 'lower' ? 'l' : 'u'] ||= {})[p.district] ||= []).push(p);

@@ -24,8 +24,8 @@ const clean = s => String(s || '').replace(/\s+/g, ' ').trim();
 
 function classify(y, name) {
   const n = clean(name);
-  if (EXEC.test(n)) return { o: 'x', office: n.toUpperCase(), d: null, sp: y === 2024 && /^State Treasurer$/i.test(n) }; // AR constitutional officers are elected in midterm years; a 2024 Treasurer contest fills a vacancy
-  const sp = /special election|unexpired/i.test(n);
+  const sp = /special election|unexpired/i.test(n); // only the official contest name's own wording marks a special
+  if (EXEC.test(n)) return { o: 'x', office: n.toUpperCase(), d: null, sp };
   // "State Senate District 08", "State Senate, District 32", "STATE REPRESENTATIVE - DISTRICT 6 (UNION)", "STATE REPRESENTATIVE DIST 85"
   let m = n.match(/^(?:Special Election for )?State Senate\W+(?:District|Dist\.?)\s*(\d+)\b/i); if (m) return { o: 'u', office: 'STATE SENATE', d: String(+m[1]), sp };
   m = n.match(/^(?:Special Election for )?State Representative\W+(?:District|Dist\.?)\s*(\d+)\b/i); if (m) return { o: 'l', office: 'STATE REPRESENTATIVE', d: String(+m[1]), sp };

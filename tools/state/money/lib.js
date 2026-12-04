@@ -20,16 +20,17 @@ const local = (st, name) => { const f = path.join(RAW, st, name); if (!fs.exists
 //   top: [[contributor, amount], ...],                                // largest contributors in the period, summed from itemized records
 //   kinds: { individual, committee, party, self, other },             // optional: itemized receipts by the agency's own contributor type
 //   src: { url, label } }
-// checks: [{ who, what, ours, official }] — a filer ships only when it has at least one check and every one matches.
-function write(st, { authority, cycle, sources, filers, checks }) {
-  const byWho = new Map();
-  for (const c of checks) { const k = c.who; const e = byWho.get(k) || { n: 0, bad: 0 }; e.n++; if (c.ours !== c.official) e.bad++; byWho.set(k, e); }
-  const ok = filers.filter(f => { const e = byWho.get(f.id || f.name); return e && e.n > 0 && !e.bad; });
+// checks: [{ who, what, ours, official }]. EVERY filer ships. A check whose figures differ is attached to that filer as a
+// published discrepancy in the agency's own figures (both numbers shown); checks never remove data.
+// A filer record may also carry cycle (one record per filer per cycle) and contributors: every contributor in the period,
+// summed per contributor: [name, amount, count, city/state as filed, employer/occupation as filed].
+function write(st, { authority, cycle, sources, filers, checks, notes = [] }) {
   const bad = checks.filter(c => c.ours !== c.official);
-  const out = { state: st, authority, cycle, built: new Date().toISOString().slice(0, 10), sources, checks: { n: checks.length, failed: bad }, filers: ok, dropped: filers.filter(f => !ok.includes(f)).map(f => ({ name: f.name, office: f.office, why: (byWho.get(f.id || f.name) || {}).n ? 'check failed' : 'no check' })) };
+  for (const f of filers) { const k = f.id || f.name; const mine = bad.filter(c => c.who === k); if (mine.length) f.issues = mine.map(c => ({ what: c.what, ours: c.ours, official: c.official })); }
+  const out = { state: st, authority, cycle, built: new Date().toISOString().slice(0, 10), sources, checks: { n: checks.length, failed: bad }, notes, filers, dropped: [] };
   fs.mkdirSync(DATA, { recursive: true });
   fs.writeFileSync(path.join(DATA, st + '.json'), JSON.stringify(out));
-  console.log(st, ok.length, 'filers kept of', filers.length, ';', checks.length, 'checks,', bad.length, 'failed', bad.slice(0, 5).map(b => `${b.who} ${b.what}: ours ${b.ours} vs official ${b.official}`).join('; '));
+  console.log(st, filers.length, 'filers;', checks.length, 'checks,', bad.length, 'failed', bad.slice(0, 5).map(b => `${b.who} ${b.what}: ours ${b.ours} vs official ${b.official}`).join('; '));
   return out;
 }
 

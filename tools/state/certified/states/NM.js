@@ -46,11 +46,11 @@ function page(f) {
   return out;
 }
 
-const b = builder(st), checks = [], sources = {};
+const b = builder(st), checks = [], sources = {}, notes = [];
 for (const [y0, Y] of Object.entries(YEARS)) {
   const y = +y0;
   sources[y] = [...Y.csv.map(([t, e]) => ({ url: CSV(t, e), label: `${Y.name} - Official Results export (${t})` })), ...Y.pages.map(([t, e]) => ({ url: PAGE(t, e), label: `${Y.name} - Official Results page (${t})` }))];
-  const con = new Map();
+  const con = new Map(), conflict = new Map(), settled = new Set();
   for (const [t, e, n] of Y.csv) {
     const url = CSV(t, e), rows = csv(text(get(st, url, n)));
     const H = rows[0].map(sp), ix = h => { const i = H.indexOf(h); if (i < 0) throw new Error(`${y} ${n}: no column ${h}`); return i; };
@@ -65,7 +65,7 @@ for (const [y0, Y] of Object.entries(YEARS)) {
       // a candidate listed twice: identical rows (2016) or the recounted figure followed by the canvass figure (2018 HD 20/22/63,
       // 2020 HD 53, 2022 HD 68). The first listing is kept; where the results page or recount page renders the district it decides
       // (checked below).
-      if (seen.has(id)) { if (seen.get(id) !== v) console.error(`  ${y} ${key(k)} ${up(r[C.name])}: listed twice, ${seen.get(id)} (kept) and ${v}`); continue; }
+      if (seen.has(id)) { if (seen.get(id) !== v) { conflict.set(key(k), `${up(r[C.name])} is listed twice in the ${Y.name} Official Results export (${t}), with ${seen.get(id)} votes and with ${v} votes; the first listing (${seen.get(id)}) is shown`); console.error(`  ${y} ${key(k)} ${up(r[C.name])}: listed twice, ${seen.get(id)} (kept) and ${v}`); } continue; }
       seen.set(id, v);
       const ck = key(k), c = con.get(ck) || con.set(ck, { k, mag: num(r[C.vf]) || 1, src: { url, label: `${Y.name} - Official Results export (${t})` }, cand: new Map() }).get(ck);
       let name = up(r[C.name]); if (k.o === 'x' && k.office === 'GOVERNOR') name = name.split(' AND ')[0];
@@ -81,7 +81,7 @@ for (const [y0, Y] of Object.entries(YEARS)) {
       const sum = [...p.cand.values()].reduce((s, v) => s + v, 0);
       checks.push({ what: `${y} ${ck} recount: sum of candidates vs stated total votes`, ours: sum, official: p.total });
       for (const [nm, v] of p.cand) { const e2 = [...c.cand.values()].find(x => nk(x.full) === nm); if (!e2) throw new Error(`${y} recount ${ck}: ${nm} not a candidate`); e2.votes = v; }
-      c.src = { url, label }; c.recount = true;
+      c.src = { url, label }; c.recount = true; settled.add(ck);
     }
   }
   // the results pages' contest blocks
@@ -92,12 +92,15 @@ for (const [y0, Y] of Object.entries(YEARS)) {
       if (!c) { checks.push({ what: `${y} ${ck}: on the results page, not in the export`, ours: null, official: p.total }); continue; }
       if (c.recount) continue;
       const ours = [...c.cand.values()].reduce((s, x) => s + x.votes, 0);
-      checks.push({ what: `${y} ${ck}: sum of candidates (export) vs results page total votes`, ours, official: p.total }); np++;
+      checks.push({ what: `${y} ${ck}: sum of candidates (export) vs results page total votes`, ours, official: p.total }); np++; settled.add(ck);
       for (const [nm, x] of c.cand) checks.push({ what: `${y} ${ck} ${nm}: export vs results page`, ours: x.votes, official: p.cand.has(nk(x.full)) ? p.cand.get(nk(x.full)) : null });
     }
   }
+  // a candidate listed twice with different figures, in a district no results or recount page covers: the contest ships with
+  // the first listing and a note quoting both figures
+  for (const [ck, t] of conflict) if (!settled.has(ck)) notes.push({ y, text: `${ck}: ${t}; no results or recount page covers this district` });
   for (const c of con.values()) for (const [nm, x] of c.cand) b.add({ y, ...c.k, mag: c.mag, name: nm, party: x.party, votes: x.votes, writein: /WRITE.?IN/i.test(nm), src: c.src });
   console.error(`  ${y}: ${con.size} contests, ${np} with a results-page total`);
 }
 
-write(st, { authority: 'New Mexico Secretary of State, Bureau of Elections', sources, contests: b.contests(), checks });
+write(st, { authority: 'New Mexico Secretary of State, Bureau of Elections', sources, contests: b.contests(), checks, notes });

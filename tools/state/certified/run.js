@@ -1,7 +1,8 @@
 'use strict';
-// Merge every verified per-state file in ./data (written by ./states/{XX}.js from the state's own certified results) into
-// server/congress/data/state-elections.json, rank the candidates, mark winners and match them to the officeholders.
-// Only election years whose checks all matched the official totals are merged; other years of a state are left out.
+// Merge every per-state file in ./data (written by ./states/{XX}.js from the state's own official results) into
+// server/congress/data/state-elections/{XX}.json (the races) and state-elections.json (sources, discrepancies, elections
+// list, officeholder matches). Everything the state publishes ships: every election, contest type and year, unofficial
+// results labeled as such, and every check whose figures differ published as a discrepancy in the state's own files.
 const fs = require('fs');
 const path = require('path');
 const DATA = path.join(__dirname, 'data');
@@ -30,27 +31,35 @@ const NICK = { BILL: 'WILLIAM', BOB: 'ROBERT', ROB: 'ROBERT', JIM: 'JAMES', JIMM
 const firstOk = (a, b) => !a || !b || a === b || a[0] === b[0] && (a.length === 1 || b.length === 1) || NICK[a] === b || NICK[b] === a || NICK[a] && NICK[a] === NICK[b] || a.startsWith(b) || b.startsWith(a);
 const OFFICE_OF = { governor: /^GOVERNOR$/, lt_governor: /LIEUTENANT GOVERNOR/, 'attorney general': /ATTORNEY GENERAL/, 'secretary of state': /SECRETARY OF STATE/, treasurer: /TREASURER/, auditor: /AUDITOR/ };
 
-const races = {}, sources = {}, log = [];
+
+const races = {}, states = {}, log = [];
+const yearOf = c => String(c.y || (/^(\d{4})\b/.exec(c.what) || [])[1] || '');
 for (const f of fs.readdirSync(DATA).filter(f => /^[A-Z]{2}\.json$/.test(f))) {
   const s = JSON.parse(fs.readFileSync(path.join(DATA, f), 'utf8'));
-  // a year ships only when it has checks of its own and every check that applies to it matched
-  const yrs = s.checks.years || {}, ok = Object.keys(yrs).filter(y => yrs[y].n > 0 && yrs[y].failed === 0);
-  const off = Object.keys(yrs).filter(y => !ok.includes(y));
-  if (!ok.length) { log.push(`${s.state}: no verified year (${s.checks.n} checks, ${s.checks.failed.length} failed), left out`); continue; }
-  sources[s.state] = { authority: s.authority, years: Object.fromEntries(Object.entries(s.sources).filter(([y]) => ok.includes(y))) };
-  let n = 0;
+  const issues = {};
+  for (const c of s.checks.failed) (issues[yearOf(c)] ||= []).push({ what: c.what, ours: c.ours, official: c.official });
+  for (const x of s.notes || []) (issues[String(x.y)] ||= []).push({ text: x.text });
+  const list = races[s.state] = [];
+  // a contest decided by a later runoff has no winner of its own
+  const rk = c => [c.y, c.o, c.office, c.d, c.jur, c.primary].join('|');
+  const runoffs = new Set(s.contests.filter(c => c.runoff).map(rk));
   for (const c of s.contests) {
-    if (!ok.includes(String(c.y))) continue;
-    const mag = c.mag || 1, cands = c.c.filter(x => x[2] > 0); if (!cands.length) continue;
+    const mag = c.mag || 1, cands = c.c;
     const tot = cands.reduce((a, x) => a + x[2], 0) + (c.w || 0);
     // ranked-choice: winners are the top of the official final round (c.rcv = [[NAME, votes]]), not the first-choice count
     const won = c.rcv ? new Set([...c.rcv].sort((a, b) => b[1] - a[1]).slice(0, mag).map(x => x[0])) : null;
-    (races[s.state] ||= []).push({ y: c.y, o: c.o, office: c.office, d: c.o === 'x' ? null : normDist(c.d), sp: c.sp || undefined, runoff: c.runoff || undefined, mag: mag > 1 ? mag : undefined, rcv: c.rcv ? 1 : undefined, tot, w: c.w || undefined, c: cands.map((x, i) => [x[0], x[1], x[2], (won ? won.has(x[0]) : i < mag) ? 1 : 0]) });
-    n++;
+    // winners are marked only where the result itself decides the seat: not ballot questions, primaries, or a first round
+    // that went to a runoff
+    const decides = c.o !== 'b' && !c.primary && !(!c.runoff && runoffs.has(rk(c))) && cands.length > 0;
+    list.push({ y: c.y, el: c.el || undefined, st: c.status || undefined, o: c.o, office: c.office, d: c.o === 'x' ? null : (c.d == null ? null : normDist(c.d)), jur: c.jur || undefined,
+      sp: c.sp || undefined, runoff: c.runoff || undefined, pr: c.primary || undefined, mag: mag > 1 ? mag : undefined, rcv: c.rcv ? 1 : undefined, tot, w: c.w || undefined,
+      c: cands.map((x, i) => [x[0], x[1], x[2], decides && (won ? won.has(x[0]) : i < mag) ? 1 : 0]) });
   }
-  log.push(`${s.state}: ${n} contests in ${ok.join(', ')}${off.length ? `; left out ${off.map(y => `${y} (${yrs[y].n ? yrs[y].failed + ' of ' + yrs[y].n + ' checks failed' : 'no checks'})`).join(', ')}` : ''}`);
+  list.sort((a, b) => b.y - a.y || String(a.el || '').localeCompare(String(b.el || '')) || a.o.localeCompare(b.o) || String(a.jur || '').localeCompare(String(b.jur || '')) || String(a.d).localeCompare(String(b.d), 'en', { numeric: true }));
+  const els = new Map(); for (const r of list) { const k = r.y + '|' + (r.el || ''); const e = els.get(k) || { y: r.y, el: r.el || null, n: 0, unofficial: false }; e.n++; if (r.st === 'unofficial') e.unofficial = true; els.set(k, e); }
+  states[s.state] = { authority: s.authority, years: s.sources, issues, elections: [...els.values()] };
+  log.push(`${s.state}: ${list.length} contests, ${s.checks.n} checks, ${s.checks.failed.length} discrepancies, ${(s.notes || []).length} notes`);
 }
-for (const list of Object.values(races)) list.sort((a, b) => b.y - a.y || a.o.localeCompare(b.o) || String(a.d).localeCompare(String(b.d), 'en', { numeric: true }));
 
 // officeholders: candidate whose last name matches and first name agrees, same state, an office they have held
 const people = JSON.parse(fs.readFileSync(STATE_JSON, 'utf8')).people;
@@ -70,7 +79,10 @@ for (const p of people) {
   });
   if (hits.length) { byPerson[p.id] = hits; matched++; }
 }
-const out = { built: new Date().toISOString(), years: [...new Set(Object.values(races).flat().map(r => r.y))].sort(), sources, races, byPerson };
+const DIR = path.join(OUTDIR, 'state-elections');
+fs.mkdirSync(DIR, { recursive: true });
+for (const [st, list] of Object.entries(races)) { fs.writeFileSync(path.join(DIR, st + '.json.part'), JSON.stringify(list)); fs.renameSync(path.join(DIR, st + '.json.part'), path.join(DIR, st + '.json')); }
+const out = { built: new Date().toISOString(), states, byPerson };
 fs.writeFileSync(OUT + '.part', JSON.stringify(out)); fs.renameSync(OUT + '.part', OUT);
 console.log(log.join('\n'));
-console.log(Object.values(races).reduce((a, l) => a + l.length, 0), 'races in', Object.keys(races).length, 'states;', matched, 'of', people.length, 'officeholders matched');
+console.log(Object.values(races).reduce((a, l) => a + l.length, 0), 'contests in', Object.keys(races).length, 'states;', matched, 'of', people.length, 'officeholders matched');

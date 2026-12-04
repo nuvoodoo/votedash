@@ -9,8 +9,7 @@ const { get, text, builder, write } = require('../lib');
 const st = 'MN';
 const BASE = 'https://electionresultsfiles.sos.mn.gov/';
 const YEARS = { 2016: '20161108', 2018: '20181106', 2020: '20201103', 2022: '20221108', 2024: '20241105', 2026: '20261103' };
-// Senate regular elections: 2016, 2020, 2022, 2026; the 2018 (SD13) and 2024 (SD45) Senate contests are specials
-const SENATE_REGULAR = new Set([2016, 2020, 2022, 2026]);
+// no contest is flagged special: the official files' office names (e.g. "State Senator District 13") do not say so
 const EXEC = { 'Governor & Lt Governor': 'GOVERNOR', 'Secretary of State': 'SECRETARY OF STATE', 'State Auditor': 'STATE AUDITOR', 'Attorney General': 'ATTORNEY GENERAL' };
 
 const b = builder(st), checks = [], sources = {};
@@ -37,7 +36,7 @@ for (const [y, dir] of Object.entries(YEARS)) {
     const stated = new Map(), ours = new Map();
     for (const r of rs) {
       const office = o === 'u' ? 'STATE SENATOR' : 'STATE REPRESENTATIVE';
-      b.add({ y: Y, o, office, d: r[5], sp: o === 'u' && !SENATE_REGULAR.has(Y), name: r[7], party: r[10], votes: r[13], writein: isWI(r), src });
+      b.add({ y: Y, o, office, d: r[5], name: r[7], party: r[10], votes: r[13], writein: isWI(r), src });
       const k = r[4];
       if (stated.has(k) && stated.get(k) !== +r[15]) throw new Error('TotalVotes differs within ' + k);
       stated.set(k, +r[15]); ours.set(k, (ours.get(k) || 0) + +r[13]);

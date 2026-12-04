@@ -84,7 +84,8 @@ for (const [y0, eid] of Object.entries(EID)) {
         const locs = Object.values(c.locations || {});
         if (locs.length) checks.push({ what: `${y} ${meta.contestName} ${sp(cm.name)}: sum of counties vs stated total`, ours: locs.reduce((a, l) => a + ((l.choices.find(x => x.choiceID === ch.choiceID) || {}).totalVotes || 0), 0), official: ch.totalVotes });
         const party = (parties[ch.partyID] || {}).partyName || ch.partyID;
-        b.add({ y, ...k, mag: meta.voteFor || 1, name: cm.isWriteIn ? 'Write-in' : govName(k, sp(cm.name)), party, votes: ch.totalVotes, writein: !!cm.isWriteIn, src });
+        const wi = !!cm.isWriteIn || /^write-?ins?$/i.test(sp(cm.name));   // the API lists the write-in total as a choice named "Write-in"
+        b.add({ y, ...k, mag: meta.voteFor || 1, name: wi ? 'Write-in' : govName(k, sp(cm.name)), party, votes: ch.totalVotes, writein: wi, src });
       }
       if ((c.writeInChoices || []).length) throw new Error(`2026 ${meta.contestName}: separate write-in choices not handled`);
       n++;

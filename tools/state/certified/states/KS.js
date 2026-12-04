@@ -1,22 +1,37 @@
 'use strict';
-// Kansas: Kansas Secretary of State, Elections Division. Contests come from the certified "Official Vote Totals" PDF of each
-// general election (one line per candidate with district/statewide votes). Checks: the Secretary of State's precinct-level
-// workbooks for the same election (a second official file) summed per candidate must equal the PDF, for every contest
-// whose counties the workbooks fully cover. The workbooks keep Johnson, Sedgwick, Shawnee and Wyandotte on their own sheets
-// in each county's own layout; for those the sheet's "COUNTY TOTALS"/"Totals" row is the county's unit.
-// Contests the workbooks cannot check (2026 has no workbooks; 2016/2018 sheets missing a big county) are left out.
+// Kansas: Kansas Secretary of State, Elections Division (sos.ks.gov/elections/election-results.html). Every contest of every
+// "Official Vote Totals" PDF the Secretary of State publishes for 2016-2026 ships: generals, primaries (one contest per
+// party, from the candidate's party prefix), the 2024 Presidential Preference Primary, the 2017 Fourth Congressional
+// District special election and the 2019 constitutional amendment special election. Checks: the precinct-level workbooks
+// for the same general election (a second official file) summed per candidate against the PDF, wherever the workbooks
+// cover every county of the contest. The workbooks keep Johnson, Sedgwick, Shawnee and Wyandotte on their own sheets in each
+// county's own layout; for those the sheet's "COUNTY TOTALS"/"Totals" row is the county's unit.
 const { execFileSync } = require('child_process');
 const { get, xlsx, num, builder, write } = require('../lib');
 const ST = 'KS';
 const SOS = 'https://sos.ks.gov/elections/';
-const PDF = {
-  2016: '16elec/2016_General_Election_Official_Results.pdf',
-  2018: '18elec/2018_General_Election_Official_Votes_Cast.pdf',
-  2020: '20elec/2020_General_Official_Vote_Totals.pdf',
-  2022: '22elec/2022-General-Official-Vote-Totals.pdf',
-  2024: '24elec/2024-General-Election-Official-Vote-Totals.pdf',
-  2026: '26elec/2026-General-Election-Official-Vote-Totals.pdf',
-};
+const RESULTS = SOS + 'election-results.html';
+// [year, file, kind]. el is the election's name as the PDF's own header prints it, except where noted.
+const PDFS = [
+  [2016, '16elec/2016_Primary_Election_OFFICIAL_Results.pdf', 'primary'],
+  [2016, '16elec/2016_General_Election_Official_Results.pdf', 'general'],
+  // the PDF's header says "2017 General Election"; the results page lists it as "2017 Official Fourth Congressional
+  // District Special Election Results" (sp from that page)
+  [2017, '17elec/2017_Special_Election_Official_Results.pdf', 'special', '2017 Fourth Congressional District Special Election'],
+  [2018, '18elec/PrimaryElectionOfficialResults.pdf', 'primary'],
+  [2018, '18elec/2018_General_Election_Official_Votes_Cast.pdf', 'general'],
+  // header "2019 General Election"; the results page: "2019 Official Constitutional Amendment Special Election Results"
+  [2019, '19elec/Official-Results-2019-Constitutional-Amendment.pdf', 'question', '2019 Constitutional Amendment Special Election'],
+  [2020, '20elec/2020_Primary_Official_Vote_Totals.pdf', 'primary'],
+  [2020, '20elec/2020_General_Official_Vote_Totals.pdf', 'general'],
+  [2022, '22elec/2022-Primary-Official-Vote-Totals.pdf', 'primary'],
+  [2022, '22elec/2022-General-Official-Vote-Totals.pdf', 'general'],
+  [2024, '24elec/2024-Presidential-Preference-Primary-Official-Vote-Totals.pdf', 'primary'],
+  [2024, '24elec/2024-Primary-Official-Vote-Totals.pdf', 'primary'],
+  [2024, '24elec/2024-General-Election-Official-Vote-Totals.pdf', 'general'],
+  [2026, '26elec/2026-Primary-Election-Official-Vote-Totals.pdf', 'primary'],
+  [2026, '26elec/2026-General-Election-Official-Vote-Totals.pdf', 'general'],
+];
 // precinct workbooks: [file, office it holds ('' = legislative, contest from the race/district)]
 const XLS = {
   2016: [['16elec/2016_General_Election_Kansas_House_of_Representatives_Precinct_Level_Results.xlsx', 'H'], ['16elec/2016_General_Election_Kansas_Senate_Precinct_Level_Results.xlsx', 'S']],
@@ -31,36 +46,50 @@ const XLS = {
     ['22elec/2022-General-Election-State-Treasurer-Results-By-Precinct.xlsx', 'STATE TREASURER']],
   2024: [['24elec/2024-General-Election-Kansas-House-of-Representatives-Precinct-Results.xlsx', 'H'], ['24elec/2024-General-Election-Kansas-Senate-Precinct-Results.xlsx', 'S']],
 };
-const EXEC = { 'GOVERNOR / LT. GOVERNOR': 'GOVERNOR', 'SECRETARY OF STATE': 'SECRETARY OF STATE', 'ATTORNEY GENERAL': 'ATTORNEY GENERAL', 'STATE TREASURER': 'STATE TREASURER', 'COMMISSIONER OF INSURANCE': 'COMMISSIONER OF INSURANCE' };
+const EXEC = { 'SECRETARY OF STATE': 'SECRETARY OF STATE', 'ATTORNEY GENERAL': 'ATTORNEY GENERAL', 'STATE TREASURER': 'STATE TREASURER', 'COMMISSIONER OF INSURANCE': 'COMMISSIONER OF INSURANCE' };
 const PARTY = { D: 'DEMOCRAT', R: 'REPUBLICAN', L: 'LIBERTARIAN', I: 'INDEPENDENT', UK: 'UNITED KANSAS' };
 const BIG = ['JOHNSON', 'SEDGWICK', 'SHAWNEE', 'WYANDOTTE'];
 
-// ---- the Official Vote Totals PDF: race heading lines, then "P-Name votes pct%" lines (pdftotext -raw keeps them whole)
-const NOISE = /^(Kansas Secretary of State|Candidate|Race|Votes|Page|Percent|\d+|Official Vote Totals.*|\d{4} General Election|Race Candidate Votes Percent)$/;
+// ---- an Official Vote Totals PDF: race heading lines (a long heading wraps onto a second line), then "P-Name votes pct%"
+// lines (pdftotext -raw keeps them whole). Returns { el, races: Map(heading -> [{ raw, votes }]) }
+const NOISE = /^(Kansas Secretary of State|Candidate|Race|Votes|Page|Percent|\d+|Official Vote Totals.*|\d{4} .*Election|Race Candidate Votes Percent|\d{4}\/\d\d\/\d\d Page \d+ of \d+)$/;
 function readPdf(f) {
   const t = execFileSync('pdftotext', ['-raw', f, '-'], { encoding: 'utf8', windowsHide: true });
   const races = new Map(); let race = null;
+  const el = (t.match(/^(\d{4} .*Election)\s*$/m) || [])[1];
   for (let l of t.split(/\r?\n/)) {
     l = l.trim(); if (!l || NOISE.test(l)) continue;
     const m = l.match(/^(.*?)\s+(?:([\d,]+)\s+)?(\d*\.\d+)\s?%$/);
     if (m && race) { races.get(race).push({ raw: m[1], votes: m[2] ? num(m[2]) : 0 }); continue; }
-    if (/[a-z]/i.test(l)) { race = l; if (!races.has(race)) races.set(race, []); }
-    else throw new Error('unparsed PDF line ' + l);
+    if (!/[a-z]/i.test(l)) throw new Error('unparsed PDF line ' + l);
+    if (race && !races.get(race).length) { races.delete(race); race = race + ' ' + l; } else race = l; // wrapped heading
+    if (!races.has(race)) races.set(race, []);
   }
-  return races;
+  return { el, races };
 }
-// race heading -> { o, office, d } or null
+// race heading -> { o, office, d, ticket (running mate's office on a joint ticket), key (precinct workbook key) }
 function contestOf(race) {
-  const m = race.match(/^Kansas (Senate|House of Representatives) (\d+)$/);
-  if (m) return { o: m[1] === 'Senate' ? 'u' : 'l', office: m[1] === 'Senate' ? 'KANSAS SENATE' : 'KANSAS HOUSE OF REPRESENTATIVES', d: m[2], key: (m[1] === 'Senate' ? 'S' : 'H') + (+m[2]) };
-  const x = EXEC[race.toUpperCase()]; return x ? { o: 'x', office: x, d: null, key: x } : null;
+  let m;
+  if ((m = race.match(/^Kansas (Senate|House of Representatives) (\d+)$/))) return { o: m[1] === 'Senate' ? 'u' : 'l', office: m[1] === 'Senate' ? 'KANSAS SENATE' : 'KANSAS HOUSE OF REPRESENTATIVES', d: m[2], key: (m[1] === 'Senate' ? 'S' : 'H') + (+m[2]) };
+  if ((m = race.match(/^President( \/ Vice President)?$/))) return { o: 'f', office: 'PRESIDENT', ticket: m[1] ? 'VICE PRESIDENT' : null };
+  if (race === 'United States Senate') return { o: 'f', office: 'UNITED STATES SENATE' };
+  if ((m = race.match(/^United States House of Representatives 0*(\d+)$/))) return { o: 'f', office: 'UNITED STATES HOUSE OF REPRESENTATIVES', d: m[1] };
+  if (/^Governor \/ Lt\. Governor$/i.test(race)) return { o: 'x', office: 'GOVERNOR', ticket: 'LIEUTENANT GOVERNOR', key: 'GOVERNOR' };
+  const x = EXEC[race.toUpperCase()]; if (x) return { o: 'x', office: x, key: x };
+  if ((m = race.match(/^Member, State Board of Education 0*(\d+)$/))) return { o: 'x', office: 'MEMBER, STATE BOARD OF EDUCATION', d: m[1] };
+  if ((m = race.match(/^(Supreme Court Justice|Court of Appeals Judge|District Court Judge|District Magistrate Judge)\s*-?\s*(.*)$/))) return { o: 'c', office: m[1].toUpperCase(), d: m[2] || null };
+  if ((m = race.match(/^District Attorney\s*(.*)$/))) return { o: 'k', office: 'DISTRICT ATTORNEY', d: m[1] || null };
+  if (/^Constitutional Amendment/.test(race)) return { o: 'b', office: 'CONSTITUTIONAL AMENDMENT', d: race };
+  throw new Error('unknown race heading: ' + race);
 }
+// a candidate line: "P-Name", "Name (Write-In)" / an unprefixed name (write-in), or 'Subject - "YES"' (retention / question)
 function candOf(raw) {
+  const q = raw.match(/^(.*?)\s*-\s*"(YES|NO)"$/i);
+  if (q) return { party: '', subject: q[1].trim(), choice: q[2].toUpperCase(), writein: false };
   const m = raw.match(/^([A-Za-z]{1,2})-(.*)$/);
   const writein = !m || /\(Write-In\)/i.test(raw);
   return { party: m ? PARTY[m[1].toUpperCase()] || m[1] : '', name: (m ? m[2] : raw).replace(/\(Write-In\)/i, '').replace(/\s+/g, ' ').trim(), writein };
 }
-
 // ---- precinct workbooks -> Map(countyUnit -> Map(contestKey -> Map(candidateLabel -> votes)))
 const toks = s => String(s).toUpperCase().replace(/^(REP|DEM|LIB|IND|NON)\s+/, '').replace(/[^A-Z ]+/g, ' ').split(/\s+/).filter(w => w.length > 1 && !/^(JR|SR|II|III)$/.test(w));
 const isWrite = s => /WRITE[- ]?IN/i.test(s);
@@ -150,37 +179,40 @@ function districtsOf(county, y) {
   return bigDistricts[e][county];
 }
 
-const b = builder(ST), checks = [], sources = {}, removed = {}, kept = new Set();
-for (const [y, rel] of Object.entries(PDF)) {
-  const Y = +y, url = SOS + rel;
-  const src = { url, label: `Kansas Secretary of State, ${y} General Election Official Vote Totals` };
-  const races = readPdf(get(ST, url));
-  const pre = XLS[y] ? readPrecincts(Y) : null;
-  sources[y] = [{ label: src.label, url }, ...(pre ? pre.files.map(u => ({ label: `Kansas Secretary of State, ${y} General Election precinct-level results: ` + decodeURIComponent(u.split('/').pop()), url: u })) : [])];
+const b = builder(ST), checks = [], sources = {};
+for (const [Y, rel, kind, elName] of PDFS) {
+  const url = SOS + rel, y = String(Y);
+  const { el: printed, races } = readPdf(get(ST, url));
+  const el = elName || printed;
+  if (!el) throw new Error('no election name in ' + rel);
+  const src = { url, label: `Kansas Secretary of State, ${el} Official Vote Totals` };
+  const pre = kind === 'general' && XLS[y] ? readPrecincts(Y) : null;
+  (sources[y] = sources[y] || []).push({ label: src.label, url }, ...(pre ? pre.files.map(u => ({ label: `Kansas Secretary of State, ${y} General Election precinct-level results: ` + decodeURIComponent(u.split('/').pop()), url: u })) : []));
+  if (elName) sources[y].push({ label: 'Kansas Secretary of State, Election Results (names the election)', url: RESULTS });
   for (const [race, rows] of races) {
-    const c = contestOf(race); if (!c) continue;
+    const c = contestOf(race);
     const cands = rows.map(r => ({ ...candOf(r.raw), votes: r.votes }));
-    // ---- check against the precinct workbooks when they cover every county of the contest; a contest that cannot be
-    // checked (no workbook for it, or a big county missing from it) is left out
-    const office = c.o === 'x' ? c.office : c.o === 'u' ? 'S' : 'H';
-    const checkable = pre && cands.some(x => !x.writein) && [...pre.units.values()].some(u => u.has(c.key)) &&
-      !BIG.some(cn => pre.missing.has(office + '|' + cn) && (c.o === 'x' || districtsOf(cn, Y).has(c.key)));
-    if (!checkable) { removed[y] = (removed[y] || 0) + 1; continue; }
-    kept.add(y);
+    const mates = c.ticket && cands.some(x => / *\/ */.test(x.name || '')); // 2016 prints the presidential names only
     for (const x of cands) {
-      if (c.o === 'x' && c.office === 'GOVERNOR') {
-        const [gov, lg] = x.name.split(/\s*\/\s*/);
-        b.add({ y: Y, o: 'x', office: 'GOVERNOR', name: gov, party: x.party, votes: x.votes, writein: x.writein, src });
-        if (lg) b.add({ y: Y, o: 'x', office: 'LIEUTENANT GOVERNOR', name: lg, party: x.party, votes: x.votes, writein: x.writein, src });
-      } else b.add({ y: Y, o: c.o, office: c.office, d: c.d, name: x.name, party: x.party, votes: x.votes, writein: x.writein, src });
+      const base = { y: Y, el, o: c.o, d: c.d || null, sp: kind === 'special', primary: kind === 'primary' && c.o !== 'b' ? x.party : null, party: x.party, votes: x.votes, writein: x.writein, src };
+      if (x.choice) { b.add({ ...base, office: c.office, name: c.o === 'b' ? x.choice : `${x.subject} - ${x.choice}` }); continue; }
+      if (kind === 'primary' && c.o !== 'b' && !x.party) throw new Error(`${el} ${race}: candidate without a party in a primary: ${x.name}`);
+      const [main, mate] = c.ticket ? x.name.split(/\s*\/\s*/) : [x.name];
+      b.add({ ...base, office: c.office, name: main });
+      if (mates && (mate || x.writein)) b.add({ ...base, office: c.ticket, name: mate || main });
     }
+    // ---- check against the precinct workbooks when they cover every county of the contest (checks never remove data)
+    if (!pre || !c.key) continue;
+    const office = c.o === 'x' ? c.office : c.o === 'u' ? 'S' : 'H';
+    if (BIG.some(cn => pre.missing.has(office + '|' + cn) && (c.o === 'x' || districtsOf(cn, Y).has(c.key)))) continue;
+    if (![...pre.units.values()].some(u => u.has(c.key))) continue; // no workbook published for this contest
     const sums = new Map(cands.map((x, i) => [i, 0])); let unmatched = 0;
     for (const [county, u] of pre.units) {
       const m = u.get(c.key); if (!m) continue;
       for (const [label, v] of m) {
         if (label === '#WRITEIN') continue;
         const t = toks(label); let best = -1, score = 0;
-        cands.forEach((x, i) => { const s = toks(c.office === 'GOVERNOR' ? x.name.split('/')[0] : x.name).filter(w => t.includes(w)).length; if (s > score) { score = s; best = i; } });
+        cands.forEach((x, i) => { const s = toks(c.ticket ? x.name.split('/')[0] : x.name).filter(w => t.includes(w)).length; if (s > score) { score = s; best = i; } });
         if (best < 0) { unmatched += v; continue; }
         sums.set(best, sums.get(best) + v);
       }
@@ -190,6 +222,4 @@ for (const [y, rel] of Object.entries(PDF)) {
   }
 }
 
-for (const y of Object.keys(sources)) if (!kept.has(y)) delete sources[y];
-console.log('contests left out (no check possible):', JSON.stringify(removed));
 write(ST, { authority: 'Kansas Secretary of State', sources, contests: b.contests(), checks });

@@ -76,7 +76,7 @@ function abstract(f, parties) {
   return out;
 }
 
-const b = builder(st), checks = [], sources = {};
+const b = builder(st), checks = [], sources = {}, notes = [];
 for (const [y, Y] of Object.entries(YEARS)) {
   const zurl = S3 + Y.zip, curl = BM + Y.county[0];
   const zsrc = { url: zurl, label: `${y} General Election - precinct results file (results_pct)` }, csrc = { url: curl, label: Y.county[2] };
@@ -115,9 +115,10 @@ for (const [y, Y] of Object.entries(YEARS)) {
   for (const [src, set, how] of [[csrc, county, 'sum of counties (county abstract)'], [zsrc, pct, 'sum of precincts (results file)']]) {
     for (const [contest, m] of set) {
       const k = classify(contest);
-      for (const [ch, e] of m) b.add({ y: +y, ...k, mag: mag.get(contest) || 1, name: ch, party: e.party, votes: e.votes, writein: isWritein(ch), src });
       const o = stated.get(contest);
-      if (!o) { console.error(`  ${y} ${contest}: no certified contest total (${how})`); continue; }
+      for (const [ch, e] of m) b.add({ y: +y, ...k, mag: mag.get(contest) || 1, name: ch, party: e.party, votes: e.votes, writein: isWritein(ch), src });
+      // a contest the certified abstracts leave blank ships from the precinct file, unchecked, with a note
+      if (!o) { notes.push({ y: +y, text: `${contest}: the certified contest abstract prints no figures for this contest; the figures shown are the sum of the ${how.replace(/^sum of /, '')}` }); continue; }
       for (const ch of new Set([...m.keys(), ...o.keys()])) {
         checks.push({ what: `${y} ${contest} ${ch}: ${how} vs certified contest total`, ours: m.has(ch) ? m.get(ch).votes : null, official: o.has(ch) ? (o.get(ch) ?? 0) : null });
         nk++;
@@ -127,4 +128,4 @@ for (const [y, Y] of Object.entries(YEARS)) {
   console.error(`  ${y}: ${county.size} contests from the county abstract, ${pct.size} from the precinct file, ${nk} candidate checks`);
 }
 
-write(st, { authority: 'North Carolina State Board of Elections', sources, contests: b.contests(), checks });
+write(st, { authority: 'North Carolina State Board of Elections', sources, contests: b.contests(), checks, notes });

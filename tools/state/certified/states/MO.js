@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // Missouri: Secretary of State, Elections Division; returns certified by the Board of State Canvassers.
 // 2016, 2018, 2022, 2024: "Grand Totals" PDF ("Official Election Returns ... As announced by the Board of State
 // Canvassers"), one block per contest with a "Total Votes" line. Check: summed candidates = Total Votes, per contest;
@@ -8,23 +8,23 @@
 // ("OFFICIAL RESULTS"): county rows are summed and checked against the PDF's own Total row and Total column. That PDF
 // prints statewide candidates' names run together across columns, so the names (only) are taken from the 2020 Grand
 // Totals file, and only after confirming that their concatenation equals the official PDF's header line.
-// Recounts: the 2020 HD 21 and 2022 HD 17 recount certifications superseded the canvass; they are scanned images with
-// no text, so those two contests are left out rather than published with superseded numbers.
+// Recounts: the 2020 HD 21 and 2022 HD 17 recount certifications supersede the canvass (see recount() below).
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { get, builder, write } = require('../lib');
+const { get, local, text, csv, builder, write } = require('../lib');
 const st = 'MO';
 const B = 'https://www.sos.mo.gov/CMSImages/ElectionResultsStatistics/';
 const GT = { 2016: '2016GeneralElection.pdf', 2018: '2018GeneralElection.pdf', 2020: 'November3_2020GeneralElection.pdf', 2022: '2022GeneralElection.pdf', 2024: '2024GeneralElection.pdf' };
 const CO = { 2016: 'ActualResults-November82016-GeneralElection.pdf', 2018: 'ActualResults-November62018-FINAL.pdf', 2020: 'ActualResults-November32020.pdf', 2022: 'ActualResults-November82022.pdf', 2024: 'ActualResults-November52024.pdf' };
-const SUPERSEDED = { 2020: ['l', '21'], 2022: ['l', '17'] }; // recount certifications (image-only)
-// Senate seats up in a regular year: odd districts in 2016/2020/2024, even in 2018/2022; any other Senate contest is a special
-const senateSp = (y, d) => (+d % 2 === 1) !== (y % 4 === 0);
 const EXEC = { 'GOVERNOR': 'GOVERNOR', 'LT. GOVERNOR': 'LIEUTENANT GOVERNOR', 'LIEUTENANT GOVERNOR': 'LIEUTENANT GOVERNOR', 'SECRETARY OF STATE': 'SECRETARY OF STATE', 'TREASURER': 'STATE TREASURER', 'STATE TREASURER': 'STATE TREASURER', 'ATTORNEY GENERAL': 'ATTORNEY GENERAL', 'STATE AUDITOR': 'STATE AUDITOR' };
 
 // xpdf pdftotext modes (lib.pdf only offers -layout, which scrambles these files)
 const pdfx = (f, mode) => execFileSync('pdftotext', [mode, f, '-'], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
 const n = s => Number(String(s).replace(/,/g, ''));
+// a contest is flagged special only where an official document says so: the 2016 SD 4 special-election PDF is headed
+// "State of Missouri - Special - State Senate District 4"
+const SP_URL = 'https://www.sos.mo.gov/CMSImages/ElectionResultsStatistics/SpecialElectionNovember8_2016StateSenator-District4.pdf';
+const spDoc = (y, o, d) => y === 2016 && o === 'u' && String(d) === '4' && /State of Missouri - Special - State Senate District 4\b/.test(pdfx(get(st, SP_URL), '-raw').replace(/\s+/g, ' '));
 
 // ---- Grand Totals (-table): "Office (n of n Precincts Reported)", candidate lines "Name  Party  1,234  5.6%" (columns
 // two or more spaces apart), "Total Votes  N". Lines that are not one of these inside a contest are kept in c.bad.
@@ -88,8 +88,24 @@ function countyPdf(f) {
   return [...contests.values()];
 }
 
-const b = builder(st), checks = [], sources = {};
-const skip = (y, o, d) => SUPERSEDED[y] && SUPERSEDED[y][0] === o && SUPERSEDED[y][1] === String(d);
+const b = builder(st), checks = [], sources = {}, notes = [];
+// Recount certifications (scanned, no text layer): read from the images and transcribed, with page numbers, into
+// RAW/MO/transcribed/recounts.csv. The recount figures replace the canvass figures for the candidates they certify;
+// write-ins, which the certifications do not list, stay as canvassed. Both figures are kept in a note.
+const RECOUNT_DOCS = { 2020: 'StateRepresentative21RecountCertification.pdf', 2022: '2022HD17RecountCertification.pdf' };
+const recount = new Map(csv(text(local(st, 'transcribed/recounts.csv'))).slice(1).filter(r => r.length > 6)
+  .map(r => [`${r[0]}|${r[4]}|${r[5].toUpperCase()}`, { votes: Number(r[6]), doc: r[1], page: r[2] }]));
+const canvassed = new Map();
+const add = a => {
+  const rc = a.o === 'l' && !a.writein && recount.get(`${a.y}|${a.d}|${String(a.name).replace(/\s+/g, ' ').trim().toUpperCase()}`);
+  if (rc) {
+    canvassed.set(`${a.y}|${a.d}|${a.name}`, a.votes);
+    notes.push({ y: a.y, text: `State Representative District ${a.d}: ${a.name} ${rc.votes.toLocaleString('en-US')} per the recount certification (${rc.doc}, p. ${rc.page}), which supersedes the canvass figure of ${a.votes.toLocaleString('en-US')} in ${a.src.label}. Read from the scanned ${rc.doc}.` });
+    a = { ...a, votes: rc.votes, src: { url: B + rc.doc, label: `Missouri SoS ${a.y} State Representative ${a.d} Recount Certification (scanned; transcribed)` } };
+  }
+  b.add(a);
+};
+for (const [y, doc] of Object.entries(RECOUNT_DOCS)) (sources[y] = sources[y] || []).push({ url: B + doc, label: `Missouri SoS ${y} recount certification, ${doc} (scanned; figures transcribed from the image)` });
 
 for (const y of [2016, 2018, 2020, 2022, 2024]) {
   const gtUrl = B + GT[y], coUrl = B + CO[y];
@@ -119,17 +135,16 @@ for (const y of [2016, 2018, 2020, 2022, 2024]) {
   };
 
   if (y !== 2020) {
-    sources[y] = [gtSrc, coSrc];
+    sources[y] = [gtSrc, coSrc, ...(sources[y] || [])];
     for (const c of gt) {
       let o, d = null, office;
       const lm = c.office.match(/^State (Senator|Representative) - District (\d+)$/);
       if (lm) { o = lm[1] === 'Senator' ? 'u' : 'l'; d = lm[2]; office = 'STATE ' + lm[1].toUpperCase(); }
       else if (EXEC[c.office.toUpperCase()]) { o = 'x'; office = EXEC[c.office.toUpperCase()]; }
       else continue;
-      if (skip(y, o, d)) continue;
       if (c.bad) throw new Error(`${y} ${c.office}: unparsed text ${c.bad}`);
-      const sp = o === 'u' && senateSp(y, d);
-      for (const k of c.cands) b.add({ y, o, office, d, sp, name: k.name, party: k.party, votes: k.votes, writein: /^write-in$/i.test(k.party), src: gtSrc });
+      const sp = spDoc(y, o, d);
+      for (const k of c.cands) add({ y, o, office, d, sp, name: k.name, party: k.party, votes: k.votes, writein: /^write-in$/i.test(k.party), src: gtSrc });
       checks.push({ what: `${y} ${c.office}: candidates summed vs Total Votes`, ours: c.cands.reduce((a, k) => a + k.votes, 0), official: c.total });
       // second official file: county PDF Total row, candidate by candidate (same order as the grand totals)
       const cc = coBy.get(office + '|' + d);
@@ -148,7 +163,7 @@ for (const y of [2016, 2018, 2020, 2022, 2024]) {
       c.cands.forEach((k, i) => checks.push({ what: `${y} ${c.office} ${k.name}: grand total vs county PDF Total row`, ours: k.votes, official: r.cands[i].stated }));
     }
   } else {
-    sources[y] = [coSrc];
+    sources[y] = [coSrc, ...(sources[y] || [])];
     // Where the county PDF's header columns cannot be split cleanly (names with inner gaps, names run together), the
     // header's own words are split using the word counts of the same contest's names in the Grand Totals file; names
     // and parties printed in the official county PDF are what is kept.
@@ -157,7 +172,6 @@ for (const y of [2016, 2018, 2020, 2022, 2024]) {
     for (const c of co) {
       const office = EXEC[c.office.toUpperCase()] || c.office.toUpperCase();
       const o = c.office === 'State Senator' ? 'u' : c.office === 'State Representative' ? 'l' : 'x';
-      if (skip(y, o, c.d)) continue;
       let dict = null;
       const segs = [...c.segs.values()];
       const ncols = segs.reduce((a, s) => a + s.total.length, 0) - 1;
@@ -173,9 +187,9 @@ for (const y of [2016, 2018, 2020, 2022, 2024]) {
       }
       const r = coCands(c, dict);
       if (r.err) throw new Error(`2020 ${c.office} ${c.d}: ${r.err}`);
-      const sp = o === 'u' && senateSp(y, c.d);
+      const sp = spDoc(y, o, c.d);
       for (const k of r.cands) {
-        b.add({ y, o, office, d: c.d, sp, name: k.name, party: k.party, votes: k.votes, writein: /^write-in$/i.test(k.party), src: coSrc });
+        add({ y, o, office, d: c.d, sp, name: k.name, party: k.party, votes: k.votes, writein: /^write-in$/i.test(k.party), src: coSrc });
         checks.push({ what: `2020 ${c.office} ${c.d || ''} ${k.name}: county rows summed vs Total row`, ours: k.votes, official: k.stated });
       }
       checks.push({ what: `2020 ${c.office} ${c.d || ''}: candidates summed vs Total column`, ours: r.cands.reduce((a, k) => a + k.votes, 0), official: r.totalCol.stated });
@@ -183,4 +197,4 @@ for (const y of [2016, 2018, 2020, 2022, 2024]) {
   }
 }
 
-write(st, { authority: 'Missouri Secretary of State, Elections Division (returns certified by the Board of State Canvassers)', sources, contests: b.contests(), checks });
+write(st, { authority: 'Missouri Secretary of State, Elections Division (returns certified by the Board of State Canvassers)', sources, contests: b.contests(), checks, notes });

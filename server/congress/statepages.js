@@ -25,6 +25,7 @@ function sub(st, on) {
   if (n.bills) links.push([b + '/bills', 'Bills', on === 'bills'], [b + '/tracker', 'Bill Tracker', on === 'tracker']);
   if (n.votes) links.push([b + '/votes', 'Votes', on === 'votes']);
   if (require('./stateelections').has(st)) links.push([b + '/elections', 'Elections', on === 'elections']);
+  if (require('./statefinance').has(st)) links.push([b + '/money', 'Money', on === 'money']);
   if (g && g.committees.length) links.push([b + '/committees', 'Committees', on === 'committees']);
   if ((D.states[st] || []).length) links.push([b + '#congress', 'In Congress', false]);
   if (require('./statehow').has(st)) links.push([b + '/how-it-works', 'How It Works', on === 'how']);
@@ -93,7 +94,7 @@ function hub(st, delegationHtml = '', billsHtml = '') {
   const body = `<div class="wrap st-hub">
   <h1>${esc(name)}</h1>
   <p class="lede">${gov ? `${esc(officeTitle(gov))} ${esc(gov.name)}, ` : ''}${chambers.map(ch => `the ${ch.seats}-seat ${esc(ch.name)}`).join(' and ')}${cong.length ? `${chambers.length ? ', and ' : ''}${cong.length} members of Congress` : ''}.</p>
-  ${exec.length ? `<section id="officials" class="sec"><h2>${offWord}</h2><ul class="cards">${exec.map(p => `<li>${stateLink(p)}</li>`).join('')}</ul></section>` : ''}
+  ${exec.length ? `<section id="officials" class="sec"><h2>${offWord}</h2><ul class="cards">${exec.map(p => `<li>${stateLink(p)}</li>`).join('')}</ul>${g.incoming && g.incoming.length ? `<p class="sub">Elected November 3, 2026: ${g.incoming.map(x => `${esc(x.name)}${x.party ? ` (${esc(x.party)})` : ''}, ${esc(x.office)}${x.takes && /^\d{4}-\d{2}-\d{2}$/.test(x.takes) ? `, takes office ${date(x.takes)}` : ''}`).join('; ')}.</p>` : ''}</section>` : ''}
   ${chambers.length ? `<section id="legislature" class="sec"><h2>${st === 'DC' ? 'Council of the District of Columbia' : esc(name) + ' ' + (LEGISLATURE[st] || legWord)}</h2>
     <div class="ch-grid st-ch${chambers.length === 1 ? ' one' : ''}">${chambers.map(ch => `<figure><figcaption><a href="#${ch.role}">${esc(ch.name)}</a> <span>${esc(tally(ch))}</span></figcaption>${chamberChart(ch)}</figure>`).join('')}</div>
     <p class="ch-key"><span><i class="fD"></i>Democrat</span><span><i class="fR"></i>Republican</span><span><i class="fI"></i>Independent</span>${chambers.some(ch => ch.members.some(p => p.party === 'O' || p.party === 'L')) ? '<span><i class="fO"></i>Other</span>' : ''}${chambers.some(ch => ch.vacancies.length) ? '<span><i class="fv"></i>Vacant</span>' : ''}</p>
@@ -246,6 +247,7 @@ function sitemapPaths() {
   for (const [st, g] of Object.entries(S.byState)) { out.push(...g.leg.map(shref), ...g.exec.map(shref));
     if (SB.counts(st).bills) out.push(`${base(st)}/bills`, `${base(st)}/tracker`);
     if (require('./stateelections').has(st)) out.push(`${base(st)}/elections`);
+    if (require('./statefinance').has(st)) out.push(`${base(st)}/money`);
     if (require('./statehow').has(st)) out.push(`${base(st)}/how-it-works`); if (g.committees.length) out.push(`${base(st)}/committees`, ...Object.values(S.committees).filter(c => c.state === st).map(c => `${base(st)}/committee/${c.id}`)); }
   return out;
 }

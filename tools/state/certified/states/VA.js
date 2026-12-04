@@ -2,7 +2,7 @@
 // Virginia: Department of Elections precinct results CSVs for the November general elections (apps.elections.virginia.gov
 // SBE_CSV). Virginia elects the General Assembly and its statewide executives in odd years, so the even-year November
 // ballots carry only special elections for vacant legislative seats (2016: Senate 1 and 5, House 77 and 93; 2018: House 8;
-// 2020: House 29); all are flagged sp. Contests are built by summing the precinct rows and checked, candidate by candidate
+// 2020: House 29). None is flagged sp: the official files' office titles ("Member House of Delegates") do not say special. Contests are built by summing the precinct rows and checked, candidate by candidate
 // plus write-ins and total votes, against the district totals the Department of Elections states for the same contests in
 // its Elections Database (historical.elections.virginia.gov).
 // Left out: 2022 and 2024 (no state legislative or statewide executive contests on the ballot), 2026 (House 20 special,
@@ -30,7 +30,7 @@ for (const y of [2016, 2018, 2020]) {
     const d = String(+r[ix.DistrictName]), office = o === 'u' ? 'MEMBER SENATE OF VIRGINIA' : 'MEMBER HOUSE OF DELEGATES';
     const wi = r[ix.WriteInVote] === '1';
     const name = wi ? 'Write-ins' : [r[ix.FirstName], r[ix.MiddleName], r[ix.LastName], r[ix.Suffix]].filter(x => x && x.trim()).join(' ');
-    b.add({ y, o, office, d, sp: true, name, party: r[ix.Party], votes: r[ix.TOTAL_VOTES], writein: wi, src });
+    b.add({ y, o, office, d, name, party: r[ix.Party], votes: r[ix.TOTAL_VOTES], writein: wi, src });
     const k = `${y}|${o}|${d}`; if (!ours.has(k)) ours.set(k, { cand: new Map(), last: new Map(), w: 0 });
     const t = ours.get(k), v = num(r[ix.TOTAL_VOTES]);
     if (wi) t.w += v; else { t.cand.set(name, (t.cand.get(name) || 0) + v); t.last.set(name, norm(r[ix.LastName])); }

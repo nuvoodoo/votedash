@@ -258,6 +258,17 @@
  },
  {
   "state": "AZ",
+  "office": "Lieutenant Governor",
+  "incoming": {
+   "name": "John Giles",
+   "party": "No party preference",
+   "takes_office": "2027-01-04",
+   "source": "https://ballotpedia.org/John_Giles"
+  },
+  "verified": true
+ },
+ {
+  "state": "AZ",
   "office": "Secretary of State",
   "name": "Adrian Fontes",
   "party": "Democratic",
@@ -356,6 +367,17 @@
   "party": "Republican",
   "official_url": "https://www.azcc.gov/",
   "source": "https://www.azcc.gov/",
+  "verified": true
+ },
+ {
+  "state": "AZ",
+  "office": "Corporation Commissioner",
+  "incoming": {
+   "name": "Clara Pratte",
+   "party": "Democratic",
+   "takes_office": "2027-01-04",
+   "source": "https://ballotpedia.org/Arizona_Corporation_Commission_election,_2026"
+  },
   "verified": true
  },
  {
@@ -2634,6 +2656,17 @@
  },
  {
   "state": "OK",
+  "office": "Corporation Commissioner",
+  "incoming": {
+   "name": "Brad Boles",
+   "party": "Republican",
+   "takes_office": "2027-01-11",
+   "source": "https://ballotpedia.org/Brad_Boles"
+  },
+  "verified": true
+ },
+ {
+  "state": "OK",
   "office": "Lieutenant Governor",
   "name": "Matt Pinnell",
   "party": "Republican",
@@ -3032,6 +3065,17 @@
   "verified": true
  },
  {
+  "state": "SD",
+  "office": "Public Utilities Commissioner",
+  "incoming": {
+   "name": "Don Haggar",
+   "party": "Republican",
+   "takes_office": "2027-01-05",
+   "source": "https://ballotpedia.org/South_Dakota_Public_Utilities_Commission_election,_2026"
+  },
+  "verified": true
+ },
+ {
   "state": "TN",
   "office": "Governor",
   "name": "Bill Lee",
@@ -3168,6 +3212,17 @@
   "party": "Republican",
   "official_url": "https://www.rrc.texas.gov",
   "source": "https://ballotpedia.org/James_Wright_(Texas_Railroad_Commission)",
+  "verified": true
+ },
+ {
+  "state": "TX",
+  "office": "Railroad Commissioner",
+  "incoming": {
+   "name": "Jon Rosenthal",
+   "party": "Democratic",
+   "takes_office": "2027-01-01",
+   "source": "https://ballotpedia.org/Texas_Railroad_Commissioner_election,_2026"
+  },
   "verified": true
  },
  {

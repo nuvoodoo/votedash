@@ -2,11 +2,14 @@
 // Puerto Rico: Comisión Estatal de Elecciones (CEE), "Escrutinio General" (general canvass) result files, static XML
 // (ISO-8859-1) on elecciones{year}.ceepur.org. The 2016 and 2020 hosts serve an expired TLS certificate, so the files
 // are fetched once with certificate checking off into RAW/PR/{year}/ and read from there.
-// Contests: Governor; Senators by district (2 seats per senatorial district) and at large ("por Acumulación", 11 seats);
-// Representatives by district (1 seat) and at large (11 seats). Votes are summed over the precinct file (*_Precintos.xml)
-// and checked, candidate by candidate, against the totals the CEE states per district / island-wide (*_Distritos_*.xml,
-// *_Resumen.xml). Write-ins ("NOMINACIÓN DIRECTA") are taken from the district / island-wide result as stated.
-// General elections are held every four years (2016, 2020, 2024).
+// Every contest in the event's own menu (data/NAVIGATION.xml) is imported: Governor, Resident Commissioner, President
+// (2024 presidential vote), Senators and Representatives by district and at large ("por Acumulación"), Mayors and
+// Municipal Legislators per municipality, and the status plebiscite (2020, 2024).
+// Votes: summed over the precinct file (*_Precintos.xml) where the CEE posts one, checked candidate by candidate against
+// the totals it states per district / municipality / island-wide; otherwise the stated totals, checked against the
+// same contest's own result file. Write-ins ("NOMINACIÓN DIRECTA") are taken from the contest's result file as stated.
+// Seats: Senators by district 2 per district, at large 11 senators and 11 representatives (Constitution of Puerto Rico,
+// Art. III § 3; the result files do not print seat counts). Municipal legislature sizes are not printed: left unset.
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -30,6 +33,7 @@ const options = s => [...s.matchAll(/<option>([\s\S]*?)<\/option>/g)].map(m => (
 const groups = s => [...s.matchAll(/<group>([\s\S]*?)<\/group>/g)].map(m => ({ desc: es(tag(tag(m[1], 'name'), 'description')), link: es(tag(tag(m[1], 'name'), 'link')), opts: options(m[1]) }));
 // write-in count stated in a single result file's "OTROS VOTOS" table
 const writeIns = s => { const r = [...s.matchAll(/<row><desc><es>([^<]*)<\/es>[\s\S]*?<qty>(\d+)<\/qty><\/row>/g)].find(m => /^NOMINACI.N DIRECTA$/.test(m[1].trim())); return r ? Number(r[2]) : null; };
+const title = s => `${es(tag(s, 'title'))}, ${es(tag(s, 'subtitle'))}`;
 
 // sum precinct groups per contest: a precinct belongs to the contest whose candidate list it carries
 function precinctSums(precXml) {
@@ -43,48 +47,61 @@ function precinctSums(precXml) {
   return by;
 }
 
-const b = builder(st), checks = [], sources = {};
+const b = builder(st), checks = [], sources = {}, notes = [];
+// [file prefix, o, office, unit list file suffix (null = island-wide Resumen), seats, district or jurisdiction]
 const CONTESTS = [
-  // [file prefix, o, office, by district?, seats]
-  ['GOBERNADOR', 'x', 'GOVERNOR', false, 1],
-  ['SENADORES_POR_DISTRITO', 'u', 'STATE SENATOR', 'Distritos_Senatoriales', 2],
-  ['REPRESENTANTES_POR_DISTRITO', 'l', 'STATE REPRESENTATIVE', 'Distritos_Representativos', 1],
-  ['SENADORES_POR_ACUMULACION', 'u', 'STATE SENATOR', false, 11],
-  ['REPRESENTANTES_POR_ACUMULACION', 'l', 'STATE REPRESENTATIVE', false, 11],
+  ['GOBERNADOR', 'x', 'GOVERNOR', null, 1],
+  ['COMISIONADO_RESIDENTE', 'f', 'RESIDENT COMMISSIONER', null, 1],
+  ['PRESIDENTE', 'f', 'PRESIDENT', null, 1],
+  ['SENADORES_POR_DISTRITO', 'u', 'STATE SENATOR', 'Distritos_Senatoriales', 2, 'd'],
+  ['REPRESENTANTES_POR_DISTRITO', 'l', 'STATE REPRESENTATIVE', 'Distritos_Representativos', 1, 'd'],
+  ['SENADORES_POR_ACUMULACION', 'u', 'STATE SENATOR', null, 11],
+  ['REPRESENTANTES_POR_ACUMULACION', 'l', 'STATE REPRESENTATIVE', null, 11],
+  ['ALCALDES', 'k', 'MAYOR', 'Municipios', 1, 'jur'],
+  ['LEGISLADORES_MUNICIPALES', 'k', 'MUNICIPAL LEGISLATOR', 'Municipios', undefined, 'jur'],
+  ['PLEBISCITO', 'b', 'PLEBISCITE', null, 1],
 ];
 for (const y of Object.keys(EVENTS)) {
-  const Y = +y; sources[y] = [];
-  for (const [pre, o, office, byDist, mag] of CONTESTS) {
-    const precName = `${pre}_Precintos.xml`;
-    const sums = precinctSums(xml(y, precName));
-    const stated = []; // { d, opts, w, src }
-    if (byDist) {
-      const listName = `${pre}_${byDist}.xml`, list = xml(y, listName);
-      sources[y].push({ label: `CEE ${y} Escrutinio General, ${es(tag(list, 'title'))}, ${es(tag(list, 'subtitle'))}`, url: EVENTS[y] + listName });
-      for (const g of groups(list)) {
+  const Y = +y, el = `${y} Elecciones Generales (General Election)`; sources[y] = [];
+  const nav = xml(y, 'NAVIGATION.xml'), links = new Set([...nav.matchAll(/<link>([^<]*)<\/link>/g)].map(m => m[1].trim()));
+  for (const [pre, o, office, list, mag, unit] of CONTESTS) {
+    if (![...links].some(l => l.startsWith(pre + '_'))) continue; // not on this year's ballot
+    const precName = `${pre}_Precintos.xml`, hasPrec = links.has(precName);
+    const sums = hasPrec ? precinctSums(xml(y, precName)) : null;
+    if (hasPrec) sources[y].push({ label: `CEE ${y} Escrutinio General, ${pre.replace(/_/g, ' ')}, results by precinct`, url: EVENTS[y] + precName });
+    const stated = []; // { d, jur, opts, w, src, listOpts }
+    if (list) {
+      const listName = `${pre}_${list}.xml`, lx = xml(y, listName);
+      sources[y].push({ label: `CEE ${y} Escrutinio General, ${title(lx)}`, url: EVENTS[y] + listName });
+      for (const g of groups(lx)) {
         const one = xml(y, g.link);
-        // district: "San Juan I" (senatorial) or "Distrito Rep. 01" -> "01"
-        const d = /^Distrito Rep\. (\d+)$/.test(g.desc) ? g.desc.match(/(\d+)$/)[1] : g.desc;
-        stated.push({ d, opts: g.opts, w: writeIns(one), src: { url: EVENTS[y] + g.link, label: `CEE ${y} Escrutinio General, ${es(tag(one, 'title'))}, ${es(tag(one, 'subtitle'))}` } });
+        const src = { url: EVENTS[y] + g.link, label: `CEE ${y} Escrutinio General, ${title(one)}` };
+        // district: "San Juan I" (senatorial) or "Distrito Rep. 01" -> "01"; municipality as printed
+        const d = unit === 'd' ? (/^Distrito Rep\. (\d+)$/.test(g.desc) ? g.desc.match(/(\d+)$/)[1] : g.desc) : null;
+        stated.push({ d, jur: unit === 'jur' ? g.desc : null, opts: g.opts, oneOpts: options(one), w: writeIns(one), src });
       }
     } else {
       const resName = `${pre}_Resumen.xml`, res = xml(y, resName);
-      const src = { url: EVENTS[y] + resName, label: `CEE ${y} Escrutinio General, ${es(tag(res, 'title'))}, ${es(tag(res, 'subtitle'))}` };
+      const src = { url: EVENTS[y] + resName, label: `CEE ${y} Escrutinio General, ${title(res)}` };
       sources[y].push(src);
-      stated.push({ d: o === 'x' ? null : 'Acumulación', opts: options(res), w: writeIns(res), src });
+      stated.push({ d: o === 'b' ? es(tag(res, 'title')) : (o === 'u' || o === 'l') ? 'Acumulación' : null, opts: options(res), w: writeIns(res), src });
     }
-    sources[y].push({ label: `CEE ${y} Escrutinio General, ${pre.replace(/_/g, ' ')}, results by precinct`, url: EVENTS[y] + precName });
     for (const s of stated) {
-      const key = s.opts.map(x => x.name).sort().join('|');
-      const ours = sums.get(key);
-      if (!ours) { checks.push({ what: `${y} ${office} ${s.d || ''}: precinct rows found`, ours: 'none', official: 'stated' }); continue; }
+      const where = `${y} ${office} ${s.d || s.jur || ''}`.trim();
+      const ours = sums && sums.get(s.opts.map(x => x.name).sort().join('|'));
+      if (sums && !ours) checks.push({ what: `${where}: precinct rows found`, ours: 'none', official: 'stated' });
       for (const x of s.opts) {
-        b.add({ y: Y, o, office, d: s.d, mag, name: x.name, party: x.party, votes: ours.get(x.name), src: s.src });
-        checks.push({ what: `${y} ${office} ${s.d || ''} ${x.name}: precinct rows summed vs stated total`, ours: ours.get(x.name), official: x.votes });
+        const v = ours ? ours.get(x.name) : x.votes;
+        b.add({ y: Y, el, o, office, d: s.d, jur: s.jur, mag, name: x.name, party: x.party, votes: v, src: s.src });
+        if (ours) checks.push({ what: `${where} ${x.name}: precinct rows summed vs stated total`, ours: v, official: x.votes });
+        if (s.oneOpts) {
+          const one = s.oneOpts.find(k => k.name === x.name);
+          checks.push({ what: `${where} ${x.name}: ${list} list vs the contest's own result file`, ours: x.votes, official: one ? one.votes : 'missing' });
+        }
       }
-      if (s.w != null) b.add({ y: Y, o, office, d: s.d, mag, name: 'NOMINACIÓN DIRECTA', votes: s.w, writein: true, src: s.src });
+      if (s.w != null) b.add({ y: Y, el, o, office, d: s.d, jur: s.jur, mag, name: 'NOMINACIÓN DIRECTA', votes: s.w, writein: true, src: s.src });
     }
   }
 }
 
-write(st, { authority: 'Comisión Estatal de Elecciones de Puerto Rico (CEE)', sources, contests: b.contests(), checks });
+write(st, { authority: 'Comisión Estatal de Elecciones de Puerto Rico (CEE)', sources, contests: b.contests(), checks, notes });

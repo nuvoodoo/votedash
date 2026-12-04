@@ -60,7 +60,7 @@ for (const F of FILES) {
   for (const [cid, c] of off) {
     const k = classify(String(c.office)); if (!k) continue;
     const m = ours.get(cid) || new Map();
-    const what = `${F.el} ${c.office}`;
+    const what = `${F.y} ${F.el} ${c.office}`;
     for (const [ch, e] of c.cand) checks.push({ what: `${what} ${e.name}`, ours: m.get(ch) || 0, official: e.v });
     checks.push({ what: `${what} total`, ours: [...m.values()].reduce((a, v) => a + v, 0), official: c.total });
     // each county/precinct: candidate votes add up to that unit's stated Total Votes row
@@ -70,7 +70,7 @@ for (const F of FILES) {
     for (const [unit, t] of u) { units++; if (perUnit.get(unit) === t) unitsOk++; }
     checks.push({ what: `${what} ${unitSheet.split(' ')[0].toLowerCase()} rows adding up to their stated totals`, ours: unitsOk, official: units });
   }
-  for (const cid of ours.keys()) if (!off.has(cid)) checks.push({ what: `${F.el} contest ${cid} in Total Votes sheet`, ours: 1, official: 0 });
+  for (const cid of ours.keys()) if (!off.has(cid)) checks.push({ what: `${F.y} ${F.el} contest ${cid} in Total Votes sheet`, ours: 1, official: 0 });
   (sources[F.y] ||= []).push({ label: src.label, url }, { label: `Georgia Secretary of State results site, ${F.label}`, url: SITE + F.el });
 }
 

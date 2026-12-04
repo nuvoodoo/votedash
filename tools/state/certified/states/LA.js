@@ -1,6 +1,6 @@
 'use strict';
 // Louisiana: Secretary of State, Elections Division (voterportal.sos.la.gov). LA elects its legislature and statewide
-// executives in odd years, so the even-year November ballots (and their December runoffs) carry only special elections.
+// executives in odd years; the official race titles of the even-year ballots do not say special, so no contest is flagged sp.
 // Votes: the per-race precinct CSVs (precincts + early voting rows). Checks: the "Total Votes" row of each race in the
 // official whole-election workbook (sheet Multi-Parish(Parish)). Only elections the site flags ResultsOfficial = 1.
 const { get, text, csv, xlsx, builder, write, num } = require('../lib');
@@ -40,15 +40,15 @@ for (const [dt, runoff] of DATES) {
     const sum = cands.map(() => 0);
     for (const x of rows.slice(1)) {
       if (sp(x[0]) !== r.title) throw new Error(`${r.id}: row for ${x[0]}`);
-      cands.forEach((c, i) => { const v = num(x[4 + i]); sum[i] += v; b.add({ y, o: r.o, office: r.office, d: r.d, sp: true, runoff: !!runoff, name: c.name, party: c.party, votes: v, src }); });
+      cands.forEach((c, i) => { const v = num(x[4 + i]); sum[i] += v; b.add({ y, o: r.o, office: r.office, d: r.d, runoff: !!runoff, name: c.name, party: c.party, votes: v, src }); });
     }
     // stated totals: the row "Total Votes" under this race's title and candidate row in the workbook
     const i = sheet.findIndex(x => sp(x[0]) === r.title);
-    if (i < 0) { checks.push({ what: `${date} ${r.title}: race missing from workbook`, ours: 1, official: 0 }); continue; }
+    if (i < 0) { checks.push({ what: `${y} ${date} ${r.title}: race missing from workbook`, ours: 1, official: 0 }); continue; }
     const names = sheet[i + 1].map(sp), tot = sheet[i + 2];
     if (sp(tot[0]) !== 'Total Votes') throw new Error(`${r.title}: no Total Votes row`);
-    h.slice(4).forEach((c, k) => { const j = names.indexOf(sp(c)); checks.push({ what: `${date} ${r.title} ${sp(c)}`, ours: sum[k], official: j < 0 ? null : num(tot[j]) }); });
-    checks.push({ what: `${date} ${r.title}: number of candidates`, ours: cands.length, official: names.filter(Boolean).length });
+    h.slice(4).forEach((c, k) => { const j = names.indexOf(sp(c)); checks.push({ what: `${y} ${date} ${r.title} ${sp(c)}`, ours: sum[k], official: j < 0 ? null : num(tot[j]) }); });
+    checks.push({ what: `${y} ${date} ${r.title}: number of candidates`, ours: cands.length, official: names.filter(Boolean).length });
   }
 }
 for (const l of left) console.error('left out: ' + l);

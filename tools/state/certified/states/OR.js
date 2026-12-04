@@ -265,17 +265,18 @@ for (const [y, uri] of Object.entries(DOCS)) {
         if (!sources[y].some(s => s.url === u)) sources[y].push({ url: u, label: `Oregon SoS records, ${y} General Election Precinct Level Results by County (county precinct reports)` });
       }
     }
-    if (!c.total && !fig) { (dropped[y] = dropped[y] || []).push(`${c.title} ${c.district} (${county})`); continue; }
+    // no second figure (no county report posted, or the county's file is a scan not yet read): ships unchecked
+    if (!c.total && !fig) (dropped[y] = dropped[y] || []).push(`${c.title} ${c.district} (${county})`);
     for (let i = 0; i < cols; i++) {
       const wi = misc && i === n, name = names[i];
       b.add({ y: Y, o, office, d: o === 'x' ? null : c.district, sp: c.sp, name, party: wi ? '' : cand[i].party, votes: sums[i], writein: wi, src });
       if (c.total) checks.push({ what: `${where} ${name}: county rows summed vs Total row`, ours: sums[i], official: c.total[i] });
-      else checks.push({ what: `${where} ${name}: abstract ${county} row vs ${county} County precinct report (${cf[0]}) total`, ours: sums[i], official: fig.has(name) ? fig.get(name) : 'missing' });
+      else if (fig) checks.push({ what: `${where} ${name}: abstract ${county} row vs ${county} County precinct report (${cf[0]}) total`, ours: sums[i], official: fig.has(name) ? fig.get(name) : 'missing' });
     }
   }
 }
 
-// districts inside one county with no second official figure: left out
-for (const [y, list] of Object.entries(dropped)) console.log(`OR ${y}: left out (no second official figure): ${list.join('; ')}`);
+// districts inside one county with no second official figure: shipped without a check
+for (const [y, list] of Object.entries(dropped)) console.log(`OR ${y}: no second official figure (unchecked): ${list.join('; ')}`);
 
 write(st, { authority: 'Oregon Secretary of State, Elections Division', sources, contests: b.contests(), checks });
