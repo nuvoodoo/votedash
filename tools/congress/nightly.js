@@ -88,6 +88,8 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
   run('industries.js');
   run('../state/people.js');
   run('../state/zips.js');
+  // state bills and roll calls: Open States' monthly dump, read in two halves to fit in memory; skipped when unchanged
+  for (const part of ['1/2', '2/2']) { try { run('../state/bills.js', ['--part=' + part]); } catch (e) { log('state bills step failed, keeping current files:', e.message); steps.push(['state bills ' + part, 'kept previous']); } }
   // caucus rosters come from many house.gov and caucus sites; one refusing must not cost the night
   try { run('caucuses.js', ['--refresh']); } catch (e) { log('caucuses step failed, keeping current caucuses:', e.message); steps.push(['caucuses.js', 'kept previous']); }
   // A full Congressional Record fetch (empty cache) can outlast the step timeout. The cache is

@@ -4,6 +4,7 @@
 const D = require('./data');
 const H = require('./html');
 const ST = require('./state');
+const SB = require('./statebills');
 const { esc, date, ord, PARTY, layout, SITE, personLink } = H;
 const { S, memberTitle, chamberName } = ST;
 
@@ -16,6 +17,9 @@ function sub(st, on) {
   links.push([b, D.STATES[st], on === 'hub']);
   if (g && g.exec.length) links.push([b + '#officials', st === 'DC' ? 'Elected Officials' : 'Statewide Officials', false]);
   if (g && g.leg.length) links.push([b + '#legislature', st === 'DC' ? 'Council' : 'Legislature', false]);
+  const n = SB.counts(st);
+  if (n.bills) links.push([b + '/bills', 'Bills', on === 'bills']);
+  if (n.votes) links.push([b + '/votes', 'Votes', on === 'votes']);
   if (g && g.committees.length) links.push([b + '/committees', 'Committees', on === 'committees']);
   if ((D.states[st] || []).length) links.push([b + '#congress', 'In Congress', false]);
   return links;
@@ -68,7 +72,7 @@ const tally = ch => {
 const LEGISLATURE = { CA: 'Legislature', NE: 'Legislature', DC: 'Council', PR: 'Legislative Assembly', MA: 'General Court', NH: 'General Court', ND: 'Legislative Assembly', OR: 'Legislative Assembly', MT: 'Legislature' };
 
 // ---------------- hub ----------------
-function hub(st, delegationHtml = '') {
+function hub(st, delegationHtml = '', billsHtml = '') {
   const name = D.STATES[st]; if (!name) return null;
   const g = S.byState[st], cong = (D.states[st] || []).filter(p => p.status !== 'elect');
   if (!g && !cong.length) return null;
@@ -88,6 +92,7 @@ function hub(st, delegationHtml = '') {
     <div class="ch-grid st-ch${chambers.length === 1 ? ' one' : ''}">${chambers.map(ch => `<figure><figcaption><a href="#${ch.role}">${esc(ch.name)}</a> <span>${esc(tally(ch))}</span></figcaption>${chamberChart(ch)}</figure>`).join('')}</div>
     <p class="ch-key"><span><i class="fD"></i>Democrat</span><span><i class="fR"></i>Republican</span><span><i class="fI"></i>Independent</span>${chambers.some(ch => ch.members.some(p => p.party === 'O' || p.party === 'L')) ? '<span><i class="fO"></i>Other</span>' : ''}${chambers.some(ch => ch.vacancies.length) ? '<span><i class="fv"></i>Vacant</span>' : ''}</p>
     ${chambers.map(ch => `<h3 id="${ch.role}">${esc(ch.name)}</h3>${roster(ch)}`).join('')}</section>` : ''}
+  ${billsHtml}
   ${g && g.committees.length ? `<section id="committees" class="sec"><h2><a href="${base(st)}/committees">Committees</a></h2><ul class="names cols3">${g.committees.slice(0, 18).map(c => `<li><a href="${base(st)}/committee/${c.id}">${esc(c.name)}</a> <small>${esc(cmChamber(c))}</small></li>`).join('')}</ul>${g.committees.length > 18 ? `<p><a class="more" href="${base(st)}/committees">All ${g.committees.length} committees</a></p>` : ''}</section>` : ''}
   ${delegationHtml ? `<section id="congress" class="sec"><h2>In Congress</h2>${delegationHtml}</section>` : ''}
   </div>`;
@@ -99,7 +104,7 @@ const officeTitle = ST.officeTitle;
 const cmChamber = c => c.chamber === 'upper' ? 'Senate' : c.chamber === 'lower' ? chamberName(c.state, 'lower') : c.chamber === 'legislature' ? 'Joint' : '';
 
 // ---------------- officeholder ----------------
-function person(st, slug) {
+function person(st, slug, recordHtml = '') {
   const p = S.bySlug.get(st + '/' + slug); if (!p) return null;
   const g = S.byState[st];
   const ch = p.kind === 'leg' ? g.chambers[p.role] : null;
@@ -121,6 +126,7 @@ function person(st, slug) {
   const sections = [];
   if (offices.length || p.email) sections.push(`<section class="sec"><h2>Contact</h2><div class="st-offices">${offices.map(o => `<div><h3>${o.k === 'capitol' ? 'Capitol office' : o.k === 'district' ? 'District office' : 'Office'}</h3>${o.a ? `<p>${esc(o.a).replace(/;\s*/g, '<br>')}</p>` : ''}${o.v ? `<p><a href="tel:${esc(o.v.replace(/[^\d+]/g, ''))}">${esc(o.v)}</a></p>` : ''}</div>`).join('')}${p.email ? `<div><h3>Email</h3><p><a href="mailto:${esc(p.email)}">${esc(p.email)}</a></p></div>` : ''}</div></section>`);
   if (cms.length) sections.push(`<section class="sec"><h2>Committees</h2><ul class="plain st-cms">${cms.map(({ c, r }) => `<li><a href="${base(st)}/committee/${c.id}">${esc(c.name)}</a>${cmLabel(r) ? ` <span class="tag">${esc(cmLabel(r))}</span>` : ''}${c.sub && c.parent && S.committees[c.parent] ? ` <small>Subcommittee of ${esc(S.committees[c.parent].name)}</small>` : ` <small>${esc(cmChamber(c))}</small>`}</li>`).join('')}</ul></section>`);
+  if (recordHtml) sections.push(recordHtml);
   if (p.terms.length) sections.push(`<section class="sec"><h2>Service</h2><ul class="plain st-terms">${[...p.terms].sort((a, b) => (b.start || '').localeCompare(a.start || '')).map(t => `<li><b>${esc(t.type === 'upper' || t.type === 'lower' || t.type === 'legislature' ? chamberName(st, t.type) + (t.district ? ', ' + distLabel({ district: t.district }) : '') : officeTitle({ role: t.type, state: st, office: t.office }))}</b><small>${t.start ? date(t.start) : ''}${t.start || t.end ? ' to ' : ''}${!t.start && !t.end ? '' : t.end ? (t.end > new Date().toISOString().slice(0, 10) ? 'term ends ' + date(t.end) : date(t.end)) : 'present'}</small></li>`).join('')}</ul></section>`);
 
   const rail = [];
@@ -234,4 +240,4 @@ function sitemapPaths() {
   return out;
 }
 
-module.exports = { hub, person, committeeList, committee, states, findSection, searchState, stateLink, shref, sitemapPaths, memberTitle };
+module.exports = { sub, hub, person, committeeList, committee, states, findSection, searchState, stateLink, shref, sitemapPaths, memberTitle };

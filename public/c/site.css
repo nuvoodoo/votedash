@@ -1003,3 +1003,11 @@ ul.names.cols3{columns:3 260px;column-gap:28px}ul.names.cols3 li{break-inside:av
 .st-offices{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px 28px}.st-offices h3{font:600 15px var(--sans);margin:0 0 4px}.st-offices p{margin:0 0 4px}
 .st-cms li,.st-terms li{padding:6px 0;border-bottom:1px solid var(--rule)}.st-cms small,.st-terms small{color:var(--muted);display:block;font-size:13px}
 .st-cms .tag{font:600 12px var(--sans);color:var(--treasury);text-transform:uppercase;letter-spacing:.04em;margin-left:6px}
+
+/* state bills and roll calls */
+.st-bs{display:inline-block;font:700 11px/18px var(--sans);padding:0 6px;border-radius:3px;margin-right:6px;background:var(--soft);color:var(--bronze);vertical-align:1px}
+.st-bs.s-law{background:var(--yea);color:#fff}.st-bs.s-vetoed,.st-bs.s-failed{background:var(--nay);color:#fff}.st-bs.s-governor,.st-bs.s-passed{background:var(--treasury);color:var(--treasury-ink)}
+.st-blist a{grid-template-columns:1fr}
+.st-find{display:flex;gap:8px;margin:8px 0 16px;max-width:560px}.st-find input{flex:1;min-width:0}
+.st-acts td:first-child{white-space:nowrap}.st-acts td:nth-child(2){white-space:nowrap;color:var(--muted)}
+.rolls .rr-meta .vc{margin-right:6px}
