@@ -21,7 +21,7 @@ for (const f of fs.existsSync(DATA) ? fs.readdirSync(DATA).filter(f => /^[A-Z]{2
   const s = JSON.parse((f.endsWith('.gz') ? zlib.gunzipSync(raw) : raw).toString('utf8'));
   const filers = s.filers.map(x => ({ id: x.id && ids.has(x.id) ? x.id : null, name: x.name, office: x.office || null, district: x.district || null, party: x.party || null,
     committee: x.committee || null, cycle: x.cycle || s.cycle || null, from: x.from || null, to: x.to || null, raised: x.raised ?? null, spent: x.spent ?? null, cash: x.cash ?? null,
-    top: x.top || null, kinds: x.kinds || null, contributors: x.contributors || null, payees: x.payees || null, issues: x.issues || null, src: x.src || null }));
+    top: x.top || null, type: x.type || null, local: x.local || null, kinds: x.kinds || null, contributors: x.contributors || null, payees: x.payees || null, issues: x.issues || null, src: x.src || null }));
   filers.sort((a, b) => (b.to || '').localeCompare(a.to || '') || (b.raised || 0) - (a.raised || 0));
   filers.forEach((x, i) => { if (x.id) (people[x.id] ||= { st: s.state, f: [] }).f.push(i); });
   // {ST}.json: every filer's totals (light, loaded per page); {ST}.detail.gz: each filer's full contributor and payee lists as its own
