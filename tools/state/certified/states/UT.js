@@ -220,4 +220,8 @@ notes.push(
   { y: 2020, text: 'Utah House District 40: the canvass prints a Contest Sum of 19,102, which leaves out the 7 votes it lists for write-in candidate David A Else (candidate totals add to 19,109).' },
 );
 
+// every other contest the state's results site publishes for 2023-2026 (county offices, school boards, single-county
+// legislative districts, municipal races, local questions)
+require('./UT_api')({ b, checks, sources, notes, contests: b.contests() });
+
 write(ST, { authority: 'Utah Lieutenant Governor, Office of Elections (State Board of Canvassers)', sources, contests: b.contests(), checks, notes });
