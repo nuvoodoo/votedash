@@ -236,9 +236,19 @@ function apiElection(id, tag, { host = 'https://electionresults.ri.gov', primary
     if (PARTY[pp]) primary = PARTY[pp];
     else if (primaryElection || /\bPrimary\b/i.test(title)) primary = 'nonpartisan';
     title = title.replace(/^(DEM|REP)\s+/, '');
-    const locs = d.breakdownResults.map(br => txt(br.locality.name));
+    // the local special elections break down by precinct (no locality); statewide ones by city/town
+    const locs = d.breakdownResults.map(br => br.locality ? txt(br.locality.name) : null).filter(Boolean);
+    if (process.env.RI_DEBUG) console.log(tag, '|', txt(it.name), '|', locs.length, d.breakdownResults.length, d.breakdownResults.slice(0, 2).map(br => txt((br.precinct || {}).name)).join(' ; '));
     locs.forEach(l => LOCALITIES.add(l));
     if ((m = title.match(/^([A-Z][A-Za-z. ]+?):\s*(.+)$/)) && locs.includes(m[1])) { jur = m[1]; title = m[2]; }
+    title = title.replace(/^(Non-?Partisan|Democratic|Republican)\s*-\s*/i, '');
+    if (!jur && !locs.length) {
+      // a precinct-level local election: the municipality is the longest city/town printed in the contest title, else the
+      // one in the election's own name; "Local Question - X" names its district (e.g. CHARIHO) directly
+      const inT = s => [...LOCALITIES].filter(l => new RegExp(`(^|[^A-Za-z])${l}([^A-Za-z]|$)`, 'i').test(s)).sort((p, q) => q.length - p.length);
+      const lq = title.match(/^Local Question\s*-\s*(.+)$/i);
+      if (lq) { jur = inT(lq[1])[0] || lq[1].trim(); title = 'Local Question'; } else jur = inT(title)[0] || (inT(ename).length === 1 ? inT(ename)[0] : null);
+    }
     const towns = jur ? [jur] : locs;
     const q = it.contestType === 'BallotMeasure';
     const cl = classify(title, { towns, dn: '', q, trunc: false });
@@ -248,11 +258,11 @@ function apiElection(id, tag, { host = 'https://electionresults.ri.gov', primary
     for (const o of d.summaryResults.ballotOptions) {
       const wi = !!o.isWriteIn, name = wi ? 'Write-in' : optName(o);
       const sum = d.breakdownResults.reduce((a, br) => {
-        const x = br.ballotOptions.filter(z => z.id === o.id); if (x.length !== 1) throw new Error(`${el} ${title}: ${name} missing in ${txt(br.locality.name)}`);
+        const x = br.ballotOptions.filter(z => z.id === o.id); if (x.length !== 1) throw new Error(`${el} ${title}: ${name} missing in ${br.locality ? txt(br.locality.name) : txt(br.precinct.name)}`);
         return a + x[0].voteCount;
       }, 0);
       b.add({ y, el, status, o: cl.o, office: cl.office, d: cl.d, jur: cl.jur, sp, primary, mag, name, party: wi || cl.o === 'b' ? '' : (o.party && o.party.abbreviation) || '', votes: sum, writein: wi, src });
-      checks.push({ what: `${y} ${el} ${txt(it.name)} ${name} (sum of ${d.breakdownResults.length} cities/towns)`, ours: sum, official: o.voteCount });
+      checks.push({ what: `${y} ${el} ${txt(it.name)} ${name} (sum of ${d.breakdownResults.length} ${locs.length ? 'cities/towns' : 'precincts'})`, ours: sum, official: o.voteCount });
     }
     const tot = d.summaryResults.ballotOptions.reduce((a, o) => a + o.voteCount, 0);
     checks.push({ what: `${y} ${el} ${txt(it.name)} contest total`, ours: tot, official: d.voteTotal });
@@ -264,6 +274,10 @@ function apiElection(id, tag, { host = 'https://electionresults.ri.gov', primary
 // 2026 statewide primary and general (the Board's official results; the old ri.gov data files are not published for 2026)
 apiElection('RI2026StatewidePrimary', '2026p', { primaryElection: true });
 apiElection('2026StatewideGeneralElection', '2026');
+
+// local and legislative special elections the Board lists on its results site (jurisdiction listing
+// https://electionresults.ri.gov/results/public/api/jurisdictions/rhodeisland), 2024-2026
+for (const [id, tag] of [['woonspec24', '2024w'], ['kingstownspec24', '2024k'], ['cranstonspec24', '2024c'], ['glocesterspec24', '2024g'], ['spec25', '2025a'], ['specaug25', '2025b'], ['westwarwickspec25', '2025c'], ['decspec25', '2025d'], ['febspec26', '2026f']]) apiElection(id, tag);
 
 if (process.env.RI_DEBUG) console.log([...NOTOWN].join('\n'));
 write(ST, { authority: 'Rhode Island Board of Elections', sources, contests: b.contests(), checks, notes });
