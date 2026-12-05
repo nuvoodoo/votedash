@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // Maryland: State Board of Elections. Every general and primary 2016-2026 (MD holds state elections only in even years;
 // odd-year elections in MD are municipal or special and are handled below). Votes come from the official election-data
 // CSVs, one per county (candidate files with every contest on the county's ballot: federal, state, judicial, county, municipal,
@@ -41,7 +41,7 @@ const WI = /^other write-?ins?$/i;
 // ---- official results pages: { h1, contests: [{ title, d, mag, party, yesno, rows: [[name, total]], total }] }
 function resultsPage(f) {
   const t = text(f), h1 = html((t.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1] || '');
-  const out = []; let lines = [], title = null, d = null;
+  const out = []; let lines = [], title = null, d = null, jctx = null; // jctx: county heading of the local-question page section
   for (const m of t.replace(/<script[\s\S]*?<\/script>/gi, '').matchAll(/<h([2-5])[^>]*>([\s\S]*?)<\/h\1>|<table([^>]*)>([\s\S]*?)<\/table>/gi)) {
     if (m[2] != null) { for (const l of m[2].split(/<br\s*\/?>/i).map(html).filter(Boolean)) lines.push(l); continue; }
     if (/noBorders|Election Results Header/i.test(m[3])) continue;
@@ -54,12 +54,19 @@ function resultsPage(f) {
       else if (/^\(.*precincts reported\)$|^County Break ?Down$|^View Question Text$|^\(For continuance in office\)$|^Results by County$/i.test(l)) continue;
       else tl.push(l.replace(/\s*(County Break ?Down|View Question Text)\s*/gi, ' ').trim());
     }
-    if (tl.length) { title = tl.join(' / '); d = null; }
+    // a county heading above a table: the county part of a multi-county district, or (local-question pages) the county the following questions belong to
+    let jhere = null; for (const l of lines) { const cn = typeof countyOf === 'function' ? countyOf(l) : null; if (cn) jhere = cn; }
+    if (jhere) jctx = jhere;
+    if (tl.length) { title = tl.join(' / '); if (!(nd === undefined && tl.length === 1 && countyOf(tl[0]) && d != null)) d = null; } // a table headed only by a county is that county's residency seat of the district above
     if (nd !== undefined) d = nd;
     lines = [];
-    const c = { title, d, mag, party, yesno, rows: [], total: null };
+    // county pages print no "District" heading line for a district contest; the table's own summary names it ("House of Delegates District 36(Cecil County)")
+    let dd = d; if (d == null) { const sm = m[3].match(/summary="[^"]*?\bDistrict\s+(\d[0-9A-Za-z-]*?)(?:\(|\s|\.|")/i); if (sm) dd = sm[1]; }
+    if (dd == null && title) { const jm = title.match(/Judicial Circuit\s+(\d+)/i); if (jm) dd = jm[1]; } // a judicial circuit's page names its number in the heading
+    const c = { title, d: dd, mag, party, yesno, jur: jhere || (/Questions/i.test(h1) ? jctx : null), rows: [], total: null };
     for (const r of m[4].matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)) {
       const cells = [...r[1].matchAll(/<t([hd])[^>]*>([\s\S]*?)<\/t\1>/gi)].map(x => html(x[2]));
+      const pm = cells.length && cells[0].match(/^Precinct\s+(\d{3})-(\d{3})$/i); if (pm) c.pct = pm[1] + ' ' + pm[2]; // Garrett 2016: one table per precinct-level question
       if (!cells.length || cells.some(x => /^(Total|Name)$/i.test(x))) continue;
       const name = cells.find(x => x !== ''); if (name == null) continue;
       const tot = num(cells[cells.length - 2]);
@@ -177,28 +184,38 @@ for (const e of E) {
     let cands;
     const qm = (pc.title || '').match(/Question\s+([A-Z0-9-]+)\b/);
     if (qm && !pc.yesno && (/question/i.test(p.what) || named.every(([n]) => /^(for|against)\b/i.test(n)) || named.length === 3)) {
-      cands = list.filter(c => c.q && c.d === 'Question ' + qm[1] && inScope(c) && c.rows.size === pc.rows.length);
+      cands = list.filter(c => c.q && c.d === 'Question ' + qm[1] + (pc.pct ? ' ' + pc.pct : '') && inScope(c) && c.rows.size >= pc.rows.length);
+      if (cands.length > 1 && pc.jur && !p.county) { const f2 = cands.filter(c => c.jur === pc.jur); if (f2.length) cands = f2; }
+      if (cands.length > 1) { const ex = cands.filter(c => c.rows.size === pc.rows.length); if (ex.length) cands = ex; }
       if (cands.length > 1) cands = cands.filter(c => p.county ? c.jur === p.county : !c.jur);
       if (cands.length > 1 && p.county) cands = cands.filter(c => c.jur);
     } else if (pc.yesno || (named.length === 2 && /^yes$/i.test(named[0][0]) && /^no$/i.test(named[1][0]))) {
       const tk = nameKey(pc.title || '');
       cands = list.filter(c => c.yesno && inScope(c) && tk.includes(nameKey(c.judge)));
     } else {
-      cands = list.filter(c => !c.q && !c.yesno && inScope(c) && c.rows.size === pc.rows.length && pc.rows.every(([n]) => matchRow(c, n, p.county) !== null));
-      if (cands.length > 1 && pc.party) { const pp = /non/i.test(pc.party) ? 'nonpartisan' : pc.party; const f2 = cands.filter(c => c.primary && c.primary.toLowerCase() === pp.toLowerCase()); if (f2.length) cands = f2; }
+      // every row of the page's contest is a row of ours (the page leaves out candidates with no votes in its scope, e.g. one
+      // county part of a district); a county heading above a table in a district contest is the residency seat's county (the votes are the seat's, all counties)
+      const sc = p.county;
+      cands = list.filter(c => !c.q && !c.yesno && (!sc || [...c.rows.values()].some(r => r.by.has(sc))) && c.rows.size >= pc.rows.length && pc.rows.every(([n]) => matchRow(c, n, sc, c.rows.size !== pc.rows.length) !== null));
+      if (cands.length > 1 && pc.party) { const pp = /non/i.test(pc.party.replace(/\s*ballots?$/i, '')) ? 'nonpartisan' : pc.party.replace(/\s*ballots?$/i, ''); const f2 = cands.filter(c => c.primary && c.primary.toLowerCase() === pp.toLowerCase()); if (f2.length) cands = f2; }
       if (cands.length > 1 && pc.d) { const f2 = cands.filter(c => c.d === dist(pc.d)); if (f2.length) cands = f2; }
-      if (cands.length > 1) { const f2 = cands.filter(c => nameKey(pc.title || '').includes(nameKey(c.office))); if (f2.length) cands = f2; }
+      if (cands.length > 1) { const exact = cands.filter(c => c.rows.size === pc.rows.length); if (exact.length) cands = exact; }
+      if (cands.length > 1 && !pc.d) { const f2 = cands.filter(c => c.d == null); if (f2.length) cands = f2; } // a page without a district is the contest as a whole, not a district's part of it
+      if (cands.length > 1) { const f2 = cands.filter(c => nameKey(pc.title || '').includes(nameKey(c.office)) || sameOffice(pc.title || '', c.office)); if (f2.length) cands = f2; }
     }
     if (cands.length !== 1) { unmatched.push({ p, pc, n: cands.length }); continue; }
     const c = cands[0], where = p.county;
     if (pc.mag && !c.mag) c.mag = pc.mag;
     if (c.q && !c.labels) c.labels = pc.rows.map(r => r[0]), c.qtitle = pc.title;
     let all = 0;
+    // a page that lists only some of the contest's rows (a residency seat of a multi-seat district) totals only those rows
+    const partial = !c.q && !c.yesno && c.rows.size !== pc.rows.length, shown = new Set(partial ? pc.rows.map(([n]) => matchRow(c, n, where, true)) : []);
     pc.rows.forEach(([n, v], i) => {
-      const row = c.q || c.yesno ? [...c.rows.values()][i] : matchRow(c, n, where);
+      const row = c.q || c.yesno ? [...c.rows.values()][i] : matchRow(c, n, where, partial);
       check(`${label(c, where)} ${n}`, row ? tot(row, where) : null, v);
     });
-    for (const r of c.rows.values()) all += tot(r, where);
+    if (c.q) [...c.rows.values()].slice(pc.rows.length).forEach((r, i) => check(`${label(c, where)} option ${pc.rows.length + i + 1}`, tot(r, where), 0)); // the board's file lists a further option the results page does not
+    for (const r of c.rows.values()) if (!partial || shown.has(r)) all += tot(r, where);
     if (pc.total != null) check(`${label(c, where)} contest total`, all, pc.total);
   }
   for (const u of unmatched) check(`${e.y} ${el} ${u.p.what}: ${u.pc.title || ''}${u.pc.d ? ' District ' + u.pc.d : ''}${u.pc.party ? ' (' + u.pc.party + ')' : ''} [${u.pc.rows.map(r => r[0]).slice(0, 3).join(', ')}] on the results page, ${u.n ? u.n + ' contests in the data fit' : 'not found in the data'}`, u.n, 1);
@@ -255,17 +272,22 @@ for (const s of [
   notes.push({ y: 2022, text: 'Read from the board\'s Special Primary Election results PDF for Prince George\'s County, Council District 8 (Jan 4, 2022); the document\'s header reads "UNOFFICIAL RESULTS" and its statistics block shows 4 of 5 precincts counted.' });
 }
 
+function firstOk(a, b) { const x = a.split(' ')[0], y = b.split(' ')[0]; return x === y || (x.length === 1 && y[0] === x) || (y.length === 1 && x[0] === y) || (x.length >= 3 && y.startsWith(x)) || (y.length >= 3 && x.startsWith(y)); } // Joe and Jim are two people; Dan and Daniel are one
+function OFFTOK(s) { return nameKey(s).replace(/\b(OF|THE|FOR)\b/g, ' ').split(' ').filter(Boolean); }
+function sameOffice(title, office) { const w = OFFTOK(title); return OFFTOK(office).every(t => w.some(x => (x.length >= 3 && t.length >= 3) && (x.startsWith(t) || t.startsWith(x)))); } // 'REP Cent Committee' = 'Republican Central Committee'
 // a page row name against a contest's rows (exact key; "?" wildcard; running-mate / "Trump/ Pence" forms by the first name's
 // surname when that is unique in the contest); returns the row or null
-function matchRow(c, n, county) {
+function matchRow(c, n, county, strict) {
   if (WI.test(n)) return c.rows.get('#W') || null;
   const rows = [...c.rows.values()].filter(r => !r.wi || !WI.test(r.n));
   const k = nameKey(n), first = nameKey(n.split(/ and |\//i)[0]);
   for (const kk of [k, first]) {
     const exact = rows.filter(r => nameKey(r.n) === kk); if (exact.length === 1) return exact[0];
+    const pre = kk.length >= 6 ? rows.filter(r => nameKey(r.n).startsWith(kk + ' ')) : []; if (pre.length === 1) return pre[0]; // "Uncommitted" = "Uncommitted To Any Presidential Candidate"
     if (kk.includes('?')) { const re = new RegExp('^' + kk.replace(/\?/g, '[A-Z]') + '$'); const w = rows.filter(r => re.test(nameKey(r.n))); if (w.length === 1) return w[0]; }
   }
-  const lt = lastTok(first), byLast = rows.filter(r => lastTok(nameKey(r.n)) === lt);
+  if (strict) return null; // no surname-only fallback when the page lists fewer rows than the contest
+  const lt = lastTok(first), byLast = rows.filter(r => lastTok(nameKey(r.n)) === lt && (/\/| and /i.test(n) || firstOk(k, nameKey(r.n)))); // same surname and a compatible first name
   return byLast.length === 1 && lt ? byLast[0] : null;
 }
 
