@@ -377,7 +377,9 @@ function rosterMatch(roster, office, district, first, last) {
       const label = lt.reps.map(rp => rp.reportName).join(' + ');
       const form = isCan || tc === 'IEF' ? 'cand' : /^(PAC|CPAC)$/.test(tc) ? 'pac' : null;
       const cv = form ? lt.reps.map(rp => cover(pdfText(path.join(DIR, `pdf/${rp.filerReportGuid}.pdf`), ['-raw', '-l', '1']) || '')) : [];
-      if (form && cv.some(c => !c['7'] || !c['8'] || !c['9'] || (form === 'pac' && !c['6']))) ck(`${label}: cover summary readable`, 0, 1);
+      const nofile = form ? lt.reps.filter(rp => !fs.existsSync(path.join(DIR, `pdf/${rp.filerReportGuid}.pdf`))) : [];
+      if (nofile.length) ck(`${label}: the Secretary of State's DownloadDocument service returned no PDF for ${nofile.map(rp => rp.reportName).join(', ')}`, 0, 1);
+      else if (form && cv.some(c => !c['7'] || !c['8'] || !c['9'] || (form === 'pac' && !c['6']))) ck(`${label}: cover summary readable`, 0, 1);
       else if (form) {
         const c = cv.reduce((a, q) => { const rs = form === 'pac' ? q['6'] : q['7']; a.raised += rs.c; a.spent += form === 'pac' ? q['7'].c + q['8'].c : q['8'].c; a.bal += q['9'].p; return a; }, { raised: 0, spent: 0, bal: 0 });
         if (listed) {
@@ -424,7 +426,7 @@ function rosterMatch(roster, office, district, first, last) {
   const TRANS = fs.existsSync(TRANS_F) ? JSON.parse(fs.readFileSync(TRANS_F, 'utf8')) : {};
   const getP = x => {
     const P = readParsed(x.filerReportGuid) || { form: 'missing' }, T = TRANS[x.filerReportGuid];
-    if (P.form === 'scan' && T) return { v: PV, form: T.form, year: T.year || null, district: T.district, s: Object.fromEntries(Object.entries(T.s).map(([n, a]) => [n, { p: cents(a[0]), c: a[1] == null ? null : cents(a[1]), lab: a[2] || '' }])), fin: !!T.fin, transcribed: true };
+    if (P.form === 'scan' && T) return { v: PV, form: T.form, year: T.year || null, district: T.district, s: Object.fromEntries(Object.entries(T.s).map(([n, a]) => [n, { p: cents(a[0]), c: a[1] == null ? null : cents(a[1]), lab: a[2] || '' }])), fin: !!T.fin, transcribed: true, ...(T.carry ? { carry: Object.fromEntries(Object.entries(T.carry).map(([k, v]) => [k, v == null ? null : cents(v)])), x: [] } : {}) };
     if (P.s && P.s[9] && !P.transcribed) P.fin = /carryover/i.test(P.s[9].lab || '');
     return P;
   };
