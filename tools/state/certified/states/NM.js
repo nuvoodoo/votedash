@@ -93,7 +93,7 @@ function enrHead(eid) {
   const m = new RegExp(`(Unofficial Results|Official Results) (.+?) ((?:${MONTHS}) \\d+, (\\d{4}))`).exec(s);
   if (!m) throw new Error('no ENR header for eid ' + eid);
   const types = [...new Set([...raw.matchAll(/resultsSW\.aspx\?type=(\w+)&(?:amp;)?map=CTY&(?:amp;)?eid=(\d+)/g)].filter(x => +x[2] === eid).map(x => x[1]))];
-  let name = sp(m[2]); if (!/^\d{4}\b/.test(name)) name = `${m[4]} ${name}`;
+  let name = sp(m[2]); if (/^GENERAL \d{4}$/.test(name)) name = `${m[4]} General`; if (!/^\d{4}\b/.test(name)) name = `${m[4]} ${name}`;
   return { eid, status: /^Unofficial/.test(m[1]) ? 'unofficial' : 'official', name, date: m[3], y: +m[4], types, primary: /primary/i.test(name), runoff: /runoff/i.test(name), url: `${E}Default.aspx?eid=${eid}` };
 }
 const enrBlocks = H => H.types.flatMap(t => blocks(get(st, PAGE(t, H.eid), `enr/${H.eid}-${t.toLowerCase()}.html`)));
