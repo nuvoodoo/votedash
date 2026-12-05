@@ -373,4 +373,340 @@ for (const [k, rs] of byDoc) {
   if (scanned) notes.push({ y, text: `Read from the scanned ${date} special-election sheet "${doc}"` });
 }
 
-write(st, { authority: 'Kentucky State Board of Elections', sources, contests: b.contests(), checks, notes });
+// ---------- 4. 2026 general (November 3, 2026): the Board's statewide results file and every county's results file ----------
+// No statewide certification is posted yet, so these ship as unofficial. The Board posts, per county, a precinct results CSV
+// (General/{COUNTY}/{County}_2026g_summary.csv) and a precinct recap PDF (GeneralRecaps/{County}.pdf, printed "Official
+// Results" by the county's election software), and one statewide CSV (General/STATEWIDE/KY_2026g_summary.csv). Breathitt and
+// Rowan have no county file or recap posted (404), so the county files sum to less than the statewide file in every contest
+// that includes them; those differences are published as discrepancies.
+// Statewide contests ship from the statewide file (every statewide row is checked against the sum of the county files);
+// every other contest (county, city, school-district, magisterial/educational-district offices, local questions, and the
+// Circuit Clerk, which the statewide file merges across counties) ships per county from that county's file.
+// "(Unexpired Term)" is printed in the contest title of the county recap PDFs but not in the CSVs; it sets `sp`.
+const G26 = `${E}/results/2020-2029/2026ElectionReports/General`;
+const g26dir = path.join(RAW, st, 'general2026');
+const split26 = line => line.replace(/^"/, '').replace(/"$/, '').split('","');
+const rows26 = f => fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n(?=")/).filter(Boolean).slice(1).map(l => split26(l.replace(/\s*\r?\n\s*/g, ' ')));
+const PARTY26 = { REP: 'Republican', DEM: 'Democratic', LIB: 'Libertarian', KEN: 'Kentucky Party', IND: 'Independent', NP: 'Nonpartisan' };
+const isWi = n => /^write[- ]?in$|\(W\)$/i.test(n.trim());
+const ord = /\d+(?:st|nd|rd|th)/;
+const countyName = u => u.toLowerCase().replace(/(^|[\s-])([a-z])/g, (m, a, x) => a + x.toUpperCase()).replace(/^Mc([a-z])/, (m, x) => 'Mc' + x.toUpperCase());
+const split26subs = s => s.match(/\d+(?:st|nd|rd|th) [A-Za-z]+(?: [A-Za-z]+)*?(?= \d+(?:st|nd|rd|th)|$)/g) || [];
+const normTitle = s => sp(s).replace(/\s*\(Unexpired Term\)\s*-?\s*\(Vote for \w+\)$/, '').replace(/^MEMBER BOARD of EDUCATION (.*?)\s*$/, 'MEMBER BOARD of EDUCATION $1');
+// unexpired-term contest titles per county recap PDF (cached)
+const PYU = `
+import sys, json, pymupdf, re
+d = pymupdf.open(sys.argv[1]); out = []
+for p in d:
+    for ln in p.get_text().split('\\n'):
+        m = re.match(r'^(.*?)\\s*\\(Unexpired Term\\)\\s*-\\s*\\(Vote for (\\w+)\\)\\s*$', ln.strip())
+        if m: out.append([' '.join(m.group(1).split()), m.group(2)])
+sys.stdout.write(json.dumps(out))
+`;
+const NUMW = { One: 1, Two: 2, Three: 3, Four: 4, Five: 5, Six: 6, Seven: 7, Eight: 8, Nine: 9, Ten: 10, Eleven: 11, Twelve: 12 };
+function unexpired26(county) {
+  const cache = path.join(g26dir, 'unexpired.json'); const all = fs.existsSync(cache) ? JSON.parse(fs.readFileSync(cache, 'utf8')) : {};
+  if (!all[county]) {
+    const url = `${E}/results/2020-2029/2026ElectionReports/GeneralRecaps/${county}.pdf`;
+    const f = get(st, url, `general2026/${county}.pdf`);
+    all[county] = JSON.parse(execFileSync('python', ['-I', '-c', PYU, f], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true })).map(([t, n]) => [t.replace(/^(\w[\w ]*?)\s+"Family Court"/, '$1 Family Court').replace(/"/g, ''), NUMW[n] || +n]);
+    fs.writeFileSync(cache, JSON.stringify(all));
+  }
+  return all[county];
+}
+// statewide contest names -> identity
+function id26(name) {
+  const m = /^(.*?)\s*\(Vote for (\d+)\)$/.exec(name.replace(/"/g, '')); const t = m ? m[1] : name.replace(/"/g, ''), mag = m ? +m[2] : 1;
+  let r;
+  if (/^UNITED STATES SENATOR/.test(t)) r = { o: 'f', office: 'UNITED STATES SENATOR' };
+  else if (/^UNITED STATES REPRESENTATIVE in CONGRESS/.test(t)) r = { o: 'f', office: 'UNITED STATES REPRESENTATIVE IN CONGRESS', d: (ord.exec(t) || [])[0].replace(/\D+$/, '') };
+  else if (/^STATE SENATOR/.test(t)) r = { o: 'u', office: 'STATE SENATOR', d: (ord.exec(t) || [])[0].replace(/\D+$/, '') };
+  else if (/^STATE REPRESENTATIVE/.test(t)) r = { o: 'l', office: 'STATE REPRESENTATIVE', d: (ord.exec(t) || [])[0].replace(/\D+$/, '') };
+  else if (/^CONSTITUTIONAL AMENDMENT/.test(t)) r = { o: 'b', office: 'CONSTITUTIONAL AMENDMENT', d: tidy(t) };
+  else if (/^JUSTICE of the SUPREME COURT/.test(t)) r = { o: 'c', office: 'JUSTICE OF THE SUPREME COURT', d: split26subs(t).join(', ') };
+  else if (/^JUDGE of the COURT of APPEALS/.test(t)) r = { o: 'c', office: 'JUDGE OF THE COURT OF APPEALS', d: split26subs(t).join(', ') };
+  else if (/^CIRCUIT JUDGE Family Court/.test(t)) r = { o: 'c', office: 'CIRCUIT JUDGE FAMILY COURT', d: split26subs(t).join(', ') };
+  else if (/^CIRCUIT JUDGE/.test(t)) r = { o: 'c', office: 'CIRCUIT JUDGE', d: split26subs(t).join(', ') };
+  else if (/^DISTRICT JUDGE/.test(t)) r = { o: 'c', office: 'DISTRICT JUDGE', d: split26subs(t).join(', ') };
+  else if (/^COMMONWEALTH'S ATTORNEY/.test(t)) r = { o: 'k', office: "COMMONWEALTH'S ATTORNEY", jur: split26subs(t).join(', ') };
+  else return null;
+  return { ...r, mag, title: t };
+}
+// county-file contests -> identity (office, jurisdiction as printed, district)
+const OFF26 = ['COUNTY JUDGE/EXECUTIVE', 'COUNTY CLERK', 'COUNTY ATTORNEY', 'CIRCUIT CLERK', 'SHERIFF', 'CORONER', 'JAILER', 'PROPERTY VALUATION ADMINISTRATOR', 'COUNTY SURVEYOR', 'COUNTY COMMISSIONER', 'MAGISTRATE', 'CONSTABLE', 'JUSTICE of the PEACE', 'MEMBER BOARD of EDUCATION', 'SOIL and WATER CONSERVATION DISTRICT', 'METRO COUNCIL', 'URBAN COUNTY COUNCIL', 'CITY COUNCIL', 'CITY COMMISSIONERS', 'MAYOR', 'PUBLIC QUESTION', 'CHARTER AMENDMENT', 'LOCAL OPTION'];
+const odd26 = new Set(), QOFF = ['PUBLIC QUESTION', 'CHARTER AMENDMENT', 'LOCAL OPTION'];
+function local26(name, county) {
+  const m = /^(.*?)\s*\(Vote for (\d+)\)$/.exec(name); const t = sp(m ? m[1] : name), mag = m ? +m[2] : 1;
+  const off = OFF26.find(o => t === o || t.startsWith(o + ' '));
+  if (!off) { odd26.add(t); return null; }
+  const rest = sp(t.slice(off.length)), cn = countyName(county) + ' County';
+  let jur = cn, d = null;
+  if (QOFF.includes(off)) d = rest || null;
+  else if (!rest) { /* county-wide */ }
+  else if (new RegExp('^' + ord.source + ' ').test(rest)) d = rest;
+  else if (/^City of /.test(rest)) { const w = /^(City of .+?)(?: (Ward \S+|\d+.*))?$/.exec(rest); jur = w[1]; d = w[2] || null; }
+  else if (/Independent|School District|Schools|Board of Education/i.test(rest)) jur = rest;
+  else d = rest;
+  return { o: QOFF.includes(off) ? 'b' : 'k', office: off.toUpperCase().replace(/\bOF\b/, 'OF'), jur, d, mag };
+}
+{
+  const stateFile = get(st, `${G26}/STATEWIDE/KY_2026g_summary.csv`, 'general2026/KY_2026g_summary.csv');
+  const sRows = rows26(stateFile);   // Line, Contest, Choice, Party, Total, Election Day
+  const sSrc = src_(2026, 'Statewide results by contest (KY_2026g_summary.csv), unofficial', `${G26}/STATEWIDE/KY_2026g_summary.csv`);
+  src_(2026, 'General election recap sheets (precinct recaps, one PDF per county)', `${E}/results/2020-2029/Pages/2026General-Recap-Sheets.aspx`);
+  const stateNames = new Set(sRows.map(r => r[1]));
+  // county files
+  const countyFiles = fs.readdirSync(g26dir).filter(f => /_2026g_summary\.csv$/.test(f) && !/^KY_/.test(f)).sort();
+  const sums = new Map();   // contest|choice|party -> votes over counties
+  const local = new Map();  // county -> Map(contest name -> Map(choice|party -> votes))
+  for (const fn of countyFiles) {
+    const rs = rows26(path.join(g26dir, fn)); if (!rs.length) continue;
+    const county = rs[0][1], byC = new Map(); local.set(county, byC);
+    src_(2026, `${countyName(county)} County precinct results (${fn}), unofficial`, `${G26}/${county}/${fn}`);
+    for (const r of rs) {
+      if (r.length < 9) throw new Error(`${fn}: bad row ${r.join('|')}`);
+      const [, , , , , contest, choice, party, votes] = r, v = num(votes);
+      if (!(v >= 0)) throw new Error(`${fn}: bad votes ${votes}`);
+      const k1 = contest + '|' + choice + '|' + party; sums.set(k1, (sums.get(k1) || 0) + v);
+      if (!byC.has(contest)) byC.set(contest, new Map()); const cm = byC.get(contest); const k2 = choice + '|' + party; cm.set(k2, (cm.get(k2) || 0) + v);
+    }
+  }
+  // statewide contests (the Circuit Clerk, a county office, ships per county below)
+  const shipState = new Set();
+  for (const r of sRows) {
+    const [, contest, choice, party, total] = r, id = id26(contest);
+    if (!id) { if (!/^CIRCUIT CLERK/.test(contest)) throw new Error('unclassified statewide contest ' + contest); }
+    else {
+      shipState.add(contest);
+      const sp26 = ['JUDGE of the COURT of APPEALS 3rd Appellate District 2nd Division', 'JUDGE of the COURT of APPEALS 5th Appellate District 1st Division', 'CIRCUIT JUDGE 50th Judicial Circuit 1st Division', 'CIRCUIT JUDGE 6th Judicial Circuit 1st Division', 'CIRCUIT JUDGE Family Court 8th Judicial Circuit 3rd Division', "COMMONWEALTH'S ATTORNEY 1st Judicial Circuit", "COMMONWEALTH'S ATTORNEY 4th Judicial Circuit"].includes(id.title.replace(/"/g, '')); // titles printed "(Unexpired Term)" in the county recap PDFs
+      const wi = isWi(choice);
+      b.add({ y: 2026, el: '2026 General Election', status: 'unofficial', o: id.o, office: id.office, d: id.d || null, jur: id.jur || null, sp: sp26, mag: id.mag, name: choice, party: wi ? '' : (id.o === 'b' ? '' : PARTY26[party] || party), votes: total, writein: wi, src: sSrc });
+    }
+    const ours = sums.get(contest + '|' + choice + '|' + party) || 0;
+    checks.push({ what: `2026 General Election: ${contest.replace(/"/g, '')} ${choice} (${party}): statewide file vs sum of the county files`, ours, official: num(total) });
+  }
+  // per-county contests
+  for (const [county, byC] of local) {
+    const cname = countyName(county), unexp = unexpired26(cname).map(([t, n]) => [t.replace(/\bFt\./, 'Fort').replace('Raceland/Worthington', 'Raceland-Worthington').replace('Independent District', 'Independent School District').toLowerCase(), n]); // the recap prints a few district names differently from the CSV
+    const fn = countyFiles.find(f => f.toUpperCase().startsWith(county.toUpperCase() + '_')) || countyFiles.find(f => f.toUpperCase().startsWith(county.toUpperCase().replace(/\s/g, '') + '_'));
+    const src = { label: `${cname} County precinct results (${fn}), unofficial`, url: `${G26}/${county}/${fn}` };
+    for (const [contest, cm] of byC) {
+      if (shipState.has(contest)) continue;
+      const id = local26(contest, county); if (!id) continue;
+      const base = contest.replace(/\s*\(Vote for \d+\)$/, '').replace(/"/g, '');
+      let spx = unexp.some(([t, n]) => t.replace(/\s+/g, ' ') === base.toLowerCase().replace(/\s+/g, ' ').replace(/ family court/, ' family court') && n === id.mag);
+      if (county === 'KENTON' && ((/Erlanger-Elsmere Independent School District/.test(base) && id.mag === 1) || (/2nd Educational District/.test(base)))) spx = true; // Kenton's recap prints these as "Unexpired Term" (county-specific layout)
+      for (const [ck, v] of cm) {
+        const [choice, party] = ck.split('|'), wi = isWi(choice);
+        b.add({ y: 2026, el: '2026 General Election', status: 'unofficial', o: id.o, office: id.office, d: id.d, jur: id.jur, sp: spx, mag: id.mag, name: choice, party: wi || id.o === 'b' ? '' : PARTY26[party] || party, votes: v, writein: wi, src });
+      }
+    }
+  }
+  if (odd26.size) throw new Error('unclassified county contests: ' + [...odd26].slice(0, 20).join(' ;; '));
+  notes.push({ y: 2026, text: 'The Board has posted no county results file or recap sheet for Breathitt or Rowan County; the statewide results file includes them, so each statewide row is checked against the sum of the 118 county files posted.' });
+  notes.push({ y: 2026, text: 'The county recap sheets are printed "Official Results" by each county; the Board has posted no statewide certification of the 2026 general election, so these results ship as unofficial.' });
+}
+// ---------- 5. county, city, school-district and every other local contest, 2016-2024 and the 2026 primary ----------
+// The Board posts, for every election, one results file per county (2016-2020: summary.zip holding summary.csv with county
+// totals per contest; 2022 and later: {County}_{year}{g|p}_summary.zip/.csv, precinct rows) plus a STATEWIDE file. Every contest
+// in a county file that the certified statewide documents above do not already carry (county offices, cities, school
+// boards, magisterial and council districts, local questions, ...) ships here, per county, summed over its precincts.
+// Contest titles are printed by each county's election software and vary from county to county; office/jurisdiction/district
+// are split out where the title makes them plain, and the printed title is kept whole otherwise. A contest's "Unexpired term"
+// wording sets `sp`; a partisan primary's party comes from the title or from the candidates' party column.
+const EP = path.join(RAW, st, 'ep');
+const csvsplit = l => { const out = []; let cur = '', q = false; for (let i = 0; i < l.length; i++) { const ch = l[i]; if (q) { if (ch === '"') { if (l[i + 1] === '"') { cur += '"'; i++; } else if (l[i + 1] === ',' || i + 1 === l.length) q = false; else cur += ch; } else cur += ch; } else if (ch === '"' && cur === '') q = true; else if (ch === ',') { out.push(cur); cur = ''; } else cur += ch; } out.push(cur); return out; };
+const ep_rows = file => { const t = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''); const recs = t.split(/\r?\n(?=["\d])/).filter(Boolean); const H = csvsplit(recs.shift()).map(s => s.toLowerCase().trim()); return { H, rows: recs.map(r => { r = r.replace(/\s*\r?\n\s*/g, ' '); return /^"[^",]*","/.test(r) ? r.replace(/,\s*$/, '').replace(/^"/, '').replace(/"$/, '').split('","') : csvsplit(r); }) }; };
+const files_in = d => { const o = []; (function w(p) { for (const f of fs.readdirSync(p, { withFileTypes: true })) { const q = path.join(p, f.name); f.isDirectory() ? w(q) : /\.csv$/i.test(f.name) && o.push(q); } })(d); return o; };
+const stripVote = n => sp(n).replace(/\s*\(Vote [Ff]or \w+\)\s*$/, '');
+const normN = n => stripVote(n).toLowerCase().replace(/[^a-z0-9]/g, '');
+const STATE_RX = /^(US |U\.S\. |United States |State (Senator|Representative|Senate)|Justice of the Supreme|Judge of the Court of Appeals|Circuit Judge|District Judge|Commonwealth'?s Attorney|President|Governor|Secretary of State|Attorney General|Auditor of Public|State Treasurer|Commissioner of Agriculture|Constitutional Amendment|Are you in favor|Representative in Congress|Lieutenant)/i;
+const PRIM_RX = /\s*(?:-\s*|\()\s*(REPUBLICAN|DEMOCRAT(?:IC)?|LIBERTARIAN|GREEN|CONSTITUTION|REFORM|INDEPENDENT|NONPARTISAN|REP|DEM)\s*\)?\s*$/i;
+const PNAME = { NP: 'nonpartisan', IND: 'Independent', LIB: 'Libertarian', KEN: 'Kentucky Party', REPUBLICAN: 'Republican', REP: 'Republican', DEMOCRAT: 'Democratic', DEMOCRATIC: 'Democratic', DEM: 'Democratic', LIBERTARIAN: 'Libertarian', GREEN: 'Green', CONSTITUTION: 'Constitution', REFORM: 'Reform', INDEPENDENT: 'Independent', NONPARTISAN: 'nonpartisan' };
+const ELEC = [ // [year, General|Primary, base, status]
+  [2016, 'General'], [2016, 'Primary'], [2018, 'General'], [2018, 'Primary'], [2019, 'General'], [2019, 'Primary'], [2020, 'General'], [2020, 'Primary'],
+  [2022, 'General'], [2022, 'Primary'], [2023, 'General'], [2023, 'Primary'], [2024, 'General'], [2024, 'Primary'], [2026, 'Primary']];
+const YESNO = new Set(['yes', 'no', 'for', 'against']);
+const unmatchedLocal = [];
+function classifyLocal(title0, county, isPrimary, cands) {
+  let t = stripVote(title0), mag = (/\(Vote [Ff]or (\d+)\)\s*$/.exec(title0) || [])[1]; mag = mag ? +mag : 1;
+  let spx = false; if (/,?\s*\(?unexpired term\)?/i.test(t)) { spx = true; t = sp(t.replace(/,?\s*\(?unexpired term\)?/ig, '')); }
+  let primary = null;
+  if (isPrimary) { const m = PRIM_RX.exec(t); if (m) { primary = PNAME[m[1].toUpperCase()]; t = sp(t.slice(0, m.index)); } }
+  const cn = countyName(county) + ' County';
+  const isQ = cands.size && [...cands].every(x => YESNO.has(x.toLowerCase()));
+  let o = isQ ? 'b' : 'k', jur = cn, d = null, office = t;
+  if (isQ) { office = /^(.*?(?:question|amendment|local option|referendum))\b/i.test(t) ? RegExp.$1 : 'LOCAL QUESTION'; d = t; }
+  else {
+    const city = /\bCity of ([A-Za-z.' -]+?)(?=\s+(?:MAYOR|COUNCIL\w*|COMMISSION\w*|Ward\b|WARD\b|\d)|$)/.exec(t);
+    const sch = /\b([A-Z][\w.'-]*(?:[ -][A-Z][\w.'-]*)* Independent(?: School)?(?: District)?)\b/.exec(t);
+    if (city) { jur = 'City of ' + city[1].trim(); t = sp(t.replace(city[0], ' ')); }
+    else if (sch && !/^MEMBER BOARD/i.test(sch[1])) { jur = sch[1].replace(/^MEMBER BOARD of EDUCATION /i, ''); t = sp(t.replace(sch[1], ' ')); }
+    else if (sch) { jur = sch[1].replace(/^(MEMBER )?BOARD of EDUCATION /i, ''); t = sp(t.replace(/\bMEMBER BOARD of EDUCATION [A-Z][\w.'-]*(?:[ -][A-Z][\w.'-]*)* Independent(?: School)?(?: District)?/, 'MEMBER BOARD of EDUCATION')); }
+    const dm = /(\d+(?:st|nd|rd|th)(?: DIST\.?)?\s+(?:Magisterial|Educational)(?: School)? District|\b(?:District|DISTRICT|Ward|WARD)\s+\w+|\d+(?:st|nd|rd|th)\s+District|\b\w+\s+(?:Ward|WARD)\b)/i.exec(t);
+    if (dm) { d = sp(dm[1]); t = sp(t.replace(dm[1], ' ')); }
+    office = sp(t) || sp(title0);
+  }
+  return { o, office: office.toUpperCase(), jur, d, mag, sp: spx, primary };
+}
+// statewide-type contests: the same state-level summary file also carries contests the certified documents above do not; any
+// contest of the STATEWIDE file with no counterpart in the data so far ships from that file.
+function kindOf(s) {
+  s = s.toUpperCase();
+  if (/FAMILY/.test(s)) return 'FAM'; if (/UNITED STATES SENATOR|US SENATOR/.test(s)) return 'USS'; if (/CONGRESS/.test(s) || /^US REPRESENTATIVE/.test(s)) return 'USR';
+  if (/STATE SENAT/.test(s)) return 'SS'; if (/STATE REPRESENTATIVE/.test(s)) return 'SR'; if (/SUPREME COURT/.test(s)) return 'SC'; if (/COURT OF APPEALS/.test(s)) return 'CA';
+  if (/CIRCUIT JUDGE/.test(s)) return 'CJ'; if (/DISTRICT JUDGE/.test(s)) return 'DJ'; if (/COMMONWEALTH/.test(s)) return 'CWA'; if (/LIEUTENANT/.test(s) && !/GOVERNOR AND|GOVERNOR\//.test(s.replace(/LIEUTENANT GOVERNOR$/, ''))) return 'LG';
+  if (/PRESIDENT/.test(s)) return 'PRES'; if (/GOVERNOR/.test(s)) return 'GOV'; if (/SECRETARY OF STATE/.test(s)) return 'SOS'; if (/ATTORNEY GENERAL/.test(s)) return 'AG'; if (/AUDITOR/.test(s)) return 'AUD';
+  if (/TREASURER/.test(s)) return 'TRE'; if (/AGRICULTURE/.test(s)) return 'AGR'; if (/AMENDMENT|ARE YOU IN FAVOR|QUESTION/.test(s)) return 'Q'; return 'OTHER';
+}
+const nums = s => ((s || '').match(/\d+/g) || []).join('-');
+const pkey = p => p ? '|' + String(p).toLowerCase().slice(0, 3) : '';
+function idStatewide(name0) {
+  let t = stripVote(name0).replace(/"/g, '').replace(/'Family Court'/i, 'Family Court'); let spx = false, primary = null;
+  if (/,?\s*\(?unexpired term\)?/i.test(t)) { spx = true; t = sp(t.replace(/,?\s*\(?unexpired term\)?/ig, '')); }
+  const m = PRIM_RX.exec(t); if (m) { primary = PNAME[m[1].toUpperCase()]; t = sp(t.slice(0, m.index)); }
+  const k = kindOf(t), subs = split26subs(sp(t.replace(/,/g, ' '))), dd = (/(\d+)(?:st|nd|rd|th)/.exec(t) || [])[1] || null;
+  const R = { USS: { o: 'f', office: 'UNITED STATES SENATOR' }, USR: { o: 'f', office: 'UNITED STATES REPRESENTATIVE IN CONGRESS', d: dd }, SS: { o: 'u', office: 'STATE SENATOR', d: dd }, SR: { o: 'l', office: 'STATE REPRESENTATIVE', d: dd },
+    SC: { o: 'c', office: 'JUSTICE OF THE SUPREME COURT', d: subs.join(', ') }, CA: { o: 'c', office: 'JUDGE OF THE COURT OF APPEALS', d: subs.join(', ') }, CJ: { o: 'c', office: 'CIRCUIT JUDGE', d: subs.join(', ') }, FAM: { o: 'c', office: 'CIRCUIT JUDGE FAMILY COURT', d: subs.join(', ') },
+    DJ: { o: 'c', office: 'DISTRICT JUDGE', d: subs.join(', ') }, CWA: { o: 'k', office: "COMMONWEALTH'S ATTORNEY", jur: subs.join(', ') }, PRES: { o: 'f', office: 'PRESIDENT' }, GOV: { o: 'x', office: 'GOVERNOR', ticket: true }, LG: { o: 'x', office: 'LIEUTENANT GOVERNOR' },
+    SOS: { o: 'x', office: 'SECRETARY OF STATE' }, AG: { o: 'x', office: 'ATTORNEY GENERAL' }, AUD: { o: 'x', office: 'AUDITOR OF PUBLIC ACCOUNTS' }, TRE: { o: 'x', office: 'STATE TREASURER' }, AGR: { o: 'x', office: 'COMMISSIONER OF AGRICULTURE' }, Q: { o: 'b', office: 'CONSTITUTIONAL AMENDMENT', d: tidy(t) } }[k];
+  if (!R) return null;
+  return { ...R, kind: k, sp: spx, primary, key: k + '|' + (k === 'Q' ? '' : nums(R.d) + ' ' + nums(R.jur)) };
+}
+// detail.txt (counties with no summary file): per contest a title line "... (Vote For N)", a line of choice names, a column header
+// line starting "Precinct", precinct rows and a "Totals:" row. Column positions come from the header line; each choice's
+// figure is the "Choice Total" column of its group. The text file carries no party column.
+function parseDetail(file) {
+  const L = fs.readFileSync(file, 'utf8').split(/\r?\n/), by = new Map();
+  for (let i = 0; i + 2 < L.length; i++) {
+    if (!/\(Vote For \d+\)\s*$/i.test(L[i]) || !/^Precinct\b/.test(L[i + 2])) continue;
+    const title = sp(L[i]), hdr = L[i + 2], starts = [0];
+    for (const m of hdr.matchAll(/ {2,}(\S)/g)) starts.push(m.index + m[0].length - 1);
+    const lab = starts.map((s, k) => sp(hdr.slice(s, starts[k + 1])));
+    const colAt = pos => { let k = 0; while (k + 1 < starts.length && starts[k + 1] <= pos) k++; return k; };
+    const names = []; for (const m of L[i + 1].matchAll(/\S+(?: \S+)*/g)) names.push({ name: m[0].trim(), col: colAt(m.index) });
+    let j = i + 3; while (j < L.length && !/^Totals?:/.test(L[j])) j++;
+    if (j >= L.length) continue;
+    const tot = starts.map((s, k) => L[j].slice(s, starts[k + 1]).trim());
+    if (!by.has(title)) by.set(title, new Map());
+    const cm = by.get(title);
+    for (const nm of names) {
+      let k = nm.col; if (!/Choice Total/i.test(lab[k])) { let q = k; while (q < lab.length && !/Choice Total/i.test(lab[q]) && !/^Total$/i.test(lab[q])) q++; if (q < lab.length && /Choice Total/i.test(lab[q])) k = q; }
+      const v = num(tot[k]); if (!(v >= 0)) throw new Error(`${file}: bad total for ${nm.name} in ${title}: ${tot[k]}`);
+      cm.set(nm.name + '|', (cm.get(nm.name + '|') || 0) + v);
+    }
+  }
+  return by;
+}
+// Electionware precinct recap PDF (a county with neither summary nor detail file: Jefferson, 2026 primary): per contest a title
+// line, "Vote For N", a column-header block, then candidate name + six figures (TOTAL first), repeated for every precinct page.
+const PYR = `
+import sys, json, re, pymupdf
+HDR = {'TOTAL','Absentee','(Mail)','Early','Excused','(6 Day)','Early No','Excuse (3','Day)','Provision','al','Election','Day'}
+isnum = lambda s: re.fullmatch(r'[\\d,]+', s) is not None
+d = pymupdf.open(sys.argv[1]); out = {}; title = None
+for p in d:
+    L = [x.strip() for x in p.get_text().split('\\n') if x.strip()]
+    i = 0
+    while i < len(L):
+        if i + 1 < len(L) and re.fullmatch(r'Vote For \\d+', L[i + 1]) and not isnum(L[i]):
+            title = L[i] + ' (' + L[i + 1] + ')'; i += 2
+            while i < len(L) and L[i] in HDR: i += 1
+            continue
+        if title and i + 6 < len(L) and not isnum(L[i]) and all(isnum(x) for x in L[i + 1:i + 7]) and L[i] not in HDR:
+            k = (title, L[i]); out[k] = out.get(k, 0) + int(L[i + 1].replace(',', '')); i += 7; continue
+        i += 1
+print(json.dumps([[k[0], k[1], v] for k, v in out.items()]))
+`;
+function parseRecapPdf(file) {
+  const rows = JSON.parse(execFileSync('python', ['-I', '-c', PYR, file], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true })), by = new Map();
+  for (const [title0, choice, v] of rows) {
+    const m = /^(REP|DEM|LIB|GRN|NON)\s+(.*)\(Vote For (\d+)\)$/.exec(title0);
+    const title = m ? `${sp(m[2])} - ${{ REP: 'REPUBLICAN', DEM: 'DEMOCRAT', LIB: 'LIBERTARIAN', GRN: 'GREEN', NON: 'NONPARTISAN' }[m[1]]} (Vote For ${m[3]})` : title0;
+    if (!by.has(title)) by.set(title, new Map()); by.get(title).set(choice + '|', v);
+  }
+  return by;
+}
+for (const [y, E_] of ELEC) {
+  const dir = path.join(EP, String(y), E_); if (!fs.existsSync(dir)) continue;
+  const base = y < 2020 ? '2010-2019' : '2020-2029', isPrimary = E_ === 'Primary';
+  const el = `${y} ${E_} Election`;
+  // statewide names of this election
+  const stateNames = new Set();
+  const sdir = path.join(dir, 'STATEWIDE');
+  if (fs.existsSync(sdir)) for (const f of files_in(sdir)) { const { H, rows } = ep_rows(f), ci = H.indexOf('contest name'); for (const r of rows) if (r[ci]) stateNames.add(normN(r[ci])); }
+  // ---- statewide-type contests of the STATEWIDE file that the data does not carry yet ----
+  if (fs.existsSync(sdir)) {
+    const have = new Set(); for (const c0 of b.contests()) if (c0.el === el) have.add(kindOf(c0.office) + '|' + (kindOf(c0.office) === 'Q' ? '' : nums(c0.d) + ' ' + nums(c0.jur)) + pkey(c0.primary));
+    for (const f of files_in(sdir)) {
+      const { H, rows } = ep_rows(f), ci = H.indexOf('contest name'), hi = H.indexOf('choice name'), pi = H.indexOf('party name'), vi = H.indexOf('total votes');
+      const fname = path.basename(f), zip = fs.existsSync(path.join(sdir, 'summary.zip')) ? 'summary.zip' : fs.readdirSync(sdir).find(x => /\.zip$/i.test(x)) || fname;
+      const src = src_(y, `Statewide results, ${el} (${zip})`, `${E}/results/${base}/${y}ElectionReports/${E_}/STATEWIDE/${zip}`);
+      const by = new Map(); for (const r of rows) { if (!r[ci]) continue; const k = sp(r[ci]); if (!by.has(k)) by.set(k, []); by.get(k).push({ choice: sp(r[hi]), party: sp(pi >= 0 ? r[pi] : ''), v: num(r[vi]) || 0 }); }
+      let nf = 0;
+      for (const [title, rs] of by) {
+        const id = idStatewide(title); if (!id) { if (STATE_RX.test(stripVote(title))) throw new Error('unclassified statewide contest ' + title); continue; }
+        // a partisan primary file may carry both parties' contests under one title: split by the party column
+        const groups = new Map();
+        for (const r of rs) { let pr = id.primary; if (isPrimary && !pr) pr = r.party ? (PNAME[r.party.toUpperCase()] || partyName(r.party)) : null; if (isPrimary && !pr) pr = 'nonpartisan'; if (!groups.has(pr)) groups.set(pr, []); groups.get(pr).push(r); }
+        for (const [pr, g] of groups) {
+          if (have.has(id.key + pkey(isPrimary ? pr : null))) continue;
+          { const nm = new Set(g.map(r => r.choice.toUpperCase())); if (b.contests().some(c0 => c0.y === y && /Special Election/.test(c0.el || '') && kindOf(c0.office) === id.kind && nums(c0.d) + ' ' + nums(c0.jur) === nums(id.d) + ' ' + nums(id.jur) && [...nm].every(x => c0.c.some(z => z[0] === x)))) { notes.push({ y, text: `The ${el} statewide results file also lists the ${id.office.toLowerCase()} ${id.d || ''} contest that ships here as its special election` }); continue; } }
+          nf++;
+          const mag = (/\(Vote [Ff]or (\d+)\)/.exec(title) || [])[1];
+          for (const r of g) {
+            const wi = isWi(r.choice); const party = wi ? '' : (isPrimary ? (pr !== 'nonpartisan' ? pr : '') : (id.o === 'b' ? '' : r.party));
+            if (id.ticket && /\s\/\s/.test(r.choice)) { const [a, c2] = r.choice.split(/\s\/\s/); b.add({ y, el, o: 'x', office: 'GOVERNOR', primary: isPrimary ? pr : null, sp: id.sp, name: a, party, votes: r.v, src }); b.add({ y, el, o: 'x', office: 'LIEUTENANT GOVERNOR', primary: isPrimary ? pr : null, sp: id.sp, name: c2, party, votes: r.v, src }); continue; }
+            b.add({ y, el, o: id.o, office: id.office, d: id.d || null, jur: id.jur || null, sp: id.sp, mag: mag ? +mag : 1, primary: isPrimary ? pr : null, name: r.choice, party, votes: r.v, writein: wi, src });
+          }
+        }
+      }
+      if (nf) console.log('filled from statewide file', el, nf);
+    }
+  }  let n = 0;
+  for (const county of fs.readdirSync(dir).filter(d => d !== 'STATEWIDE').sort()) {
+    const cdir = path.join(dir, county); if (!fs.statSync(cdir).isDirectory()) continue;
+    for (const f of files_in(cdir)) {
+      const { H, rows } = ep_rows(f), ci = H.indexOf('contest name'), hi = H.indexOf('choice name'), pi = H.indexOf('party name'), vi = H.indexOf('total votes');
+      if (ci < 0 || hi < 0 || vi < 0) throw new Error('unknown columns in ' + f + ': ' + H.join('|'));
+      const by = new Map();
+      for (const r of rows) { if (!r[ci]) continue; const k = sp(r[ci]); if (!by.has(k)) by.set(k, new Map()); const cm = by.get(k), ck = sp(r[hi]) + '|' + sp(pi >= 0 ? r[pi] : ''); cm.set(ck, (cm.get(ck) || 0) + (num(r[vi]) || 0)); }
+      shipLocal(f, by);
+    }
+    // a county with no summary file: its detail.txt
+    const dtx = path.join(cdir, 'detailtxt', 'detail.txt');
+    if (!files_in(cdir).length && fs.existsSync(dtx)) shipLocal(dtx, parseDetail(dtx));
+    const pdfs = fs.readdirSync(cdir).filter(x => /\.pdf$/i.test(x));
+    if (!files_in(cdir).length && !fs.existsSync(dtx) && pdfs.length === 1) shipLocal(path.join(cdir, pdfs[0]), parseRecapPdf(path.join(cdir, pdfs[0])));
+    function shipLocal(f, by) {
+      const rel = path.relative(dir, f).split(path.sep), fname = rel[rel.length - 1];
+      const zipName = fname === 'detail.txt' ? 'detailtxt.zip' : fs.existsSync(path.join(cdir, 'summary.zip')) ? 'summary.zip' : fs.existsSync(path.join(cdir, county + '_' + y + (isPrimary ? 'P' : 'G') + '_summary.zip')) ? county + '_' + y + (isPrimary ? 'P' : 'G') + '_summary.zip' : fname;
+      const src = src_(y, `${countyName(county)} County results, ${el} (${zipName}${zipName !== fname ? ': ' + fname : ''})`, /\.pdf$/i.test(fname) ? `${E}/results/${base}/${y}ElectionReports/${E_}Recaps/${fname}` : `${E}/results/${base}/${y}ElectionReports/${E_}/${county}/${zipName}`);
+      for (const [title, cm] of by) {
+        if (stateNames.has(normN(title)) || STATE_RX.test(stripVote(title))) continue;
+        const cands = new Set([...cm.keys()].map(k => k.split('|')[0]).filter(c => !isWi(c)));
+        const id = classifyLocal(title, county, isPrimary, cands);
+        let primary = id.primary;
+        if (isPrimary && !primary) { const ps = new Set([...cm.keys()].map(k => k.split('|')[1]).filter(Boolean)); primary = ps.size === 1 ? (PNAME[[...ps][0].toUpperCase()] || partyName([...ps][0])) : 'nonpartisan'; }
+        for (const [ck, v] of cm) {
+          const [choice, party] = ck.split('|'), wi = isWi(choice);
+          b.add({ y, el, o: id.o, office: id.office, d: id.d, jur: id.jur, sp: id.sp, mag: id.mag, primary: isPrimary ? primary : null, name: choice, party: wi || id.o === 'b' ? '' : (party || (isPrimary && primary !== 'nonpartisan' ? primary : '')), votes: v, writein: wi, src });
+        }
+        n++;
+      }
+    }
+  }
+  console.log('local contests', el, n);
+}
+write(st, { authority: 'Kentucky State Board of Elections', sources, contests: b.contests(), checks, notes: notes.filter((n, i) => notes.findIndex(m => m.y === n.y && m.text === n.text) === i) });
+
+
+
+
+
+
+
+
+
+
+
