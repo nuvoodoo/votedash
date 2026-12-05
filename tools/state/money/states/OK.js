@@ -125,7 +125,7 @@ function summary(f) {
   const amt = /\(?-?\$-?[\d,]+\.\d\d\)?/g;
   // matched by label, not by line number: the form before 2017 numbers its lines differently (no "Transfer of Assets"
   // lines; expenditures are lines 11–15 and the ending balance line 19). Keys are the current form's line numbers.
-  const lines = [['1', /\d+\. REPORTING PERIOD BEGINNING BALANCE:[^\n]*/], ['2', /\d+\. Surplus Funds Transferred from Prior Committee[^\n]*/], ['3', /\d+\. Monetary Contributions from Individuals[^\n]*/], ['4', /\d+\. Monetary Contributions from PACs[^\n]*/], ['5', /\d+\. Monetary Contributions from a Political Party[^\n]*/], ['8', /\d+\. TOTAL FUNDS RECEIVED:[^\n]*/], ['12', /\d+\. Campaign Expenditures Made[^\n]*/], ['13', /\d+\. Contributions to Candidate Committees[^\n]*/], ['14', /\d+\. Officeholder Expenses[^\n]*/], ['15', /\d+\. Surplus Funds \[[^\n]*/], ['16', /\d+\. TOTAL FUNDS EXPENDED:[^\n]*/]];
+  const lines = [['1', /\d+\. REPORTING PERIOD BEGINNING BALANCE:[^\n]*/], ['2', /\d+\. Surplus Funds Transferred from Prior Committee[^\n]*/], ['3', /\d+\. Monetary Contributions from Individuals[^\n]*/], ['4', /\d+\. Monetary Contributions from PACs[^\n]*/], ['5', /\d+\. Monetary Contributions from a Political Party[^\n]*/], ['6', /\d+\. All Other Funds[^\n]*/], ['8', /\d+\. TOTAL FUNDS RECEIVED:[^\n]*/], ['12', /\d+\. Campaign Expenditures Made[^\n]*/], ['13', /\d+\. Contributions to Candidate Committees[^\n]*/], ['14', /\d+\. Officeholder Expenses[^\n]*/], ['15', /\d+\. Surplus Funds \[[^\n]*/], ['16', /\d+\. TOTAL FUNDS EXPENDED:[^\n]*/]];
   for (const [n, re] of lines) {
     const m = re.exec(t); if (!m) { L[n] = [NaN, NaN]; continue; }
     const v = (m[0].match(amt) || []).map(cents);
@@ -143,7 +143,7 @@ function summary(f) {
   const roster = JSON.parse(fs.readFileSync(path.join(ROSTER, ST + '.json'), 'utf8'));
   // bulk files: every candidate committee row, summed per committee
   const orgs = new Map();
-  const org = (id, o) => orgs.get(id) || orgs.set(id, { id, cand: o['Candidate Name'], committee: o['Committee Name'], mon: 0, rec: 0, exp: 0, contributors: new Map(), payees: new Map(), first: '9999', last: '0000' }).get(id);
+  const org = (id, o) => orgs.get(id) || orgs.set(id, { id, type: o['Committee Type'], cand: o['Candidate Name'], committee: o['Committee Name'], mon: 0, rec: 0, exp: 0, contributors: new Map(), payees: new Map(), first: '9999', last: '0000' }).get(id);
   let bad = 0;
   for (const y of YEARS) {
     for (const kind of ['ContributionLoanExtract', 'ExpenditureExtract']) {
@@ -153,11 +153,17 @@ function summary(f) {
       for (const r of rows.slice(1)) {
         if (r.length !== h.length) { bad++; console.log('row not read (' + r.length + ' fields):', r.join('|').slice(0, 200)); continue; }
         const o = Object.fromEntries(h.map((k, i) => [k, r[i]]));
-        if (o['Committee Type'] !== 'Candidate Committee') continue;
-        const O = org(o['Org ID'], o);
+        // every committee type the extracts carry: candidate committees (one record per committee, as before); PACs, party,
+        // special function and the rows that carry a committee name but no Org ID / type (one record per committee per calendar
+        // year of its itemized activity, from 2016 on, since those committees file no election cycles)
+        const cand = o['Committee Type'] === 'Candidate Committee';
+        const yr = (iso(o[kind === 'ContributionLoanExtract' ? 'Receipt Date' : 'Expenditure Date']) || iso(o['Filed Date'])).slice(0, 4);
+        if (!cand && (yr < '2016' || !(o['Org ID'] || o['Committee Name']))) continue;
+        const O = org(cand ? o['Org ID'] : `${o['Committee Type'] || 'untyped'}|${o['Org ID'] || ('name:' + o['Committee Name'])}|${yr}`, o);
+        if (!cand) { O.year = yr; O.orgId = o['Org ID'] || null; O.committee = o['Committee Name'] || O.committee; }
         if (kind === 'ContributionLoanExtract') {
           const a = Math.round(Number(o['Receipt Amount']) * 100), d = iso(o['Receipt Date']);
-          O.rec += a; if (o['Receipt Type'] === 'Monetary') O.mon += a;
+          O.rec += a; if (/^(Monetary|Refund|Loan Forgiveness|Other Funds Accepted)$/.test(o['Receipt Type'])) { O.mon += a; (O.mrows || (O.mrows = [])).push([d, a]); }
           if (d < O.first) O.first = d; if (d > O.last) O.last = d;
           const nm = [o['First Name'], o['Middle Name'], o['Last Name'], o.Suffix].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() || '(name not filed)';
           const k = nm.toUpperCase();
@@ -166,7 +172,7 @@ function summary(f) {
         } else {
           const a = Math.round(Number(o['Expenditure Amount']) * 100), d = iso(o['Expenditure Date']);
           // lines 12–14 exclude surplus / transfers to a new committee (line 15), in-kind (17) and asset transfers (18)
-          O.exp += a; if (!/^Surplus Funds$|to New Candidate Committee|Transfer of Assets|^In-Kind$/.test(o['Expenditure Type'])) O.exp1214 = (O.exp1214 || 0) + a;
+          O.exp += a; if (!/^Surplus Funds$|Transfer-Out|Transfer of Assets|^In-Kind$/.test(o['Expenditure Type'])) { O.exp1214 = (O.exp1214 || 0) + a; (O.erows || (O.erows = [])).push([d, a]); }
           if (d < O.first) O.first = d; if (d > O.last) O.last = d;
           (O.expRows || (O.expRows = {}))[o['Expenditure Type']] = ((O.expRows || {})[o['Expenditure Type']] || 0) + a;
           const nm = [o['First Name'], o['Middle Name'], o['Last Name'], o.Suffix].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() || '(name not filed)';
@@ -179,16 +185,16 @@ function summary(f) {
   }
   // committees with activity from 2016 on (their 2014-15 rows are kept so their sums cover the whole committee)
   for (const [id, O] of orgs) if (O.last < '2016-01-01') orgs.delete(id);
-  console.log('candidate committees in bulk data:', orgs.size, bad ? `(rows with a wrong field count skipped: ${bad})` : '');
+  console.log('committee records in bulk data (candidate committees + other types by year):', orgs.size, bad ? `(rows with a wrong field count skipped: ${bad})` : '');
 
   // committee pages + latest report, in parallel sessions
   // pages and the latest report's location are cached in RAW/OK (committees/{id}.html, reports.json); a committee is
   // fetched again only when either is missing
-  const ids = [...orgs.keys()];
+  const ids = [...orgs].filter(([, O]) => O.type === 'Candidate Committee').map(([id]) => id);
   const IDX = path.join(RAW, ST, 'reports.json');
   const idx = fs.existsSync(IDX) ? JSON.parse(fs.readFileSync(IDX, 'utf8')) : {};
   const pick = c => {
-    const ce = c.rows.filter(r => /REPORT$/.test(r.desc) && !/Continuing|Registration/i.test(r.desc) && r.status === 'Filed' && r.end);
+    const ce = c.rows.filter(r => !/Continuing|Registration/i.test(r.desc) && r.status === 'Filed' && r.end);
     return { ce, latest: ce.reduce((a, b) => (!a || b.end > a.end || (b.end === a.end && b.filed > a.filed) ? b : a), null) };
   };
   const same = (x, l) => x && l && x.desc === l.desc && x.end === l.end && x.filed === l.filed;
@@ -208,7 +214,18 @@ function summary(f) {
           rep = latest ? await s.report(c, latest) : null;
           if (rep) idx[id] = { desc: latest.desc, end: latest.end, filed: latest.filed, fid: rep.fid, file: path.basename(rep.f) };
         }
-        info.set(id, { c, ce, latest, rep, sum: rep ? summary(rep.f) : null });
+        // a committee that carries more than one election cycle: the report's aggregate column counts the current cycle only.
+        // The cycle's first report is the newest one, walking back from the latest, whose own aggregate equals its period total
+        // (total funds received, line 8, and total funds expended, line 16); the comparison window starts at that report's period begin (no lower bound when it is the committee's first report). Read from the reports, never fitted to the check.
+        let start = idx['cs3:' + id];
+        if (latest && start === undefined && new Set((c.cycle || '').split(' / ')).size > 1) {
+          const cf = c.p ? c : await s.committee(id);
+          const rows = pick(cf).ce.slice().sort((a, b) => b.end.localeCompare(a.end) || b.filed.localeCompare(a.filed));
+          start = '';
+          for (const r of rows) { const rr = await s.report(cf, r); if (!rr) continue; const SM = summary(rr.f); if (SM['8'][0] === SM['8'][1] && SM['16'][0] === SM['16'][1]) { start = r === rows[rows.length - 1] ? '' : r.begin; break; } }
+          idx['cs3:' + id] = start;
+        }
+        info.set(id, { c, ce, latest, rep, start: start || null, sum: rep ? summary(rep.f) : null });
       } catch (e) { info.set(id, { err: String(e.message || e) }); }
       if (++done % 100 === 0) console.error('committees', done, '/', orgs.size);
     }
@@ -244,18 +261,36 @@ function summary(f) {
   }
 
   const filers = [], checks = [], missing = [];
+  const LOCAL = /^(COUNTY |COUNCILMEMBER|BOARD MEMBER|MAYOR|CITY |TOWN |SCHOOL |MUNICIPAL)/;
   for (const [id, O] of orgs) {
+    if (O.type !== 'Candidate Committee') {
+      // PAC / party / special function / committee named in the extract with no Org ID or type: one record per calendar year of
+      // itemized activity; the Commission states no totals for it in the extracts, so raised / spent / cash stay empty
+      const contributors = [...O.contributors.values()].sort((a, b) => b.amt - a.amt).map(e => [e.nm, dollars(e.amt), e.n, e.place, e.job]);
+      filers.push({
+        name: O.committee || '(committee name not filed)', type: O.type || 'Committee named in the extract without an Org ID or type', office: null, district: null, party: null, committee: O.committee || null, id: null,
+        cycle: O.year, from: O.first !== '9999' ? O.first : null, to: O.last !== '0000' ? O.last : null, raised: null, spent: null, cash: null,
+        top: contributors.filter(e => e[1] > 0 && !/NON-ITEMIZED/.test(e[0])).slice(0, 10).map(e => [e[0], e[1]]),
+        contributors,
+        payees: [...O.payees.values()].sort((a, b) => b.amt - a.amt).map(e => [e.nm, dollars(e.amt), e.n, [...e.purpose].filter(Boolean).join('; ')]),
+        totals_from: null,
+        src: O.orgId ? { url: `${BASE}/SearchPages/OrganizationDetail.aspx?OrganizationID=${O.orgId}`, label: `Oklahoma Ethics Commission Guardian — ${O.committee} (ID ${O.orgId}), ${O.year}` } : { url: `${BASE}/DataDownload.aspx`, label: `Oklahoma Ethics Commission Guardian — ${O.year} bulk extracts, ${O.committee}` },
+      });
+      continue;
+    }
     const I = info.get(id) || {};
     const c = I.c || {};
     if (I.err) missing.push(`${id} ${O.cand}: committee page/report could not be read (${I.err})`);
-    const p = link.get(id), who = `committee ${id}`;
+    const p = link.get(id), who = `committee ${id}`, rec = id;
     const S = I.sum, A = n => (S ? S[n][1] : NaN), P = n => (S ? S[n][0] : NaN);
     const label = `${c.name || O.cand} committee ${id}${c.cycle ? ' (' + c.cycle + ')' : ''}`;
     const mine = [];
+    // the report's aggregate runs from the start of the committee's current cycle to the end of its period
+    const upTo = rows => (rows || []).reduce((s, [d, a]) => s + (d <= I.latest.end && (!I.start || d >= I.start) ? a : 0), 0);
     if (S) {
-      mine.push({ who, what: `${label}: latest report ${I.latest.desc}: line 1 + line 8 − line 16 = line 21`, ours: dollars(P('1') + P('8') - P('16')), official: dollars(P('21')) });
-      mine.push({ who, what: `${label}: Σ itemized monetary receipts in the bulk files = aggregate lines 3 + 4 + 5 on ${I.latest.desc}`, ours: dollars(O.mon), official: dollars(A('3') + A('4') + A('5')) });
-      mine.push({ who, what: `${label}: Σ itemized expenditures in the bulk files = aggregate lines 12 + 13 + 14 on ${I.latest.desc} (surplus, new-committee transfers, in-kind and asset transfers excluded)`, ours: dollars(O.exp1214 || 0), official: dollars(A('12') + A('13') + A('14')) });
+      mine.push({ who, rec, what: `${label}: latest report ${I.latest.desc}: line 1 + line 8 − line 16 = line 21`, ours: dollars(P('1') + P('8') - P('16')), official: dollars(P('21')) });
+      mine.push({ who, rec, what: `${label}: Σ itemized monetary receipts, refunds, forgiven loans and other funds in the bulk files (through the report's end date) = aggregate lines 3 + 4 + 5 + 6 on ${I.latest.desc}`, ours: dollars(upTo(O.mrows)), official: dollars(A('3') + A('4') + A('5') + (Number.isNaN(A('6')) ? 0 : A('6'))) });
+      mine.push({ who, rec, what: `${label}: Σ itemized expenditures in the bulk files = aggregate lines 12 + 13 + 14 on ${I.latest.desc} (surplus, transfers out to new or associated committees, in-kind and asset transfers excluded; through the report's end date)`, ours: dollars(upTo(O.erows)), official: dollars(A('12') + A('13') + A('14')) });
     }
     // a check needs a figure the report states (a summary line missing from the report's text layer is not compared)
     for (let i = mine.length - 1; i >= 0; i--) if (mine[i].official == null || mine[i].ours == null) mine.splice(i, 1);
@@ -265,7 +300,7 @@ function summary(f) {
     const contributors = [...O.contributors.values()].sort((a, b) => b.amt - a.amt).map(e => [e.nm, dollars(e.amt), e.n, e.place, e.job]);
     const ce = (I.ce || []).slice().sort((a, b) => a.begin.localeCompare(b.begin));
     filers.push({
-      name: c.name || O.cand, office: c.office || null, district: c.district || null, party: c.party || null, committee: O.committee || null, id: p ? p.id : null,
+      rec: id, type: 'Candidate Committee', local: LOCAL.test(c.office || '') || null, name: c.name || O.cand, office: c.office || null, district: c.district || null, party: c.party || null, committee: O.committee || null, id: p ? p.id : null,
       cycle: c.cycle || c.election || null, election: c.election || null,
       from: ce.length ? ce[0].begin : (O.first !== '9999' ? O.first : null), to: ce.length ? ce[ce.length - 1].end : (O.last !== '0000' ? O.last : null),
       raised: S ? dollars(A('8') - A('2')) : null, spent: S ? dollars(A('16') - A('15')) : null, cash: S ? dollars(P('21')) : null,
@@ -283,13 +318,14 @@ function summary(f) {
   console.log('filers', filers.length, 'with stated totals', filers.filter(f => f.raised != null).length, 'linked', filers.filter(f => f.id).length, 'contributor rows', filers.reduce((a, f) => a + f.contributors.length, 0), 'payee rows', filers.reduce((a, f) => a + f.payees.length, 0));
   write(ST, {
     authority: 'Oklahoma Ethics Commission — The Guardian electronic reporting system',
-    cycle: 'candidate committee election cycles with activity 2016–2026',
+    cycle: 'candidate committee election cycles and PAC, party and special function committee years with activity 2016–2026',
     sources: [
       { label: 'Oklahoma Ethics Commission — Download Data (contributions/loans and expenditures extracts, 2016–2026)', url: `${BASE}/DataDownload.aspx` },
       { label: 'Oklahoma Ethics Commission — candidate committees and their Contributions and Expenditures Reports', url: `${BASE}/SearchPages/Search.aspx?SearchTypeCodeHook=1F26BA5E-71EA-48E4-8D50-C1013E9FE0A7` },
     ],
     notes: [
       'raised / spent / cash come from the Schedule Summary of each committee\'s latest Contributions and Expenditures Report (aggregate column = the committee\'s election cycle); committees whose only filings are registrations or continuing reports carry no stated totals.',
+      'Political action, political party and special function committees (and committees the extracts name without an Org ID or type) carry one record per calendar year of their itemized receipts and expenditures; the extracts state no totals for them.',
       'Committees with any bulk activity from 2016 on are included, with all of their bulk rows (the extracts start in 2014).',
     ],
     filers, checks,
