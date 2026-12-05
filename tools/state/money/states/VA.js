@@ -103,10 +103,10 @@ function main() {
     let f; try { f = get(m, 'Report.csv'); } catch (e) { console.log('no folder', m); continue; }
     folders.push(m);
     for (const r of rows(f)) {
-      if (r.CommitteeType !== 'Candidate Campaign Committee' || r.FilingType !== 'Report') continue;
-      if (/SMOKETEST/i.test(r.CommitteeName)) continue; // the agency's own system-test committee (CC-21-00399 "XXXXX_SMOKETEST_XXXXX")
-      let office = officeOf(r);
-      if (!office[0]) {
+      if (r.FilingType !== 'Report') continue;
+      const isCC = r.CommitteeType === 'Candidate Campaign Committee';
+      let office = isCC ? officeOf(r) : [null, null];
+      if (isCC && !office[0]) {
         // office left blank or unreadable: the committee name states it ("Friends of X for Delegate", "X for Lt. Governor")
         // (only when the office field names no office at all: blank, "0.00", "N/A")
         const c = fold(r.CommitteeName), sw = r.IsStateWide === 'True', ga = r.IsGeneralAssembly === 'True', blank = !/[A-Z]{3}/.test(fold(r.OfficeSought));
@@ -117,29 +117,29 @@ function main() {
         // General Assembly / statewide flag
         if (!office[0] && (sw || ga || blank)) office = [sw ? '?sw' : ga ? '?ga' : '?', dn, clean(r.OfficeSought)];
       }
-      if (!office[0]) continue;
       const prev = reps.get(r.ReportId);
       if (prev && prev.submitted >= r.SubmittedDate) continue;
       reps.set(r.ReportId, { id: r.ReportId, code: r.CommitteeCode, committee: clean(r.CommitteeName), cand: clean(r.CandidateName), office, party: clean(r.Party), start: day(r.StartDate), end: day(r.EndDate),
+        ctype: clean(r.CommitteeType), local: r.IsLocal === 'True', ofRaw: clean(r.OfficeSought), distRaw: clean(r.District),
         amend: Number(r.AmendmentCount || 0), submitted: r.SubmittedDate, noact: r.NoActivity === 'True',
         account: String(r.AccountId || '').replace(/[{}]/g, '').toLowerCase() });
     }
   }
   // reports whose office could not be read take the chamber / office the same committee states on its other reports
   const known = new Map();
-  for (const r of reps.values()) if (!r.office[0].startsWith('?')) { const s = known.get(r.code) || new Set(); s.add(r.office[0]); known.set(r.code, s); }
+  for (const r of reps.values()) if (r.office[0] && !r.office[0].startsWith('?')) { const s = known.get(r.code) || new Set(); s.add(r.office[0]); known.set(r.code, s); }
   for (const [id, r] of reps) {
-    if (!r.office[0].startsWith('?')) continue;
+    if (!r.office[0] || !r.office[0].startsWith('?')) continue;
     const s = known.get(r.code);
     if (s && s.size === 1) r.office = [[...s][0], [...s][0] in STATEWIDE ? null : r.office[1]];
-    // the office field names some other office (Commonwealth's Attorney, Clerk of Court, U.S. House…): not a state office
-    else if (/[A-Z]{3}/.test(fold(r.office[2]))) { unread.push(`${r.code} ${r.committee} "${r.office[2]}"`); reps.delete(id); }
-    // no office stated and no state-office flag: not shown to be a state office
-    else if (r.office[0] === '?') reps.delete(id);
+    // the office field names some other office (Commonwealth's Attorney, Clerk of Court, U.S. House): shipped as filed, outside the state-office cycles
+    else if (/[A-Z]{3}/.test(fold(r.office[2]))) { unread.push(`${r.code} ${r.committee} "${r.office[2]}"`); r.office = [null, null]; }
+    // no office stated and no state-office flag: shipped as filed
+    else if (r.office[0] === '?') r.office = [null, null];
     // office left blank / "0.00" on every report: the agency's own General Assembly / statewide flag is all that is stated
     else r.office = [r.office[0] === '?ga' ? 'General Assembly (chamber not stated)' : 'Statewide (office not stated)', r.office[0] === '?ga' ? r.office[1] : null];
   }
-  if (unread.length) console.log('flagged state office but the report names another office (left out):', [...new Set(unread)].join(' ; '));
+  if (unread.length) console.log('flagged state office but the report names another office (shipped as filed):', [...new Set(unread)].join(' ; '));
   // current version of each report period per committee
   const byCmte = new Map();
   for (const r of reps.values()) {
@@ -151,42 +151,70 @@ function main() {
   const sel = new Map(), groups = new Map(), unplaced = [];
   for (const [code, m] of byCmte) {
     for (const r of m.values()) {
-      const c = regularCycle(r.office[0], r.end);
+      // state-office candidate committees: the office's regular cycle; every other filer (local-office candidates, other
+      // offices, PACs, party, referendum, inaugural, out-of-state committees): the calendar year of the report
+      const c = r.office[0] ? regularCycle(r.office[0], r.end) : { start: r.end.slice(0, 4) + '-01-01', end: r.end.slice(0, 4) + '-12-31' };
       if (!c) { unplaced.push(`${r.id} ${r.code} ${r.office}`); continue; }
       if (Number(c.end.slice(0, 4)) < MIN_CYCLE_END) continue;
       r.cycle = c; r.gk = code + '|' + c.start + '|' + c.end; sel.set(r.id, r);
-      const g = groups.get(r.gk) || { code, cycle: c, list: [], donors: new Map(), payees: new Map() }; g.list.push(r); groups.set(r.gk, g);
+      const g = groups.get(r.gk) || { code, cycle: c, list: [], donors: new Map(), payees: new Map(), loans: [], debts: [] }; g.list.push(r); groups.set(r.gk, g);
     }
   }
   console.log('reports', reps.size, 'current versions in cycles >=', MIN_CYCLE_END, sel.size, 'groups', groups.size, 'unplaced', unplaced.length, unplaced.slice(0, 20).join('; '));
   // ---- pass 2: schedules (a report's schedules may sit in any month's folder; rows dedupe by their schedule id)
-  const sumA = new Map(), sumB = new Map(), sumD = new Map(), G = new Map(), H = new Map(), seen = new Set();
+  const sumA = new Map(), sumB = new Map(), sumD = new Map(), sumC = new Map(), sumI = new Map(), sumEr = new Map(), sumEp = new Map(), sumF = new Map(), G = new Map(), H = new Map(), seen = new Set();
   const add = (map, id, c) => map.set(id, (map.get(id) || 0) + c);
-  const contrib = (r, sid, sums) => {
+  const contrib = (r, sid, sums, kind) => {
     const rep = sel.get(r.ReportId); if (!rep) return;
     if (seen.has(sid)) return; seen.add(sid);
     const c = cents(r.Amount); add(sums, r.ReportId, c);
     const g = groups.get(rep.gk), nm = personName(r);
     const loc = [clean(r.City), clean(r.StateCode)].filter(Boolean).join(', '), emp = [clean(r.NameOfEmployer), clean(r.OccupationOrTypeOfBusiness)].filter(Boolean).join(' / ');
-    const k = fold(nm) + '|' + fold(loc);
-    const e = g.donors.get(k) || { name: nm, c: 0, n: 0, loc, emp, last: '' }; e.c += c; e.n++;
+    const k = fold(nm) + '|' + fold(loc) + '|' + kind;
+    const e = g.donors.get(k) || { name: nm, c: 0, n: 0, loc, emp, last: '', kind }; e.c += c; e.n++;
     if (rep.end >= e.last) { e.last = rep.end; if (emp) e.emp = emp; }
     g.donors.set(k, e);
   };
   for (const m of folders) {
-    for (const r of rows(get(m, 'ScheduleA.csv'))) contrib(r, 'A' + r.ScheduleAId, sumA);
-    for (const r of rows(get(m, 'ScheduleB.csv'))) contrib(r, 'B' + r.ScheduleBId, sumB);
+    for (const r of rows(get(m, 'ScheduleA.csv'))) contrib(r, 'A' + r.ScheduleAId, sumA, 'cash');
+    for (const r of rows(get(m, 'ScheduleB.csv'))) contrib(r, 'B' + r.ScheduleBId, sumB, 'in-kind');
+    for (const r of rows(get(m, 'ScheduleC.csv'))) contrib(r, 'C' + r.ScheduleCId, sumC, 'other receipt: ' + (clean(r.ReceiptType) || 'type not stated'));
     for (const r of rows(get(m, 'ScheduleD.csv'))) {
       const rep = sel.get(r.ReportId); if (!rep) continue;
       const sid = 'D' + r.ScheduleDId; if (seen.has(sid)) continue; seen.add(sid);
       const c = cents(r.Amount); add(sumD, r.ReportId, c);
-      const g = groups.get(rep.gk), nm = personName(r), k = fold(nm);
-      const e = g.payees.get(k) || { name: nm, c: 0, n: 0, why: new Map() }; e.c += c; e.n++;
+      const g = groups.get(rep.gk), nm = personName(r), k = fold(nm) + '|expenditure';
+      const e = g.payees.get(k) || { name: nm, c: 0, n: 0, why: new Map(), kind: 'expenditure' }; e.c += c; e.n++;
       const w = clean(r.ItemOrService); if (w) e.why.set(w, (e.why.get(w) || 0) + 1);
       g.payees.set(k, e);
     }
+    for (const r of rows(get(m, 'ScheduleI.csv'))) {
+      const rep = sel.get(r.ReportId); if (!rep) continue;
+      const sid = 'I' + r.ScheduleIId; if (seen.has(sid)) continue; seen.add(sid);
+      const c = cents(r.Amount); add(sumI, r.ReportId, c);
+      const g = groups.get(rep.gk), nm = personName(r), k = fold(nm) + '|other disbursement';
+      const e = g.payees.get(k) || { name: nm, c: 0, n: 0, why: new Map(), kind: 'other disbursement' }; e.c += c; e.n++;
+      const w = clean(r.TypeOfDisposition); if (w) e.why.set(w, (e.why.get(w) || 0) + 1);
+      g.payees.set(k, e);
+    }
+    for (const r of rows(get(m, 'ScheduleE.csv'))) {
+      const rep = sel.get(r.ReportId); if (!rep) continue;
+      const sid = 'E' + r.ScheduleEId; if (seen.has(sid)) continue; seen.add(sid);
+      const c = cents(r.Amount), g = groups.get(rep.gk), rcv = r.TransactionType === 'R';
+      add(rcv ? sumEr : sumEp, r.ReportId, c);
+      const lender = clean(r.LenderIsIndividual === 'True' ? [r.LenderFirstName, r.LenderMiddleName, r.LenderLastOrCompanyName, r.LenderSuffix].filter(Boolean).join(' ') : r.LenderLastOrCompanyName);
+      const co = clean(r.CoBorrowerIsIndividual === 'True' ? [r.CoBorrowerFirstName, r.CoBorrowerMiddleName, r.CoBorrowerLastOrCompanyName, r.CoBorrowerSuffix].filter(Boolean).join(' ') : r.CoBorrowerLastOrCompanyName);
+      g.loans.push([lender, day(r.TransactionDate) || clean(r.TransactionDate), money(c), rcv ? 'received' : r.TransactionType === 'P' ? 'repaid' : clean(r.TransactionType), money(cents(r.LoanBalance)), [clean(r.LenderCity), clean(r.LenderState)].filter(Boolean).join(', '), co]);
+    }
+    for (const r of rows(get(m, 'ScheduleF.csv'))) {
+      const rep = sel.get(r.ReportId); if (!rep) continue;
+      const sid = 'F' + r.ScheduleFId; if (seen.has(sid)) continue; seen.add(sid);
+      const c = cents(r.Amount), g = groups.get(rep.gk);
+      add(sumF, r.ReportId, c);
+      g.debts.push([personName(r), day(r.TransactionDate) || clean(r.TransactionDate), money(c), clean(r.PurposeOfObligation), [clean(r.City), clean(r.StateCode)].filter(Boolean).join(', ')]);
+    }
     for (const r of rows(get(m, 'ScheduleG.csv'))) if (sel.has(r.ReportId)) G.set(r.ReportId, { a: cents(r.ScheduleATotal), b: cents(r.ScheduleBTotal), d: cents(r.ScheduleDTotal) });
-    for (const r of rows(get(m, 'ScheduleH.csv'))) if (sel.has(r.ReportId)) H.set(r.ReportId, { beg: cents(r.BeginningBalance), rec: cents(r.ContributionsReceived), recAll: cents(r.ContributionsAndReceiptsReceived), pay: cents(r.TotalPaymentsMade), end: cents(r.ExpendableFundsBalance) });
+    for (const r of rows(get(m, 'ScheduleH.csv'))) if (sel.has(r.ReportId)) H.set(r.ReportId, { beg: cents(r.BeginningBalance), rec: cents(r.ContributionsReceived), recAll: cents(r.ContributionsAndReceiptsReceived), pay: cents(r.TotalPaymentsMade), end: cents(r.ExpendableFundsBalance), c: cents(r.ScheduleCTotal), lr: cents(r.LoansReceivedTotal), lp: cents(r.LoansPaidTotal), i: cents(r.ScheduleITotal), debt: cents(r.TotalUnPaidDebts) });
     console.log('schedules', m);
   }
 
@@ -207,6 +235,17 @@ function main() {
     let codes = [...cand.keys()];
     // same surname, same seat: keep the committees whose candidate first name matches (e.g. Gretchen vs David Bulova)
     if (codes.length > 1) { const f = codes.filter(c => cand.get(c).some(r => fold(r.cand).split(' ').includes(first))); if (f.length) codes = f; }
+    // districts left blank on every report since LINK_FROM: link only on chamber + first and last name, and only when exactly one committee fits
+    if (!codes.length && (p.office === 'upper' || p.office === 'lower')) {
+      const alt = new Map();
+      for (const r of reps.values()) {
+        const c = regularCycle(r.office[0], r.end);
+        if (!c || Number(c.end.slice(0, 4)) < LINK_FROM || r.office[0] !== p.office || r.office[1]) continue;
+        const w = fold(r.cand).split(' '); if (!w.includes(last) || !w.includes(first)) continue;
+        alt.set(r.code, true);
+      }
+      if (alt.size === 1) codes = [...alt.keys()];
+    }
     if (!codes.length) { left.push(`${p.name} (${p.office} ${p.district || ''}): no committee`); continue; }
     for (const c of codes) { if (link.has(c) && link.get(c) !== p.id) throw new Error('committee linked twice ' + c); link.set(c, p.id); }
   }
@@ -226,7 +265,8 @@ function main() {
     const versions = (allByCode.get(g.code) || []).filter(r => r.end >= g.cycle.start && r.end <= g.cycle.end && r.office[0] === latest.office[0]);
     const withSeat = [...list].reverse().find(r => r.office[0] in STATEWIDE || r.office[1]) || versions.find(r => r.office[1]) || latest;
     const party = ([...list].reverse().find(r => r.party) || {}).party || null;
-    const f = { name: latest.cand, office: withSeat.office[0], district: withSeat.office[1], party, committee: `${latest.committee} (${g.code})`, id, cycle: label(g.cycle),
+    const state = !!latest.office[0], isCC = latest.ctype === 'Candidate Campaign Committee';
+    const f = { name: isCC && latest.cand ? latest.cand : latest.committee, office: state ? withSeat.office[0] : (isCC ? (latest.ofRaw || null) : latest.ctype), district: state ? withSeat.office[1] : (isCC ? (latest.distRaw || null) : null), party, type: latest.ctype, local: latest.local || undefined, committee: `${latest.committee} (${g.code})`, id, cycle: label(g.cycle),
       from: list[0].start, to: latest.end, raised: 0, spent: 0, cash: null, top: [], contributors: [], payees: [],
       src: { url: latest.account ? SEARCH + 'Committee/Index/' + latest.account : SEARCH, label: `Virginia Department of Elections campaign finance reports, committee ${g.code}` } };
     const who = id || f.name, tag = `${g.code} cycle ${f.cycle}`; f.rec = tag;
@@ -240,6 +280,13 @@ function main() {
         raised += h.rec; spent += h.pay; cash = h.end;
         checks.push({ who, rec: tag, what: `${tag}: report ${r.id} (${r.start}–${r.end}) beginning + receipts − payments = ending balance`, ours: money(h.beg + h.recAll - h.pay), official: money(h.end) });
       }
+      if (h) {
+        checks.push({ who, rec: tag, what: `: report  Schedule C rows = Schedule H Schedule C total`, ours: money(sumC.get(r.id) || 0), official: money(h.c) });
+        checks.push({ who, rec: tag, what: `: report  Schedule E loans received = Schedule H loans received total`, ours: money(sumEr.get(r.id) || 0), official: money(h.lr) });
+        checks.push({ who, rec: tag, what: `: report  Schedule E loans paid = Schedule H loans paid total`, ours: money(sumEp.get(r.id) || 0), official: money(h.lp) });
+        checks.push({ who, rec: tag, what: `: report  Schedule F debts = Schedule H total unpaid debts`, ours: money(sumF.get(r.id) || 0), official: money(h.debt) });
+        checks.push({ who, rec: tag, what: `: report  Schedule I rows = Schedule H Schedule I total`, ours: money(sumI.get(r.id) || 0), official: money(h.i) });
+      }
       if (gg) {
         checks.push({ who, rec: tag, what: `${tag}: report ${r.id} (${r.start}–${r.end}) Schedule A rows = Schedule G Schedule A total`, ours: money(sumA.get(r.id) || 0), official: money(gg.a) });
         checks.push({ who, rec: tag, what: `${tag}: report ${r.id} Schedule B rows = Schedule G Schedule B total`, ours: money(sumB.get(r.id) || 0), official: money(gg.b) });
@@ -251,10 +298,15 @@ function main() {
     g.who = who; g.tag = tag;
     f.raised = money(raised); f.spent = money(spent); f.cash = cash == null ? null : money(cash);
     // a lump line filed as a contributor named only "Unitemized" stays in the totals but is not a contributor
-    const donors = [...g.donors.values()].filter(e => !/^(unitemized\s*)+$/i.test(e.name)).sort((a, b) => b.c - a.c || a.name.localeCompare(b.name));
-    f.contributors = donors.map(e => [e.name, money(e.c), e.n, e.loc, e.emp]);
-    f.top = donors.slice(0, 10).map(e => [e.name, money(e.c)]);
-    f.payees = [...g.payees.values()].sort((a, b) => b.c - a.c || a.name.localeCompare(b.name)).map(e => [e.name, money(e.c), e.n, [...e.why.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '']);
+    const donors = [...g.donors.values()].filter(e => !/^(unitemized\s*)+$/i.test(e.name)).sort((a, b) => b.c - a.c || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
+    f.contributors = donors.map(e => [e.name, money(e.c), e.n, e.loc, e.emp, e.kind]);
+    // top = the largest contributors (Schedule A cash + Schedule B in-kind, summed per contributor); other receipts are not contributions
+    const tm = new Map(); for (const e of donors) if (e.kind === 'cash' || e.kind === 'in-kind') { const k = fold(e.name) + '|' + fold(e.loc), x = tm.get(k) || [e.name, 0]; x[1] += e.c; tm.set(k, x); }
+    f.top = [...tm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 10).map(x => [x[0], money(x[1])]);
+    f.payees = [...g.payees.values()].sort((a, b) => b.c - a.c || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind)).map(e => [e.name, money(e.c), e.n, [...e.why.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '', e.kind]);
+    // loans (Schedule E: [lender, date, amount, received|repaid, loan balance, city/state, co-borrower]) and debts (Schedule F: [creditor, date, amount, purpose, city/state])
+    if (g.loans.length) f.loans = g.loans.sort((a, b) => a[1].localeCompare(b[1]));
+    if (g.debts.length) f.debts = g.debts.sort((a, b) => a[1].localeCompare(b[1]));
     filers.push(f);
   }
   // carry-forward checks run over each committee's reports in date order (across its cycles)
@@ -272,16 +324,34 @@ function main() {
   console.log('reports without Schedule H:', missing);
   const linkedIds = new Set(filers.filter(f => f.id).map(f => f.id));
   const notes = [
+    'Every committee type the agency publishes ships: candidate campaign committees (state offices; local offices and any other office as filed, marked local where the agency flags them), political action committees, political party committees, referendum committees, inaugural committees and out-of-state political committees. The itemized lists are Schedule A (cash contributions), Schedule B (in-kind) and Schedule D (expenditures); Schedule C other receipts (interest, refunds, transfers) are listed with the contributors and Schedule I other disbursements with the payees, each row carrying its kind (cash, in-kind, other receipt: type; expenditure, other disbursement); Schedule E loans and Schedule F debts are the loans and debts lists on each filer. Each is checked against the Schedule H total.',
+    'Cycle: state-office candidate committees use the regular election cycle of the office (below); every other filer is one record per calendar year of its reports.',
     'Regular reports only; large-contribution (24/48-hour) reports are re-reported on the next regular report. Amended reports replace the original for the same period.',
     "Cycle = the office's regular election cycle on the agency's Jan 1 – Dec 31 cycle pattern (House: 2 years ending in an odd year; Senate: 4 years ending 2019/2023/2027; statewide: 4 years ending 2017/2021/2025/2029). The ElectionCycle stamped on each report is the cycle the committee registered for and is not updated when a committee keeps filing (e.g. CC-22-00004 reports for 2024–26 are stamped 2020–23), so it is not used to group reports.",
     'raised = Schedule H contributions received (itemized + unitemized + in-kind as the agency totals them); the agency committee page\'s "Contributions Received" column also includes Schedule C other receipts.',
     `${roster.length - linkedIds.size} of ${roster.length} officeholders not linked: ${left.join('; ')}`,
   ];
-  L.write(ST, { authority: 'Virginia Department of Elections', cycle: '2016–2026',
+  // every filer type ships; the output is written one filer at a time as gzip members (the full contributor lists are too
+  // large for a single JSON.stringify)
+  const bad = checks.filter(c => c.ours !== c.official);
+  const badBy = new Map(); for (const c of bad) (badBy.get(c.rec) || badBy.set(c.rec, []).get(c.rec)).push(c);
+  for (const f of filers) { if (f.rec != null) { const mine = badBy.get(f.rec); if (mine) f.issues = mine.map(c => ({ what: c.what, ours: c.ours, official: c.official })); else delete f.issues; } }
+  for (const f of filers) delete f.rec;
+  const head = { state: ST, authority: 'Virginia Department of Elections', cycle: '2016\u20132026', built: new Date().toISOString().slice(0, 10),
     sources: [{ label: 'Virginia Department of Elections campaign finance bulk data (CSV), months submitted ' + folders[0] + ' to ' + folders[folders.length - 1], url: BASE },
       { label: 'Virginia Department of Elections campaign finance reports (committee pages)', url: SEARCH }],
-    filers, checks, notes });
-  console.log('filers', filers.length, 'linked records', filers.filter(f => f.id).length, 'officeholders linked', linkedIds.size, '/', roster.length,
+    checks: { n: checks.length, failed: bad.map(c => ({ who: c.who, what: c.what, ours: c.ours, official: c.official })) }, notes };
+  // parts: VA.json.gz = header; VA.N.json.gz = the filers, one part per ~120 MB of JSON (keeps every file under GitHub's 100 MB and every JSON.parse small)
+  const DIRD = path.join(__dirname, '../data'); fs.mkdirSync(DIRD, { recursive: true });
+  for (const p of fs.readdirSync(DIRD)) if (p.startsWith(ST + '.') && /\.json(\.gz)?(\.part)?$/.test(p)) fs.rmSync(path.join(DIRD, p), { force: true });
+  const zl = require('zlib'); let size = 0;
+  const writeGz = (file, strings) => { const fd = fs.openSync(file, 'w'); let buf = [], bl = 0; const flush = () => { if (!bl) return; const s = Buffer.from(buf.join(''), 'utf8'); size += s.length; fs.writeSync(fd, zl.gzipSync(s, { level: 6 })); buf = []; bl = 0; };
+    for (const s of strings) { buf.push(s); bl += s.length; if (bl > 16e6) flush(); } flush(); fs.closeSync(fd); };
+  writeGz(path.join(DIRD, ST + '.json.gz'), [JSON.stringify(head).slice(0, -1) + ',"filers":[],"dropped":[]}']);
+  let pn = 0, cur = [], cl = 0;
+  const closePart = () => { if (!cur.length) return; pn++; writeGz(path.join(DIRD, `${ST}.${pn}.json.gz`), ['{"filers":[', ...cur.map((s, i) => (i ? ',' : '') + s), ']}']); cur = []; cl = 0; };
+  for (const f of filers) { const s = JSON.stringify(f); cur.push(s); cl += s.length; if (cl > 120e6) closePart(); }
+  closePart();  console.log(ST, filers.length, 'filers;', checks.length, 'checks,', bad.length, 'failed; parts', pn, 'uncompressed bytes', size);  console.log('filers', filers.length, 'linked records', filers.filter(f => f.id).length, 'officeholders linked', linkedIds.size, '/', roster.length,
     'contributor rows', filers.reduce((s, f) => s + f.contributors.length, 0), 'payee rows', filers.reduce((s, f) => s + f.payees.length, 0));
 }
 main();

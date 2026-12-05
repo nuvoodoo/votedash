@@ -31,8 +31,11 @@ for (const f of fs.existsSync(DATA) ? fs.readdirSync(DATA).filter(f => /^[A-Z]{2
   // gzip member at f.at = [offset, length], read one at a time
   const parts = []; let off = 0;
   // the discrepancy list goes in the detail too (one filer can carry hundreds); ni = how many
-  for (const x of filers) { if (x.contributors || x.payees || x.inkind || x.issues) { const z = zlib.gzipSync(JSON.stringify({ contributors: x.contributors, payees: x.payees, inkind: x.inkind, issues: x.issues })); x.at = [off, z.length]; off += z.length; parts.push(z); }
-    x.nc = x.contributors ? x.contributors.length : null; x.np = x.payees ? x.payees.length : null; x.nk = x.inkind ? x.inkind.length : null; x.ni = x.issues ? x.issues.length : null; delete x.contributors; delete x.payees; delete x.inkind; delete x.issues; }
+  // itemized lists (contributors, payees, in-kind, loans, debts, discrepancies) go in the detail; n* = how many of each
+  const LISTS = { contributors: 'nc', payees: 'np', inkind: 'nk', loans: 'nl', debts: 'nd', issues: 'ni' };
+  for (const x of filers) {
+    if (Object.keys(LISTS).some(k => x[k])) { const d = {}; for (const k in LISTS) d[k] = x[k] || null; const z = zlib.gzipSync(JSON.stringify(d)); x.at = [off, z.length]; off += z.length; parts.push(z); }
+    for (const [k, n] of Object.entries(LISTS)) { x[n] = x[k] ? x[k].length : null; delete x[k]; } }
   put(path.join(DIR, s.state + '.detail.gz'), Buffer.concat(parts));
   put(path.join(DIR, s.state + '.json'), JSON.stringify(filers));
   states[s.state] = { authority: s.authority, cycle: s.cycle || null, sources: s.sources || [], notes: s.notes || [], n: filers.length };
