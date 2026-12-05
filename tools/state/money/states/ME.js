@@ -1,5 +1,5 @@
 'use strict';
-// Maine — Commission on Governmental Ethics and Election Practices, Maine Campaign Finance Disclosure
+// Maine - Commission on Governmental Ethics and Election Practices, Maine Campaign Finance Disclosure
 // (mainecampaignfinancedisclosure.com, public pages and the site's own CSV downloads, no login).
 // The system holds every candidacy from election year 2018 on (its election-year filter starts at 2018; nothing earlier
 // is published there). One filer record per candidacy (candidate x election year), as the Commission's All Candidates
@@ -10,7 +10,7 @@
 // ("2024 General Election") or, with no election named, whose period its date falls in.
 // contributors = every Monetary / In-Kind Contribution summed per contributor as filed, net of Returned Monetary
 // Contributions; payees = every Expenditure / Debt Payment / Loan Payment summed per payee with its purposes.
-// cash = the filer's Current Cash Balance (filer profile) on the filer's latest candidacy.
+// cash is not published in the downloads and is left empty.
 // Checks per candidacy: the itemized receipts / disbursements in the download against the Commission's Total Money
 // Received / Total Disbursements for that candidacy.
 const fs = require('fs');
@@ -24,7 +24,7 @@ const SITE = 'https://www.mainecampaignfinancedisclosure.com';
 const ROSTER = process.env.ROSTER || path.join(process.env.TEMP || '', 'claude/s/359353218246/scratchpad/money/roster/ME.json');
 const DIR = path.join(L.RAW, ST);
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36';
-const JAR = path.join(DIR, 'cookies.txt');
+const JAR = process.env.JAR || path.join(DIR, 'cookies.txt');
 const GAP = Number(process.env.GAP || 1500);
 const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 let last = 0;
@@ -81,7 +81,7 @@ function section(html, title) {
 const returned = h => { const m = /Returned ([\d,]+) records?/.exec(strip(h)); if (!m) throw new Error('no record count'); return Number(m[1].replace(/,/g, '')); };
 
 const NOTE = s => console.log('  ' + s);
-const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z' -]/g, ' ');
+const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z' -]/g, ' ');
 const SUFFIX = new Set(['jr', 'sr', 'ii', 'iii', 'iv']);
 const words = s => norm(s).replace(/^\s*dr\.?\s+/, '').split(/\s+/).filter(w => w && !SUFFIX.has(w));
 const NICK = [['william', 'bill', 'will', 'billy'], ['michael', 'mike'], ['james', 'jim', 'jimmy'], ['joseph', 'joe'], ['robert', 'bob', 'rob', 'bobby'], ['thomas', 'tom'], ['nicholas', 'nick'], ['christopher', 'chris'], ['john', 'jack', 'jon'], ['pamela', 'pam'], ['katherine', 'kathy', 'kate', 'katie', 'kathleen'], ['stephen', 'steve', 'steven'], ['matthew', 'matt'], ['joshua', 'josh'], ['jennifer', 'jen', 'jenny'], ['samuel', 'sam'], ['gregory', 'greg'], ['alexander', 'alex'], ['benjamin', 'ben'], ['david', 'dave'], ['richard', 'rick', 'dick', 'rich'], ['edward', 'ed', 'eddie'], ['daniel', 'dan'], ['anthony', 'tony'], ['jeffrey', 'jeff'], ['timothy', 'tim'], ['charles', 'chuck', 'charlie'], ['elizabeth', 'liz', 'beth', 'betsy'], ['deborah', 'debbie', 'deb'], ['susan', 'sue'], ['patricia', 'pat', 'trish'], ['ronald', 'ron'], ['donald', 'don'], ['kenneth', 'ken'], ['lawrence', 'larry'], ['margaret', 'peggy', 'meg', 'maggie'], ['rebecca', 'becky'], ['victoria', 'vicki', 'tori'], ['nathan', 'nate'], ['randall', 'randy'], ['gerald', 'gerry', 'jerry'], ['frederick', 'fred'], ['raymond', 'ray'], ['walter', 'walt'], ['abigail', 'abby'], ['zachary', 'zach', 'zack'], ['andrew', 'andy', 'drew'], ['douglas', 'doug'], ['jessica', 'jess'], ['cynthia', 'cindy'], ['allison', 'ali'], ['theodore', 'ted'], ['amanda', 'mandy'], ['eleanor', 'ellie'], ['sophia', 'sophie'], ['kimberly', 'kim'], ['suzanne', 'sue']];
@@ -121,11 +121,12 @@ function windows(from, to, out = []) {
 }
 function transactions() {
   const total = returned(page(`${SITE}/public/activities?${TQ}&limit=50`, 'counts'));
-  const ws = windows('2000-01-01', '2030-12-31');
+  let ws = windows('2000-01-01', '2030-12-31');
+  if (process.env.WORKER === 'rev') ws = ws.reverse(); else if (process.env.WORKER === 'mid') ws = ws.slice(Math.floor(ws.length / 2)).concat(ws.slice(0, Math.floor(ws.length / 2)));
   const rows = [];
   for (const w of ws) {
     const t = download(`file_type=public%2Factivities&${TQ}&q%5Bdate_gteq%5D=${w.from}&q%5Bdate_lteq%5D=${w.to}`, `tx_${w.from}_${w.to}.csv`);
-    const rs = L.csv(t.replace(/^﻿/, '')); const head = rs.shift();
+    const rs = L.csv(t.replace(/^\uFEFF/, '')); const head = rs.shift();
     const got = rs.filter(r => r.length > 1).map(r => Object.fromEntries(head.map((k, i) => [k, r[i]])));
     if (got.length !== w.n) throw new Error(`window ${w.from}..${w.to}: ${got.length} rows downloaded, the site lists ${w.n}`);
     rows.push(...got);
@@ -135,18 +136,108 @@ function transactions() {
 
 const RECEIPT = new Set(['Monetary Contribution', 'In-Kind Contribution', 'MCEA Payment', 'Loan', 'Bank Interest', 'Returned Expenditure', 'Other Receipt']);
 
-function main() {
+const KIND = { individual: 'individual', candidate: 'self', candidate_committee: 'committee', political_action_committee: 'committee', political_party_committee: 'party' };
+// Total Money Received counts these; in-kind contributions and loan forgiveness are not part of it (tested against the Commission's totals)
+const IN = new Set(['Monetary Contribution', 'MCEA Payment', 'Loan', 'Bank Interest', 'Transfer from Previous Campaign']);
+const IN_RETURN = new Set(['Returned Monetary Contribution', 'Return of MCEA Funds']);
+const SPEND = new Set(['Expenditure', 'Debt Payment', 'Loan Payment']);
+const CONTRIB = new Set(['Monetary Contribution', 'In-Kind Contribution', 'MCEA Payment', 'Loan', 'Transfer from Previous Campaign', 'Loan Forgiveness']);
+const sp = s => String(s || '').replace(/\s+/g, ' ').trim();
+
+function link(roster, office, district, name) {
+  const o = OFFICE_ROSTER[office]; if (!o) return null;
+  const w = words(name); if (w.length < 2) return null;
+  const first = w[0], last = w[w.length - 1];
+  const hits = roster.filter(p => p.office === o && String(p.district) === String(district || '') && (() => {
+    const pw = words(p.name); if (pw.length < 2) return false;
+    const pf = pw[0], pl = pw[pw.length - 1];
+    return pl === last && (pf === first || nickOk(pf, first) || pf.startsWith(first) || first.startsWith(pf));
+  })());
+  return hits.length === 1 ? hits[0].id : null;
+}
+const OFFICE_ROSTER = { Representative: 'lower', Senator: 'upper', Governor: 'Governor' };
+
+function build() {
   const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8'));
   const cands = candidacies();
-  console.log(cands.length, 'candidacies', YEARS.map(y => y + ':' + cands.filter(c => c.year === y).length).join(' '));
-  const { rows, total } = transactions();
-  console.log(rows.length, 'transactions downloaded; the site lists', total);
-  if (process.env.STAGE === 'dl') {
-    const tally = (k) => { const m = new Map(); for (const r of rows) m.set(r[k], (m.get(r[k]) || 0) + 1); return [...m].sort((a, b) => b[1] - a[1]); };
-    console.log(tally('Transaction Type')); console.log(tally('Itemized')); console.log(tally('Election').slice(0, 40)); console.log(tally('Filer Office'));
-    const fids = new Map(); for (const c of cands) fids.set(c.fid, (fids.get(c.fid) || 0) + 1);
-    console.log('filer ids', fids.size, 'with >1 candidacy', [...fids.values()].filter(v => v > 1).length, 'tx filers', new Set(rows.map(r => r['Filer ID'])).size, 'tx filers not in candidacies', [...new Set(rows.map(r => r['Filer ID']))].filter(f => !fids.has(f)).length);
+  const { rows } = transactions();
+  const byF = new Map();
+  for (const c of cands) { if (!c.fid) throw new Error('candidacy without filer id ' + c.name); (byF.get(c.fid) || byF.set(c.fid, []).get(c.fid)).push(c); }
+  for (const cs of byF.values()) cs.sort((a, b) => a.year - b.year);
+  const recs = new Map();
+  const get = (key, make) => recs.get(key) || recs.set(key, make()).get(key);
+  for (const c of cands) get(c.fid + '|' + c.year, () => ({ c, rows: [] }));
+  const un = new Set();
+  for (const r of rows) {
+    const fid = r['Filer ID'], d = r['Transaction Date'], y = +d.slice(0, 4), cs = byF.get(fid);
+    if (cs) { const c = cs.find(x => x.year >= y) || cs[cs.length - 1]; recs.get(fid + '|' + c.year).rows.push(r); }
+    else {
+      un.add(fid);
+      get(fid + '|tx' + y, () => ({ c: { year: y, name: sp(r['Filer Name']), office: sp(r['Filer Office']), district: sp(r['Filer District']), party: null, received: null, disbursed: null, fid, unlisted: true }, rows: [] })).rows.push(r);
+    }
+  }
+  console.log(un.size, 'transaction filers not among the candidacy lists');
+  // officeholder link by filer id: the one roster person matching any of the filer's candidacies
+  const linked = new Map();
+  for (const [fid, cs] of byF) { const ids = new Set(cs.map(c => link(roster, c.office, c.district, c.name)).filter(Boolean)); if (ids.size === 1) linked.set(fid, [...ids][0]); }
+  const filers = [], checks = [];
+  let n = 0;
+  for (const { c, rows: tx } of recs.values()) {
+    const id = linked.get(c.fid) || null, who = id || c.name, rec = n++;
+    const cycle = c.unlisted ? `${c.year} (transactions dated ${c.year})` : `${c.year} election`;
+    let rc = 0, ds = 0, from = null, to = null;
+    const cm = new Map(), pm = new Map(), kinds = { individual: 0, committee: 0, party: 0, self: 0, other: 0 };
+    for (const r of tx) {
+      const a = cents(r['Amount']), d = r['Transaction Date'];
+      if (!from || d < from) from = d; if (!to || d > to) to = d;
+      const t = r['Transaction Type'];
+      if (IN.has(t)) rc += a; else if (IN_RETURN.has(t)) rc -= a;
+      if (SPEND.has(t)) ds += a; else if (t === 'Returned Expenditure') ds -= a;
+      const sign = CONTRIB.has(t) ? 1 : IN_RETURN.has(t) ? -1 : 0;
+      if (sign) {
+        const nm = sp(r['Contact Name']) || (t === 'MCEA Payment' ? 'Maine Clean Election Fund' : ''), place = [sp(r['Contact City']), sp(r['Contact State'])].filter(Boolean).join(', ');
+        const k = nm + '|' + place, e = cm.get(k) || [nm, 0, 0, place, '']; e[1] += sign * a; e[2]++;
+        const eo = [sp(r['Employer Name']), sp(r['Occupation']) === 'other' ? sp(r['Occupation Other']) : sp(r['Occupation'])].filter(Boolean).join(' / '); if (eo) e[4] = eo;
+        cm.set(k, e); kinds[KIND[r['Contact Type']] || 'other'] += sign * a;
+      } else if (t === 'Expenditure' || t === 'Debt Payment' || t === 'Loan Payment') {
+        const nm = sp(r['Contact Name']), e = pm.get(nm) || [nm, 0, 0, new Set()]; e[1] += a; e[2]++; const pu = sp(r['Description']) || sp(r['Purpose']); if (pu) e[3].add(pu); pm.set(nm, e);
+      }
+    }
+    const contributors = [...cm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], $(e[1]), e[2], e[3], e[4]]);
+    const payees = [...pm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], $(e[1]), e[2], [...e[3]].slice(0, 3).join('; ')]);
+    if (c.received != null) {
+      checks.push({ rec, who, what: `${cycle}: itemized receipts (money, MCEA payments, loans, interest, transfers, net of returns; in-kind excluded) in the transaction download = Total Money Received`, ours: $(rc), official: $(c.received) });
+      checks.push({ rec, who, what: `${cycle}: itemized disbursements in the transaction download = Total Disbursements`, ours: $(ds), official: $(c.disbursed) });
+    }
+    filers.push({
+      rec, name: c.name, office: c.office, district: c.district || null, party: c.party || null, committee: null, cfid: c.fid, id, cycle,
+      status: c.status, financing: c.financing, from, to,
+      raised: c.received != null ? $(c.received) : $(rc), spent: c.disbursed != null ? $(c.disbursed) : $(ds), cash: null,
+      top: contributors.slice(0, 10).map(e => [e[0], e[1]]), contributors, payees,
+      kinds: Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, $(v)])),
+      src: { url: `${SITE}/public/filers/${c.fid}`, label: `Maine Campaign Finance Disclosure, ${c.name}, ${cycle}` },
+    });
+  }
+  return { filers, checks, rows, cands };
+}
+
+function main() {
+  if (process.env.WORKER) { const r = transactions(); console.log('worker done', r.rows.length); return; }
+  const { filers, checks, rows, cands } = build();
+  if (process.env.STAGE === 'chk') {
+    const bad = checks.filter(c => c.ours !== c.official);
+    console.log(checks.length, 'checks', bad.length, 'failed'); for (const b of bad.slice(0, 15)) console.log(b.who, b.what, b.ours, b.official);
     return;
   }
+  L.write(ST, {
+    authority: 'Maine Commission on Governmental Ethics and Election Practices (Maine Campaign Finance Disclosure)',
+    cycle: 'Election years 2018 through 2026 (every candidacy the Commission lists; one record per candidacy)',
+    sources: [
+      { label: 'All Candidates (every candidacy, by election year)', url: `${SITE}/public/candidates` },
+      { label: 'All Transactions (candidate filers), the Commission\'s CSV download', url: `${SITE}/public/activities?q%5Bfiler_type_key_eq%5D=candidate` },
+    ],
+    filers, checks,
+    notes: [`The Commission's system lists candidacies from election year 2018 on. ${cands.length} candidacies and ${rows.length} candidate transactions are published here.`],
+  });
 }
 main();
