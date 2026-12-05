@@ -1,5 +1,5 @@
 'use strict';
-// North Carolina — State Board of Elections (NCSBE) campaign finance (cf.ncsbe.gov/CFOrgLkup): the committee list, each
+// North Carolina - State Board of Elections (NCSBE) campaign finance (cf.ncsbe.gov/CFOrgLkup): the committee list, each
 // committee's documents, and each Disclosure Report's data exports (Cover, Detailed Summary, Receipts, Expenditures);
 // plus the NCSBE candidate listings 2016-2026 (dl.ncsbe.gov), which give the office a candidate filed for.
 // Filers: every state-level committee (SBoE id STA-...) whose report cover gives the committee type "Candidate Committee"
@@ -11,9 +11,9 @@
 // raised/spent = the cycle's last report's election-to-date Total Receipts / Total Expenditures (as stated); cash = its
 // Cash on Hand at End of Reporting Period. contributors = itemized receipts of the contribution types in the cycle
 // (prior-period items counted once), summed per contributor; payees = itemized expenditures, summed per payee.
-// Checks per report: beginning + receipts − expenditures = ending; beginning = the previous report's ending; itemized
-// receipt lines = Total Receipts − Loan Proceeds; itemized expenditure lines = Total Expenditures − In-Kind
-// Contributions − Loan Repayments; per cycle, the reports' period totals = the last report's election-to-date totals.
+// Checks per report: beginning + receipts - expenditures = ending; beginning = the previous report's ending; itemized
+// receipt lines = Total Receipts - Loan Proceeds; itemized expenditure lines = Total Expenditures - In-Kind
+// Contributions - Loan Repayments; per cycle, the reports' period totals = the last report's election-to-date totals.
 const fs = require('fs');
 const path = require('path');
 const L = require('../lib');
@@ -31,7 +31,7 @@ const cents = v => { const n = L.num(v); return Number.isFinite(n) ? Math.round(
 const $ = c => c / 100;
 const sum = (a, f) => a.reduce((t, x) => t + f(x), 0);
 const iso = s => { const m = /^(\d+)\/(\d+)\/(\d{4})$/.exec(s || ''); return m ? `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}` : null; };
-const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
+const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
 const SUFFIX = /^(JR|SR|II|III|IV)$/;
 const words = s => norm(s).split(' ').filter(w => w && !SUFFIX.test(w));
 const candName = s => { const nicks = [...String(s).matchAll(/\(([^)]*)\)|"([^"]*)"/g)].flatMap(m => words(m[1] || m[2])); const w = words(String(s).replace(/\([^)]*\)|"[^"]*"/g, ' ')); return { first: w[0], mid: w.slice(1, -1), last: w[w.length - 1], nicks }; };
@@ -68,123 +68,157 @@ async function committeeList() {
   return j.Data;
 }
 
+const key = c => c.SBoEID || 'OG' + c.OrgGroupID;
 async function main() {
   const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8'));
   const all = await committeeList();
-  const sta = all.filter(c => /^STA-/.test(c.SBoEID || '') && c.CandName);
-  console.log('committees', all.length, 'state-level with a candidate name', sta.length);
+  console.log('committees', all.length);
 
-  // 1. documents of each: Disclosure Reports with data for periods from 2016 (one filing per period: the amendment
-  //    with the higher data id replaces the earlier one)
-  const reps = new Map();
-  await pool(sta, CONC, async c => {
-    const t = await get(`${B}/CFOrgLkup/DocumentGeneralResult?sid=${c.SBoEID}&ogid=${c.OrgGroupID}`, `docs/${c.SBoEID}.html`);
+  // 1. documents of every committee (state, local, federal-registered, parties, PACs, every type): Disclosure Reports with
+  //    data for periods from 2015 (the cycle running in 2016); one filing per period: the amendment with the higher data id
+  //    replaces the earlier one
+  const reps = new Map(), imageOnly = [], other = {};
+  await pool(all, 8, async c => {
+    const t = await get(`${B}/CFOrgLkup/DocumentGeneralResult?sid=${c.SBoEID || ''}&ogid=${c.OrgGroupID}`, `docs/${key(c)}.html`);
     const m = /"data":(\{"Data":\[[\s\S]*?\],"Total":\d+\})/.exec(t);
-    if (!m) { if (/Results Returned: 0\b/.test(t)) return; throw new Error('no document list for ' + c.SBoEID); }
-    const ds = JSON.parse(m[1]).Data.filter(d => d.DocumentType === 'Disclosure Report' && d.ReportType !== '48-Hour Notice' && d.DataLink && iso(d.PeriodStartDate) >= '2015-01-01' /* the cycle running in 2016 */);
+    if (!m) { if (/Results Returned: 0\b/.test(t)) return; throw new Error('no document list for ' + key(c)); }
+    const all = JSON.parse(m[1]).Data;
+    for (const d of all) if (d.DataLink && d.DocumentType !== 'Disclosure Report') other[d.DocumentType + '|' + d.ReportType] = (other[d.DocumentType + '|' + d.ReportType] || 0) + 1;
+    const dr = all.filter(d => d.DocumentType === 'Disclosure Report' && d.ReportType !== '48-Hour Notice');
+    for (const d of dr) if (!d.DataLink && (iso(d.PeriodEndDate) || '9') >= '2016-01-01') imageOnly.push({ id: key(c), name: c.OrgName, d: d.ReportYear + ' ' + d.ReportType, end: d.PeriodEndDate, img: d.ImageLink });
+    const ds = dr.filter(d => d.DataLink && iso(d.PeriodStartDate) >= '2015-01-01');
     const per = new Map();
     for (const d of ds) { const k = d.PeriodStartDate + '|' + d.PeriodEndDate; if (!per.has(k) || +d.DataLink > +per.get(k).DataLink) per.set(k, d); }
     const list = [...per.values()].sort((a, b) => iso(a.PeriodStartDate).localeCompare(iso(b.PeriodStartDate)) || iso(a.PeriodEndDate).localeCompare(iso(b.PeriodEndDate)));
-    if (list.length) reps.set(c.SBoEID, list);
+    if (list.length) reps.set(key(c), list);
   });
-  const active = sta.filter(c => reps.has(c.SBoEID));
-  console.log('with report data from 2016:', active.length);
+  const cand0 = all.filter(c => reps.has(key(c)));
+  console.log('committees with report data from 2015:', cand0.length, 'reports', [...reps.values()].reduce((a, l) => a + l.length, 0), 'image-only disclosure reports from 2016:', imageOnly.length, 'other doc types with data:', JSON.stringify(other));
+  fs.writeFileSync(path.join(DIR, 'image-only-reports.json'), JSON.stringify(imageOnly));
+  if (process.env.STOP === 'docs') return;
 
-  // 2. committee type from the latest report's cover
-  const cand = [];
-  await pool(active, CONC, async c => {
-    const r = reps.get(c.SBoEID).slice(-1)[0];
+  // 2. committee type, candidate and address from the latest report's cover
+  const cov = new Map();
+  await pool(cand0, 16, async c => {
+    const r = reps.get(key(c)).slice(-1)[0];
     const t = await get(`${B}/CFOrgLkup/ReportDetail?handler=Export&RID=${r.DataLink}&TP=CVR&sid=&cn=`, `reports/${r.DataLink}-cvr.csv`);
-    const cov = rowsOf(t.slice(t.indexOf('\n') + 1).split(/\r?\n\r?\n/)[0])[0];
-    if (!cov || !cov['Committee Type']) throw new Error('no cover for ' + r.DataLink);
-    if (cov['Committee Type'] === 'Candidate Committee') cand.push(c);
+    const blocks = t.split(/\r?\n\r?\n/);
+    const cv = rowsOf(blocks[0].slice(blocks[0].indexOf('\n') + 1))[0];
+    if (!cv) { cov.set(key(c), { type: null, cand: null }); return; }
+    const off = rowsOf((blocks.find(b => /^"?OFFICERS"?/.test(b.trim())) || '').replace(/^[^\n]*\n/, ''));
+    cov.set(key(c), { type: cv['Committee Type'] || null, cand: (off.find(o => o.Type === 'Candidate') || {}).Name || null });
   });
-  console.log('candidate committees:', cand.length);
+  const types = {}; for (const v of cov.values()) types[v.type] = (types[v.type] || 0) + 1;
+  console.log('committee types:', JSON.stringify(types));
+  const cand = cand0;
 
   // 3. report data
-  const jobs = cand.flatMap(c => reps.get(c.SBoEID).flatMap(r => ['SUM', 'REC', 'EXP'].map(tp => ({ r, tp }))));
-  await pool(jobs, CONC, ({ r, tp }) => get(`${B}/CFOrgLkup/ReportDetail?handler=Export&RID=${r.DataLink}&TP=${tp}&sid=&cn=`, `reports/${r.DataLink}-${tp.toLowerCase()}.csv`));
-  const data = rid => {
-    const s = Object.fromEntries(rowsOf(fs.readFileSync(path.join(DIR, `reports/${rid}-sum.csv`), 'utf8')).map(r => [r.Section, { p: cents(r.Period), c: cents(r.Cycle) }]));
-    return { s, rec: rowsOf(fs.readFileSync(path.join(DIR, `reports/${rid}-rec.csv`), 'utf8')), exp: rowsOf(fs.readFileSync(path.join(DIR, `reports/${rid}-exp.csv`), 'utf8')) };
-  };
+  const jobs = cand.flatMap(c => reps.get(key(c)).flatMap(r => ['SUM', 'REC', 'EXP'].map(tp => ({ r, tp }))));
+  console.log('report exports to fetch:', jobs.length);
+  await pool(jobs, 24, ({ r, tp }) => get(`${B}/CFOrgLkup/ReportDetail?handler=Export&RID=${r.DataLink}&TP=${tp}&sid=&cn=`, `reports/${r.DataLink}-${tp.toLowerCase()}.csv`));
+  if (process.env.STOP === 'reports') return;
 
-  // 4. candidate listings: state contests (NC ... and district attorney), one entry per person and contest
+  const rd = f => { const p = path.join(DIR, f); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''; };
+  const data = rid => {
+    const s = Object.fromEntries(rowsOf(rd(`reports/${rid}-sum.csv`)).map(r => [r.Section, { p: cents(r.Period), c: cents(r.Cycle) }]));
+    return { s, rec: rowsOf(rd(`reports/${rid}-rec.csv`)), exp: rowsOf(rd(`reports/${rid}-exp.csv`)) };
+  };
+  const ZERO = { p: 0, c: 0 };
+  const sec = (s, name, re) => s[name] || s[Object.keys(s).find(k => re.test(k))] || ZERO;
+  const TR = s => sec(s, 'Total Receipts', /^Total Receipts/i), TE = s => sec(s, 'Total Expenditures', /^Total Expenditures/i);
+  const BEG = s => sec(s, 'Cash on Hand at Beginning', /^Cash on Hand at Beginning/i), END = s => sec(s, 'Cash on Hand at End of Reporting Period', /^Cash on Hand at End/i);
+  // receipts that are not contributions from a contributor: loan proceeds (separate schedule), interest, refunds, reimbursements, sales
+  const NONCONTRIB = /^(Loan|Interest|Refund|Reimburs|Outside Source|Exempt|Sale)|to be Reimbursed/i;
+
+  // 4. candidate listings 2016-2026: every contest, one entry per person, contest and county (statewide contests once)
+  const STATE_CONTEST = /^NC (?!.*PRESIDENT)|^DISTRICT ATTORNEY/;
   const listing = [];
   for (const y of LYEARS) {
     const t = await get(LISTING(y), `Candidate_Listing_${y}.csv`);
-    const rows = rowsOf(t.replace(/^﻿/, ''));
+    const rows = rowsOf(t.replace(/^\uFEFF/, ''));
     if (!rows.length || !('contest_name' in rows[0]) || !('last_name' in rows[0])) throw new Error(`listing ${y}: unexpected columns ${Object.keys(rows[0] || {})}`);
     const seen = new Set();
     for (const r of rows) {
-      if (!/^NC (?!.*PRESIDENT)|^DISTRICT ATTORNEY/.test(r.contest_name) || /^US /.test(r.contest_name)) continue;
-      const k = `${r.contest_name}|${norm(r.first_name)}|${norm(r.last_name)}`; if (seen.has(k)) continue; seen.add(k);
-      listing.push({ ...r, y });
+      if (/^US |PRESIDENT/.test(r.contest_name)) continue;
+      const st = STATE_CONTEST.test(r.contest_name);
+      const k = `${r.contest_name}|${st ? '' : r.county_name}|${norm(r.first_name)}|${norm(r.last_name)}`; if (seen.has(k)) continue; seen.add(k);
+      listing.push({ ...r, y, st });
     }
   }
   const byLast = new Map(); for (const r of listing) { const k = words(r.last_name).pop(); if (!byLast.has(k)) byLast.set(k, []); byLast.get(k).push(r); }
 
   const filers = [], checks = [], notes = [];
-  let unplaced = 0;
+  let unplaced = 0, nrec = 0;
+  const ctypes = {};
   for (const c of cand) {
-    const n = candName(c.CandName);
-    const m = /\(([^,()]+),\s*([^()]*)\)\s*$/.exec(c.OrgName); if (m && words(m[1]).pop() === n.last) n.alt = words(m[2].replace(/"/g, ' ')).slice(0, 1);
-    const names = new Set([n.first, ...n.nicks, ...(n.alt || [])].filter(Boolean));
-    const lst = (byLast.get(n.last) || []).filter(r => [r.first_name, r.nick_name, (r.name_on_ballot || '').replace(/^(MRS?|MS|DR)\.?\s+/i, ''), (/\(([^)]+)\)/.exec(r.name_on_ballot || '') || [])[1]].filter(Boolean).some(x => names.has(words(x)[0])));
-    const rs = reps.get(c.SBoEID).map(r => ({ r, ...data(r.DataLink) }));
+    const id = key(c), cv = cov.get(id), sta = /^STA-/.test(c.SBoEID || ''), fed = /^FED-/.test(c.SBoEID || '');
+    const isCand = (cv.type === 'Candidate Committee') || (!cv.type && !!c.CandName);
+    const cname = String(cv.cand || c.CandName || '').trim();
+    let lst = [];
+    if (isCand && cname) {
+      const n = candName(cname);
+      const m = /\(([^,()]+),\s*([^()]*)\)\)?\s*$/.exec(c.OrgName); if (m && words(m[1]).pop() === n.last) n.alt = words(m[2].replace(/"/g, ' ').replace(/\([^)]*\)?/g, ' ')).slice(0, 1);
+      const names = new Set([n.first, ...n.nicks, ...(n.alt || [])].filter(Boolean));
+      const county = ((/\(([^()]+)\)\)\s*$/.exec(c.OrgName) || [])[1] || '').trim().toUpperCase();
+      lst = (byLast.get(n.last) || []).filter(r => (sta ? r.st : !r.st && (!county || r.county_name.toUpperCase() === county)) && [r.first_name, r.nick_name, (r.name_on_ballot || '').replace(/^(MRS?|MS|DR)\.?\s+/i, ''), (/\(([^)]+)\)/.exec(r.name_on_ballot || '') || [])[1]].filter(Boolean).some(x => names.has(words(x)[0])));
+    }
+    const rs = reps.get(id).map(r => ({ r, ...data(r.DataLink) }));
     // cycles
     const groups = []; let g = null;
     for (const x of rs) {
-      const tr = x.s['Total Receipts'], te = x.s['Total Expenditures'];
-      if (!tr || !te || !x.s['Cash on Hand at Beginning'] || !x.s['Cash on Hand at End of Reporting Period']) throw new Error(`report ${x.r.DataLink}: summary lines missing`);
+      const tr = TR(x.s), te = TE(x.s);
       const prev = g && g[g.length - 1];
-      const runsOn = prev && tr.c === prev.s['Total Receipts'].c + tr.p && te.c === prev.s['Total Expenditures'].c + te.p;
+      const runsOn = prev && tr.c === TR(prev.s).c + tr.p && te.c === TE(prev.s).c + te.p;
       const fresh = tr.c === tr.p && te.c === te.p;
       if (!g || (!runsOn && fresh)) { g = []; groups.push(g); }
       g.push(x);
     }
     let prevEnd = null;
     for (const grp of groups) {
-      if (iso(grp[grp.length - 1].r.PeriodEndDate) < '2016-01-01') { prevEnd = { id: grp[grp.length - 1].r.DataLink, end: grp[grp.length - 1].s['Cash on Hand at End of Reporting Period'].p }; continue; }
-      const fresh0 = grp[0].s['Total Receipts'].c === grp[0].s['Total Receipts'].p && grp[0].s['Total Expenditures'].c === grp[0].s['Total Expenditures'].p;
-      const from = iso(grp[0].r.PeriodStartDate), to = iso(grp[grp.length - 1].r.PeriodEndDate);
+      const last = grp[grp.length - 1];
+      if (iso(last.r.PeriodEndDate) < '2016-01-01') { prevEnd = { id: last.r.DataLink, end: END(last.s).p }; continue; }
+      const fresh0 = TR(grp[0].s).c === TR(grp[0].s).p && TE(grp[0].s).c === TE(grp[0].s).p;
+      const from = iso(grp[0].r.PeriodStartDate), to = iso(last.r.PeriodEndDate);
       const cycle = from.slice(0, 4) === to.slice(0, 4) ? from.slice(0, 4) : `${from.slice(0, 4)}-${to.slice(0, 4)}`;
       // office: the candidate's listing entry for an election within the cycle (the latest), when it is one person
       const inCycle = lst.filter(r => r.y >= +from.slice(0, 4) && r.y <= +to.slice(0, 4));
       const people = new Set(inCycle.map(r => `${norm(r.first_name)}|${norm(r.last_name)}`));
       const lr = people.size === 1 ? inCycle.sort((a, b) => b.y - a.y)[0] : null;
-      if (!lr) unplaced++;
+      if (isCand && !lr) unplaced++;
       const contest = lr ? lr.contest_name : null;
       const hd = contest && /^NC HOUSE OF REPRESENTATIVES DISTRICT 0*(\d+)$/.exec(contest), sd = contest && /^NC STATE SENATE DISTRICT 0*(\d+)$/.exec(contest);
       // officeholder: the roster member holding the seat the listing names, with the same last and first name
-      const p = lr ? roster.find(q => {
+      const p = lr && sta ? roster.find(q => {
         const seat = q.office === 'lower' ? hd && hd[1] === String(q.district) : q.office === 'upper' ? sd && sd[1] === String(q.district) : contest === STATEWIDE[q.office];
         if (!seat) return false;
         const qw = words(q.name.replace(/"[^"]*"|\([^)]*\)/g, ' ')), qn = (/"([^"]+)"/.exec(q.name) || [])[1];
         const firsts = [lr.first_name, lr.middle_name, lr.nick_name, (lr.name_on_ballot || '').replace(/^(MRS?|MS|DR)\.?\s+/i, '')].filter(Boolean).map(x => words(x)[0]);
         return words(lr.last_name).includes(qw[qw.length - 1]) && (firsts.includes(qw[0]) || (qn && firsts.includes(words(qn)[0])) || (qw[0].length >= 3 && words(lr.first_name)[0].startsWith(qw[0])));
       }) : null;
-      const name = lr ? `${lr.first_name} ${lr.last_name}`.replace(/\s+/g, ' ') : c.CandName.replace(/\s+/g, ' ').trim();
-      const who = p ? p.id : name;
+      const comm = c.OrgName.replace(/\s*\([^)]*\)\)?\s*$/, '').replace(/\s+/g, ' ').trim();
+      const name = isCand ? (lr ? `${lr.first_name} ${lr.last_name}`.replace(/\s+/g, ' ') : cname || comm) : comm;
+      const who = p ? p.id : name, rec = nrec++;
       const tot = new Map(), pay = new Map(), seen = new Set(), kinds = { individual: 0, committee: 0, party: 0, self: 0, other: 0 };
       let sR = 0, sE = 0;
       for (const x of grp) {
-        const s = x.s, beg = s['Cash on Hand at Beginning'].p, tr = s['Total Receipts'].p, te = s['Total Expenditures'].p, end = s['Cash on Hand at End of Reporting Period'].p;
-        const tag = `${c.SBoEID} ${x.r.ReportYear} ${x.r.ReportType} (data ${x.r.DataLink}, ${iso(x.r.PeriodStartDate)}..${iso(x.r.PeriodEndDate)})`;
-        checks.push({ who, what: `${tag}: beginning cash + total receipts − total expenditures = ending cash`, ours: $(beg + tr - te), official: $(end) });
-        if (prevEnd) checks.push({ who, what: `${tag}: beginning cash = previous report ${prevEnd.id} ending cash`, ours: $(beg), official: $(prevEnd.end) });
+        const s = x.s, beg = BEG(s).p, tr = TR(s).p, te = TE(s).p, end = END(s).p;
+        const tag = `${id} ${x.r.ReportYear} ${x.r.ReportType} (data ${x.r.DataLink}, ${iso(x.r.PeriodStartDate)}..${iso(x.r.PeriodEndDate)})`;
+        const ck = (what, ours, official) => checks.push({ who, rec, what: `${tag}: ${what}`, ours, official });
+        ck('beginning cash + total receipts - total expenditures = ending cash', $(beg + tr - te), $(end));
+        if (prevEnd) ck(`beginning cash = previous report ${prevEnd.id} ending cash`, $(beg), $(prevEnd.end));
         // "Is Prior" = X: an earlier contribution now itemized because the donor crossed the threshold; loan proceeds
         // are a separate schedule; "Contribution to be Reimbursed" is outside Total Receipts
         const cur = x.rec.filter(y => !String(y['Is Prior'] || '').trim() && y['Receipt Type Desc'] !== 'Contribution to be Reimbursed');
-        checks.push({ who, what: `${tag}: itemized receipt lines (excluding prior-period items and contributions to be refunded) = stated Total Receipts − Loan Proceeds`, ours: $(sum(cur, y => cents(y.Amount))), official: $(tr - ((s['Loan Proceeds'] || {}).p || 0)) });
+        ck('itemized receipt lines (excluding prior-period items and contributions to be refunded) = stated Total Receipts - Loan Proceeds', $(sum(cur, y => cents(y.Amount))), $(tr - sec(s, 'Loan Proceeds', /^Loan Proceeds/i).p));
         // in-kind contributions are itemized with receipts and loan repayments are a separate schedule
-        checks.push({ who, what: `${tag}: itemized expenditure lines = stated Total Expenditures − In-Kind Contributions − Loan Repayments`, ours: $(sum(x.exp, y => cents(y.Amount1))), official: $(te - ((s['In-Kind Contributions'] || {}).p || 0) - ((s['Loan Repayments'] || {}).p || 0)) });
+        ck('itemized expenditure lines = stated Total Expenditures - In-Kind Contributions - Loan Repayments', $(sum(x.exp, y => cents(y.Amount1))), $(te - sec(s, 'In-Kind Contributions', /^In-Kind/i).p - sec(s, 'Loan Repayments', /^Loan Repayments/i).p));
         for (const y of x.rec) {
           const k3 = `${y.Name}|${y.Date}|${y.Amount}`;
           if (String(y['Is Prior'] || '').trim()) { if (iso(y.Date) < from || seen.has(k3)) continue; }
           seen.add(k3);
-          const k = KIND[y['Receipt Type Desc']]; if (!k && !/Contribution/i.test(y['Receipt Type Desc']) || /to be Reimbursed/i.test(y['Receipt Type Desc'])) continue;
-          const a = cents(y.Amount); kinds[k || 'other'] += a;
+          const rt = String(y['Receipt Type Desc'] || ''); if (NONCONTRIB.test(rt)) continue;
+          const k = KIND[rt] || 'other';
+          const a = cents(y.Amount); kinds[k] += a;
           const nm = String(y.Name || '').replace(/\s+/g, ' ').trim(); if (!nm || /^Aggregated /i.test(nm)) continue;
           const e = tot.get(nm) || { a: 0, n: 0, where: new Set(), emp: new Set() }; e.a += a; e.n++;
           const w = [y.City, y.State].map(v => String(v || '').trim()).filter(Boolean).join(', '); if (w) e.where.add(w);
@@ -197,29 +231,48 @@ async function main() {
         }
         sR += tr; sE += te; prevEnd = { id: x.r.DataLink, end };
       }
-      const ls = grp[grp.length - 1].s;
+      const ls = last.s;
       // only for a cycle whose first report starts it (a cycle already running in January 2015 has earlier reports)
-      if (fresh0) checks.push({ who, what: `${c.SBoEID} cycle ${cycle}: sum of ${grp.length} reports' period Total Receipts = report ${grp[grp.length - 1].r.DataLink} election-to-date Total Receipts`, ours: $(sR), official: $(ls['Total Receipts'].c) });
-      if (fresh0) checks.push({ who, what: `${c.SBoEID} cycle ${cycle}: sum of ${grp.length} reports' period Total Expenditures = report ${grp[grp.length - 1].r.DataLink} election-to-date Total Expenditures`, ours: $(sE), official: $(ls['Total Expenditures'].c) });
+      if (fresh0) checks.push({ who, rec, what: `${id} cycle ${cycle}: sum of ${grp.length} reports' period Total Receipts = report ${last.r.DataLink} election-to-date Total Receipts`, ours: $(sR), official: $(TR(ls).c) });
+      if (fresh0) checks.push({ who, rec, what: `${id} cycle ${cycle}: sum of ${grp.length} reports' period Total Expenditures = report ${last.r.DataLink} election-to-date Total Expenditures`, ours: $(sE), official: $(TE(ls).c) });
       const contributors = [...tot].sort((a, b) => b[1].a - a[1].a).map(([k, e]) => [k, $(e.a), e.n, [...e.where].join('; ') || null, [...e.emp].join('; ') || null]);
+      ctypes[cv.type || '(none)'] = (ctypes[cv.type || '(none)'] || 0) + 1;
       filers.push({
-        name, office: contest, district: hd ? hd[1] : sd ? sd[1] : null, party: lr ? lr.party_candidate || null : null, committee: c.OrgName.replace(/\s*\([^)]*\)\s*$/, ''), id: p ? p.id : null,
+        rec, name, office: contest, district: hd ? hd[1] : sd ? sd[1] : null, party: lr ? lr.party_candidate || null : null, committee: comm, id: p ? p.id : null,
+        type: cv.type, status: c.StatusDesc || null, sboe: c.SBoEID || null, local: (!sta && !fed) || (lr && !lr.st) ? true : null,
         cycle, from, to,
-        raised: $(ls['Total Receipts'].c), spent: $(ls['Total Expenditures'].c), cash: $(ls['Cash on Hand at End of Reporting Period'].p),
+        raised: $(TR(ls).c), spent: $(TE(ls).c), cash: $(END(ls).p),
         top: contributors.slice(0, 10).map(x => [x[0], x[1]]), contributors,
         payees: [...pay].sort((a, b) => b[1].a - a[1].a).map(([k, e]) => [k, $(e.a), e.n, [...e.p].sort((a, b) => b[1] - a[1]).map(q => q[0]).join('; ') || null]),
         kinds: Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, $(v)])),
-        src: { url: `${B}/CFOrgLkup/DocumentGeneralResult?sid=${c.SBoEID}&ogid=${c.OrgGroupID}`, label: `NCSBE committee documents: ${c.OrgName} [${c.SBoEID}]` },
+        src: { url: `${B}/CFOrgLkup/DocumentGeneralResult?sid=${c.SBoEID || ''}&ogid=${c.OrgGroupID}`, label: `NCSBE committee documents: ${c.OrgName} [${id}]` },
       });
     }
   }
-  if (unplaced) notes.push(`${unplaced} committee cycles could not be tied to one candidate in the NCSBE candidate listings (no filing in that cycle, or several people of that name); they ship with the committee's candidate name and no office.`);
+  // committees whose disclosure reports from 2016 on exist only as scanned images: one record each listing the scans
+  const imgBy = new Map(); for (const r of imageOnly) { if (!imgBy.has(r.id)) imgBy.set(r.id, []); imgBy.get(r.id).push(r); }
+  const byId = new Map(all.map(c => [key(c), c]));
+  let imgFilers = 0;
+  for (const [id, list] of imgBy) {
+    const c = byId.get(id), sta = /^STA-/.test(c.SBoEID || ''), fed = /^FED-/.test(c.SBoEID || '');
+    const ends = list.map(r => iso(r.end)).filter(Boolean).sort();
+    filers.push({
+      name: String(c.CandName || '').trim() || c.OrgName.replace(/\s*\([^)]*\)\)?\s*$/, '').replace(/\s+/g, ' ').trim(), office: null, district: null, party: null, committee: c.OrgName.replace(/\s*\([^)]*\)\)?\s*$/, '').replace(/\s+/g, ' ').trim(), id: null,
+      type: (cov.get(id) || {}).type || null, status: c.StatusDesc || null, sboe: c.SBoEID || null, local: !sta && !fed ? true : null,
+      cycle: 'scanned reports', from: ends[0] || null, to: ends[ends.length - 1] || null, raised: null, spent: null, cash: null,
+      images: list.map(r => [r.d, r.end, r.img ? `${B}/CFOrgLkup/${r.img}` : null]),
+      src: { url: `${B}/CFOrgLkup/DocumentGeneralResult?sid=${c.SBoEID || ''}&ogid=${c.OrgGroupID}`, label: `NCSBE committee documents: ${c.OrgName} [${id}]` },
+    });
+    imgFilers++;
+  }
+  if (unplaced) notes.push(`${unplaced} candidate committee cycles could not be tied to one candidacy in the NCSBE candidate listings (no filing in that cycle, or several people of that name); they ship with the candidate's name and no office.`);
+  if (imageOnly.length) notes.push(`${imageOnly.length} Disclosure Reports from 2016 on (${imgFilers} committees) were filed on paper and the NCSBE publishes them only as scanned images (no data export); each committee's record lists its scans with links.`);
   const linked = new Set(filers.filter(f => f.id).map(f => f.id));
   const un = roster.filter(p => !linked.has(p.id)).map(p => `${p.name} (${p.office}${p.district ? ' ' + p.district : ''})`);
   if (un.length) notes.push(`Officeholders with no linked committee record: ${un.join('; ')}.`);
-  console.log('linked officeholders', linked.size, 'of', roster.length);
+  console.log('linked officeholders', linked.size, 'of', roster.length, 'committee types by record', JSON.stringify(ctypes), 'image-only records', imgFilers);
   L.write(ST, {
-    authority: 'North Carolina State Board of Elections (NCSBE)', cycle: 'election cycles with reports from 2016 on',
+    authority: 'North Carolina State Board of Elections (NCSBE)', cycle: 'every election cycle with reports from 2016 on',
     sources: [
       { label: 'NCSBE Campaign Finance: committee list, committee documents and report data exports (cover, summary, receipts, expenditures)', url: `${B}/CFOrgLkup/` },
       { label: 'NCSBE candidate listings 2016-2026', url: 'https://dl.ncsbe.gov/?prefix=Elections/' },
