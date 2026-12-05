@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // District of Columbia — Office of Campaign Finance (OCF). Two official filing systems:
 //  * Fair Elections Program (publicly financed candidates), fairelections.ocf.dc.gov: public JSON API behind the site's
 //    "Filer Reports" pages — every filed report, each report's summary (beginning/closing cash, total receipts and
@@ -180,23 +180,71 @@ function ocfReports(year, type) {
 const reportUrl = r => r.ReportPath ? encodeURI(`${OCF}/${r.ReportPath}`) : `${OCF}/FinancialReports/EntireReport/${r.ScheduleMasterId}/${encodeURIComponent(`${r.CommitteeKey}_${r.FilingYear} ${r.ReportName}_${r.ReportStatus}`)}`;
 const money = s => { const t = String(s).trim(); const neg = /^\(.*\)$|^-/.test(t); return (neg ? -1 : 1) * Math.round(Number(t.replace(/[()$,\s-]/g, '')) * 100); };
 const pad = x => String(x).padStart(2, '0');
+// cash summary: [cash at beginning, receipts, subtotal, expenditures, cash at close]. The PDF text layer sometimes lists the five
+// amounts out of line order (wrapped labels); when the amounts as listed do not satisfy the form's own identities
+// (beginning + receipts = subtotal, subtotal − expenditures = close) and exactly one assignment of the same five amounts does,
+// that assignment is used. Amounts are never altered; if no assignment fits, the listed order is kept and the check fails as a discrepancy.
+const fits = a => a[0] + a[1] === a[2] && a[2] - a[3] === a[4];
+function arrange(v) {
+  if (fits(v)) return v;
+  const sols = new Map(), perm = (rest, got) => { if (!rest.length) { if (fits(got)) sols.set(got.join(), got); return; } rest.forEach((x, i) => perm(rest.filter((_, j) => j !== i), [...got, x])); };
+  perm(v, []);
+  return sols.size === 1 ? [...sols.values()][0] : v;
+}
+const amounts = s => [...s.matchAll(/(\(?-?\$?\s?[\d,]+\.\d\d\)?)/g)].map(m => money(m[1]));
 function parseOcfPdf(file, type) {
   if (!fs.existsSync(file)) return { bad: 'report PDF could not be downloaded' };
+  if (fs.readFileSync(file).subarray(0, 5).toString() !== '%PDF-') return { bad: 'OCF serves a "404 Page Not Found" page instead of the report PDF' };
   let t; try { t = L.pdf(file, 1, 8); } catch (e) { return { bad: 'PDF text could not be extracted' }; }
+  if (/has not been imported into our new\s+system/i.test(t)) return { bad: 'OCF shows only a notice that the report has not been imported into its new system' };
+  // ANC candidates' summary financial statement (OCF Form 18): the dates (end date printed above the start date), then lines 3(a), 3(b), 3(c), 4, 5, 6, 7
+  if (type === 15) {
+    const top = t.slice(0, Math.max(t.indexOf('ANC FINANCIAL SUMMARY'), 1));
+    const ds = [...top.matchAll(/(\d{1,2})\/(\d{1,2})\/(\d{4})/g)].map(m => `${m[3]}-${pad(m[1])}-${pad(m[2])}`).sort();
+    const fin = t.slice(t.indexOf('activity for') < 0 ? 0 : t.indexOf('activity for'), t.indexOf('8. The disposal') < 0 ? t.length : t.indexOf('8. The disposal'));
+    const am = amounts(fin);
+    if (ds.length < 2) return { bad: 'summary pages not readable (no period)' };
+    if (am.length < 5) return { bad: `summary pages not readable (${am.length} amounts)` };
+    const v = arrange(am.slice(0, 5));
+    return { from: ds[0], to: ds[ds.length - 1], begin: v[0], recCash: v[1], subtotal: v[2], expCash: v[3], close: v[4], receipts: v[1], expenditures: v[3] };
+  }
+  // single independent expenditures (Form 16IE): a coverage period, the expenditure total, and itemized payees
+  if (type === 100) {
+    const head = t.slice(0, t.indexOf('5. Certifications') < 0 ? t.length : t.indexOf('5. Certifications'));
+    const ds = [...head.matchAll(/(\d{1,2})\/(\d{1,2})\/(\d{4})/g)].map(m => `${m[3]}-${pad(m[1])}-${pad(m[2])}`).sort();
+    const tot = /Expenditure Total\s+(\$\s*[\d,]+\.\d\d)/.exec(head);
+    if (ds.length < 2 || !tot) return { bad: 'summary pages not readable (single independent expenditure form)' };
+    // each itemized expenditure: a "Payee Name / Payee Address" block (name and address lines in either order), then purpose, date, amount
+    const items = [], ls = t.split('\n').map(l => l.trim()).filter(Boolean), zip = /\b[A-Z]{2}\s+\d{5}(-\d{4})?\s*$/;
+    for (let h = 0; h < ls.length; h++) {
+      if (!/^Purpose of Expenditure\s+Date/.test(ls[h])) continue;
+      let p = h - 1; while (p >= 0 && h - p < 14 && !/^Payee Name/.test(ls[p])) p--;
+      if (p < 0 || !/^Payee Name/.test(ls[p])) continue;
+      // older forms: "Payee Name   Payee Address", then the name and address lines; newer forms: a "Payee Name" line, then the name
+      const pl = ls.slice(p + (/Payee Address/.test(ls[p]) ? 1 : 1), h).filter(l => !/^\d+\.\s+Independent Expenditure/.test(l));
+      const names = pl.length === 1 ? pl : pl.filter(l => !zip.test(l.split(/\s{2,}/)[0]) && !zip.test(l));
+      let e = h + 1; while (e < ls.length && !/^\d+\.\s+Independent Expenditure|^Total Expenditures this Period|^Page No/.test(ls[e]) && !/Page No - \d+$/.test(ls[e])) e++;
+      const rest = ls.slice(h + 1, e).join('  '), amt = /\$\s*([\d,]+\.\d\d)/.exec(rest), dt = /(\d{1,2}\/\d{1,2}\/\d{4})/.exec(rest);
+      if (amt && names.length) items.push({ payee: names[0].split(/\s{2,}/)[0], purpose: dt ? rest.slice(0, dt.index).trim() : '', amount: money(amt[1]), date: dt ? dt[1] : '' });
+    }
+    return { from: ds[0], to: ds[ds.length - 1], expenditures: money(tot[1]), items };
+  }
   const per = /FROM:\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s+TO:\s*(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(t)
     || /Covering Period\s+(\d{1,2})\/(\d{1,2})\/(\d{4})[\s\S]{0,600}?through\s+(\d{1,2})\/(\d{1,2})\/(\d{4})/i.exec(t)
-    || /activity for[\s\S]{0,200}?(\d{1,2})\/(\d{1,2})\/(\d{4})[\s\S]{0,300}?(\d{1,2})\/(\d{1,2})\/(\d{4})/i.exec(t);
+    || (() => { // the layout can print "through <end>" above "Covering Period <start>"
+      const a = /Covering Period\s+(\d{1,2})\/(\d{1,2})\/(\d{4})/i.exec(t), b = /through\s+(\d{1,2})\/(\d{1,2})\/(\d{4})/i.exec(t);
+      return a && b ? [null, a[1], a[2], a[3], b[1], b[2], b[3]] : null;
+    })();
   if (per) for (const i of [1, 2, 4, 5]) per[i] = pad(per[i]);
   if (!per) return { bad: 'summary pages not readable (no period)' };
   const when = { from: `${per[3]}-${per[1]}-${per[2]}`, to: `${per[6]}-${per[4]}-${per[5]}` };
-  if (!FORM16.has(type)) return { ...when, noTotals: true };
   const line = {}; // detailed summary page: "$ this-period $ cumulative <line code>"
   for (const m of t.matchAll(/\$\s*(\(?-?[\d,]+\.\d\d\)?)\s+\$\s*(\(?-?[\d,]+\.\d\d\)?)\s+(\d+(?:\([a-h]\))?)\s*$/gm)) line[m[3]] = [money(m[1]), money(m[2])];
   const at = t.indexOf('III. CASH SUMMARY');
-  const cs = at < 0 ? '' : t.slice(at, at + 3000).split(/OCF FORM 16|SCHEDULE /)[0];
-  const cash = [...cs.matchAll(/(\(?-?[\d,]+\.\d\d\)?)/g)].map(m => money(m[1]));
-  if (!line['16'] || !line['22'] || cash.length !== 5) return { bad: `summary pages not readable (${!line['16'] || !line['22'] ? 'no line 16/22' : cash.length + ' cash-summary amounts'})` };
-  return { ...when, receipts: line['16'][0], expenditures: line['22'][0], contributions: line['11(g)'] ? line['11(g)'][0] : null, begin: cash[0], recCash: cash[1], subtotal: cash[2], expCash: cash[3], close: cash[4] };
+  const cash = at < 0 ? [] : amounts(t.slice(at, at + 3000).split(/OCF FORM|SCHEDULE /)[0]);
+  if (cash.length !== 5) return { bad: `summary pages not readable (${cash.length} cash-summary amounts)` };
+  const v = arrange(cash), lines = FORM16.has(type) && !!line['16'] && !!line['22'];
+  return { ...when, lines, receipts: lines ? line['16'][0] : v[1], expenditures: lines ? line['22'][0] : v[3], begin: v[0], recCash: v[1], subtotal: v[2], expCash: v[3], close: v[4] };
 }
 function ocfDownload(kind, type, y) {
   const name = `ocf/${kind.toLowerCase()}-${type === 2 ? 'pcc' : 't' + type}-${y}.csv`;
@@ -227,6 +275,7 @@ async function ocf(roster, OFF, filers, checks, notes, sources) {
   console.log(latest.length, 'e-filing reports;', todo.length, 'PDFs to fetch');
   await fetchMany(todo);
   for (const r of latest) Object.assign(r, { p: parseOcfPdf(r.file, r.type) });
+  if (process.env.DC_DUMP) { fs.writeFileSync(process.env.DC_DUMP, JSON.stringify(latest.map(r => ({ key: r.CommitteeKey, type: r.type, year: r.FilingYear, name: sp(r.ReportName), status: sp(r.ReportStatus), sub: r.SubmittedDate, id: r.ScheduleMasterId, p: r.p })))); if (process.env.DC_DUMP_ONLY) process.exit(0); }
   // per committee per cycle groups; an unreadable report is placed by its filing year (a January report covers the year before)
   const groups = new Map(), span = new Map(); // span: key -> [from, to] of its readable reports
   for (const r of latest) {
@@ -264,6 +313,8 @@ async function ocf(roster, OFF, filers, checks, notes, sources) {
   if (shared) notes.push(`${shared} itemized e-filing records name a committee shared by more than one committee id that neither the filing cycle nor the report dates separate; each is published as its own record for that committee name, filer type and cycle, with no committee id`);
   if (unlisted) notes.push(`${unlisted} itemized e-filing records name a committee that has no report in the Financial Reports Search; each is published as its own record for that committee name, filer type and cycle`);
   for (const k of items.keys()) if (!groups.has(k) && k.split('|')[1] >= '2015') groups.set(k, []);
+  const okByKey = new Map(), unreadCount = {}, addDay = d => new Date(Date.parse(d) + 864e5).toISOString().slice(0, 10);
+  for (const r of latest) if (!r.p.bad) (okByKey.get(r.CommitteeKey) || okByKey.set(r.CommitteeKey, []).get(r.CommitteeKey)).push(r);
   let nrows = 0;
   for (const [gid, rs] of groups) {
     const [key, cyc] = gid.split('|'), rec = 'ocf-' + gid;
@@ -283,14 +334,22 @@ async function ocf(roster, OFF, filers, checks, notes, sources) {
     } else if (!unk && type === 8) { code = cssCode(key); if (code) id = link(roster, code, cand.split(' ')[0], cand); }
     const who = id || cand || committee;
     for (const x of ok) {
-      if (x.p.noTotals) continue;
+      if (x.p.items) { checks.push({ rec, who, what: `${cyc}, ${committee}, ${sp(x.ReportName)} (${x.p.to}): itemized expenditures sum = stated Expenditure Total`, ours: usd(x.p.items.reduce((s, y) => s + y.amount, 0)), official: usd(x.p.expenditures) }); continue; }
       const at = `${cyc}, ${committee}, ${sp(x.ReportName)} (${x.p.to})`;
       checks.push({ rec, who, what: `${at}: beginning cash + receipts − expenditures = closing cash (cash summary)`, ours: usd(x.p.begin + x.p.recCash - x.p.expCash), official: usd(x.p.close) });
-      checks.push({ rec, who, what: `${at}: cash-summary receipts = detailed summary line 16`, ours: usd(x.p.recCash), official: usd(x.p.receipts) });
-      checks.push({ rec, who, what: `${at}: cash-summary expenditures = detailed summary line 22`, ours: usd(x.p.expCash), official: usd(x.p.expenditures) });
+      if (x.p.lines) checks.push({ rec, who, what: `${at}: cash-summary receipts = detailed summary line 16`, ours: usd(x.p.recCash), official: usd(x.p.receipts) });
+      if (x.p.lines) checks.push({ rec, who, what: `${at}: cash-summary expenditures = detailed summary line 22`, ours: usd(x.p.expCash), official: usd(x.p.expenditures) });
     }
-    for (let i = 1; i < ok.length; i++) if (!ok[i].p.noTotals && !ok[i - 1].p.noTotals) checks.push({ rec, who, what: `${cyc}, ${committee}, ${sp(ok[i].ReportName)} (${ok[i].p.to}): beginning cash = prior report's closing cash`, ours: usd(ok[i].p.begin), official: usd(ok[i - 1].p.close) });
-    for (const r of rs) if (r.p.bad) notes.push(`${TYPES[type]} ${committee} (${r.CommitteeKey}), ${r.FilingYear} ${sp(r.ReportName)}: ${r.p.bad}; not in the totals — ${reportUrl(r)}`);
+    // each report is compared with the report whose period ends the day before its own begins (an amended report has already replaced its original)
+    for (const x of ok) {
+      if (x.p.begin == null) continue;
+      const prior = (okByKey.get(x.CommitteeKey) || []).filter(y => y !== x && y.p.close != null && addDay(y.p.to) === x.p.from).sort((a, b) => b.p.from.localeCompare(a.p.from));
+      if (!prior.length) continue;
+      const hit = prior.find(y => y.p.close === x.p.begin) || prior[0];
+      checks.push({ rec, who, what: `${cyc}, ${committee}, ${sp(x.ReportName)} (${x.p.to}): beginning cash = closing cash of the preceding report (${sp(hit.ReportName)}, ${hit.p.to})`, ours: usd(x.p.begin), official: usd(hit.p.close) });
+    }
+    const unread = rs.filter(r => r.p.bad).map(r => ({ report: `${r.FilingYear} ${sp(r.ReportName)}`, why: r.p.bad, url: reportUrl(r) }));
+    for (const u of unread) unreadCount[u.why] = (unreadCount[u.why] || 0) + 1;
     const cm = new Map(), pm = new Map(), kinds = {};
     for (const x of it.c) {
       const n = sp(x['Contributor Organization Name'] || [x['Contributor First Name'], x['Contributor Middle Name'], x['Contributor Last Name']].filter(Boolean).join(' '));
@@ -299,19 +358,20 @@ async function ocf(roster, OFF, filers, checks, notes, sources) {
       const eo = [sp(x['Employer Name']), sp(x['Occupation'])].filter(Boolean).join(' / '); if (eo) e[4] = eo; cm.set(k, e);
       const t2 = sp(x['Contributor Type']) || 'Not stated'; kinds[t2] = (kinds[t2] || 0) + money(x['Amount']);
     }
+    for (const r of ok) for (const y of r.p.items || []) { const e = pm.get(y.payee) || [y.payee, 0, 0, new Set()]; e[1] += y.amount; e[2]++; if (y.purpose) e[3].add(y.purpose); pm.set(y.payee, e); }
     for (const x of it.e) {
       const n = sp(x['Payee Organization Name'] || [x['Payee First Name'], x['Payee Middle Name'], x['Payee Last Name']].filter(Boolean).join(' '));
       const e = pm.get(n) || [n, 0, 0, new Set()]; e[1] += money(x['Amount']); e[2]++; if (sp(x['Purpose of Expenditure'])) e[3].add(sp(x['Purpose of Expenditure'])); pm.set(n, e);
     }
     nrows += it.c.length;
     const contributors = [...cm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], e[3], e[4]]);
-    const first = ok[0], last = ok[ok.length - 1], bad = rs.filter(r => r.p.bad), full = ok.length && !bad.length && ok.every(r => !r.p.noTotals);
+    const first = ok[0], last = ok[ok.length - 1], tot = ok.filter(r => r.p.expenditures != null);
     const dates = [...it.c, ...it.e].map(x => x.d).sort();
     filers.push({
       rec, name: cand || committee, office, district, party: null, committee, committeeId: unk ? null : key, id, cycle: cyc, system: 'e-filing', filerType: TYPES[type],
       from: first ? first.p.from : dates[0], to: last ? last.p.to : dates[dates.length - 1],
-      raised: full ? usd(ok.reduce((s, x) => s + x.p.receipts, 0)) : null, spent: full ? usd(ok.reduce((s, x) => s + x.p.expenditures, 0)) : null, cash: full ? usd(last.p.close) : null,
-      reports: ok.length,
+      raised: ok.some(r => r.p.receipts != null) ? usd(ok.reduce((s, x) => s + (x.p.receipts || 0), 0)) : null, spent: tot.length ? usd(tot.reduce((s, x) => s + x.p.expenditures, 0)) : null, cash: last && last.p.close != null ? usd(last.p.close) : null,
+      reports: ok.length, ...(unread.length ? { unread } : {}),
       top: contributors.slice(0, 10).map(e => [e[0], e[1]]), contributors,
       payees: [...pm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], [...e[3]].join('; ')]),
       kinds: Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, usd(v)])),
@@ -319,6 +379,7 @@ async function ocf(roster, OFF, filers, checks, notes, sources) {
     });
     if (!rs.length && !unk) notes.push(`${committee} (${key}), ${cyc}: itemized records but no filed report in the Financial Reports Search`);
   }
+  for (const [why, n] of Object.entries(unreadCount)) notes.push(`${n} e-filing reports are not in the totals and are listed under their filer's unread reports: ${why}`);
   return nrows;
 }
 
@@ -328,7 +389,7 @@ async function main() {
   const OFF = offices();
   const n1 = fep(roster, OFF, filers, checks, notes, sources);
   const n2 = await ocf(roster, OFF, filers, checks, notes, sources);
-  notes.push('Report totals (receipts, expenditures, cash) are read from the report PDFs of the filer types that file OCF Form 16 (principal campaign committees, PACs, initiatives, referenda, recalls, exploratory, transition, legal defense and independent expenditure committees); Constituent Service Program, Senators & Representatives, Advisory Neighborhood Commission and single independent expenditure reports use other forms, so those filers carry the itemized contributors and payees from OCF Download Data without a stated total');
+  notes.push('Report totals (receipts, expenditures, cash) are the figures stated on each filed report PDF: the Form 16 cash summary and detailed summary, the constituent-service, senators-and-representatives and legal-defense summary pages, the ANC summary financial statement, and the single independent expenditure total');
   console.log('contributor rows', n1 + n2, '; filers linked', filers.filter(f => f.id).length);
   L.write(ST, {
     authority: 'District of Columbia Office of Campaign Finance',
