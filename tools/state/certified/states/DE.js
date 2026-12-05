@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // Delaware Department of Elections: every result the department publishes for 2016-2026, every contest in each file.
 // Elections are discovered from the department's own index pages (election_archive.html, results.html) and named as
 // the archive's "Election Name" column prints them.
@@ -335,6 +335,121 @@ function parsePrecinctPdf(t) {
   if (col.writein == null || cast == null) throw new Error('columns ' + lab.join('|'));
   const rows = []; for (let i = iData; i < iTot; i++) { const n = numsOf(L[i]); if (n.length === width) rows.push({ label: L[i].trim().split(/\s{2,}/)[0], nums: n }); else if (L[i].trim()) throw new Error('row ' + L[i]); }
   return { cands, rows, totals: numsOf(L[iTot]), col };
+}
+
+// ---------- school board elections and school referenda (the department's school results PDFs) ----------
+// Every PDF linked from the department's School Elections Results page (/school/results.html), 2016 on, is read by word
+// position (DE_school.py): each contest's polling-place rows and printed Totals row. Checks: the polling-place rows summed
+// against the printed Totals row; candidates' votes against "Total Votes Cast"; Total Votes Cast + overvotes + undervotes
+// against "Contest Total" where those are printed. "No election" notices (14 Del. C. sec. 1075(b), a single candidate is
+// declared elected and no election is held) ship as unopposed contests with 0 votes.
+const SCHOOL_TODO = [];
+{
+  const SCH = BASE + '/school/results.html', schoolSrc = url => ({ url, label: 'Delaware Department of Elections, School Elections Results (' + SCH + ')' });
+  const idxHtml = [text(get(st, SCH, 'idx/school_results.html')), text(get(st, BASE + '/school/referendum.html', 'idx/school_referendum.html'))].join('\n');
+  // district names as the results page's tables print them (column header of the link's cell)
+  const DISTRICT = {};
+  for (const m of idxHtml.matchAll(/<td data-label="([^"]+)">([\s\S]*?)<\/td>/g)) for (const h of m[2].matchAll(/href="\/school\/\/?([a-z]+)\//g)) DISTRICT[h[1]] = DISTRICT[h[1]] || clean(m[1]);
+  const hrefs = [...new Set([...idxHtml.matchAll(/href="(\/school\/[^"]+\.pdf)"/g)].map(m => clean(m[1])))];
+  const files = [];
+  for (const h of hrefs) {
+    const rel = h.replace(/^\/school\//, ''), name = rel.replace(/\//g, '__'), parts = rel.split('/').filter(Boolean);
+    const fy = parts[1] === 'pre2021results' ? +((/(?:mbr|ref)_?(\d{4})/.exec(parts[2]) || /^(\d{4})/.exec(parts[2]) || [])[1]) : +parts[2];
+    if (!(fy >= 2016) || /notice_of_election|sample_?ballot/i.test(name)) continue; // notices and sample ballots carry no results
+    files.push({ href: h, name, slug: parts[0], cat: parts[1], fy, path: get(st, BASE + h, 'school/' + name) });
+  }
+  // identical documents (the Kent County combined results are linked from several districts) are read once
+  const byHash = new Map();
+  for (const f of files) { const hs = require('crypto').createHash('sha1').update(fs.readFileSync(f.path)).digest('hex'); f.hash = hs; (byHash.get(hs) || byHash.set(hs, []).get(hs)).push(f); }
+  const uniq = [...byHash.values()].map(a => a[0]);
+  const RES = JSON.parse(execFileSync('python', ['-I', path.join(__dirname, 'DE_school.py'), ...uniq.map(f => f.path)], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true }));
+  const MON = /^[A-Z][a-z]+ \d{1,2}, \d{4}$/;
+  for (const f of uniq) {
+    const R = RES[path.basename(f.path)], head = R.head.join(' / '), district = (DISTRICT[f.slug] || f.slug).replace(/\*+$/, '');
+    const D = '([A-Z][a-z]+ \\d{1,2}, \\d{4})';
+    const dm = [new RegExp(D + ' (?:School Board Election|[A-Za-z ]*Referendum)', 'i'), new RegExp('Elections?\\s*-\\s*' + D), new RegExp('Referendum\\s*-\\s*' + D), new RegExp(D + '\\s*-\\s*Referendum')].map(r => r.exec(head)).find(Boolean) || [null, R.head.find(l => MON.test(l)) || (new RegExp(D).exec(head) || [])[1]];
+    const date = dm[1] || null;
+    const src = addSrc(f.fy, `Delaware Department of Elections, ${district} School District ${f.cat === 'referenda' ? 'referendum' : 'school board election'} official results (PDF)`, BASE + f.href);
+    const isRef = /referend/i.test(f.cat + ' ' + f.name + ' ' + head);
+    let any = false;
+    for (const g of R.groups) {
+      any = true;
+      const dist = g.kind === 'kent' ? clean(g.district) : district;
+      const el = isRef ? `${date || f.fy} ${district} School District Referendum` : `${date || f.fy + ' School Board Election'}${date ? ' School Board Election' : ''}`;
+      let title = clean(g.title.replace(/\s*\|\s*/g, ' '));
+      if (!isRef) { const sm = /((?:Nominating )?District\s*[“"]?[A-Z0-9]+[”"]?|(?:Member )?At[- ]?Large(?:\s+\d+ Year Term)?)/i.exec(title); title = sm ? clean(sm[1].replace(/[“”"]/g, '')) : title; }
+      let names = g.cands.map(clean);
+      const o = isRef ? 'b' : 'k', office = isRef ? 'SCHOOL REFERENDUM' : 'SCHOOL BOARD MEMBER';
+      // a referendum's choices are FOR / AGAINST; one table can carry several questions (FOR, AGAINST, FOR, AGAINST ...)
+      const isFA = i => /^for\b/i.test(names[i]) && /against/i.test(names[i + 1] || '');
+      const subs = [];
+      if (isRef && names.length >= 2 && names.length % 2 === 0 && names.every((_, i) => i % 2 ? true : isFA(i))) {
+        const tparts = title.split(/(?=For authority)/i).map(clean).filter(Boolean);
+        for (let i = 0; i < names.length; i += 2) subs.push({ idx: [i, i + 1], names: ['FOR', 'AGAINST'], title: names.length > 2 && tparts.length === names.length / 2 ? tparts[i / 2] : title });
+      } else if (isRef && names.length === 2 && /for/i.test(names[0]) && /against/i.test(names[0] + names[1])) subs.push({ idx: [0, 1], names: ['FOR', 'AGAINST'], title });
+      else subs.push({ idx: names.map((_, i) => i), names, title });
+      for (const sb of subs) {
+        sb.idx.forEach((gi, k) => b.add({ y: f.fy, el, o, office, d: sb.title || null, jur: dist + ' School District', mag: g.voteFor || 1, name: sb.names[k], votes: g.totals[gi], src }));
+        const lab = `${f.fy} ${el} ${dist} School District ${sb.title}`;
+        if (g.sums) sb.idx.forEach((gi, k) => check(`${lab} ${sb.names[k]}: absentee + polling-place columns summed vs printed VOTE COUNT`, g.sums[gi], g.totals[gi]));
+        else sb.idx.forEach((gi, k) => check(`${lab} ${sb.names[k]}: polling-place rows summed vs printed Totals row`, g.rows.reduce((s, r) => s + r[1][gi], 0), g.totals[gi]));
+        if (g.tvc != null && subs.length === 1) check(`${lab}: candidates' votes vs printed Total Votes Cast`, g.totals.reduce((s, v) => s + v, 0), g.tvc);
+        if (g.over != null && g.ct != null && subs.length === 1) check(`${lab}: Total Votes Cast + overvotes + undervotes vs printed Contest Total`, g.tvc + g.over + g.under, g.ct);
+      }
+    }
+    // "no election" notices: candidate declared elected
+    const txt = R.lines.join('\n');
+    const seats = [];
+    for (const m of txt.matchAll(/([^\n]*?)\s*[-:]*\s*\n?\s*Term [Ee]xpires (?:[A-Za-z]+ \d{1,2},? \d{4})\s*\n(?:[^\n]*Withdrew[^\n]*\n)?([^\n]*?)(?: \([\d-]+\))? - Declared elected as the only candidate/g)) seats.push({ d: clean(m[1]).replace(/\s*[-:]+$/, ''), term: m[0].match(/Term [Ee]xpires ([A-Za-z]+ \d{1,2},? \d{4})/)[1], name: clean(m[2]) });
+    if (/shall\s+declare the candidate elected/.test(txt)) {
+      const L = R.lines; const i0 = L.findIndex(l => /certificate of election to that candidate/.test(l)) + 1;
+      for (let i = i0; i + 2 < L.length; i++) if (/Term\*?,? Term Expires/i.test(L[i + 1]) && !/^Page \d/.test(L[i])) { seats.push({ d: clean(L[i]), term: (/Expires ([A-Za-z]+ \d{1,2},? \d{4})/.exec(L[i + 1]) || [])[1], unexp: /\*/.test(L[i + 1]), name: clean(L[i + 2]) }); i += 2; }
+    }
+    if (seats.length) {
+      any = true;
+      const el = date ? `${date} School Board Election` : `${f.fy} School Board Election`;
+      for (const s of seats) b.add({ y: f.fy, el, o: 'k', office: 'SCHOOL BOARD MEMBER', d: clean(s.d.replace(/^(District|Nominating District)\s+[“"]?([A-Z0-9])[”"]?/, '$1 $2')), jur: district + ' School District', mag: seats.filter(x => x.d === s.d).length, sp: !!s.unexp, name: s.name.replace(/\s+Withdrew.*$/, ''), votes: 0, src });
+      notes.push({ y: f.fy, text: `${district} School District ${el}: ${seats.map(s => `${s.d} (${s.name})`).join('; ')} declared elected as the only candidate, no election held (14 Del. C. sec. 1075(b)); shown with 0 votes, per ${BASE + f.href}.` });
+    }
+    if (!any) SCHOOL_TODO.push(f.name);
+  }
+  // Scanned (image-only) result pages: transcribed by reading the page images into raw/DE/transcribed/school-scans-*.txt
+  // (T table header, R polling-place / absentee rows, S printed Totals row, P other printed totals). The printed Totals row is
+  // what ships; the polling-place rows summed against it (and against Total Votes Cast where printed) are the checks.
+  const TRD = path.join(path.dirname(path.dirname(files[0].path)), 'transcribed');
+  const byName = new Map(files.map(f => [f.name, f]));
+  const blocks = [];
+  if (fs.existsSync(TRD)) for (const fn of fs.readdirSync(TRD).filter(x => /^school-scans-\d+\.txt$/.test(x)).sort()) {
+    let cur = null;
+    for (const ln of fs.readFileSync(path.join(TRD, fn), 'utf8').split(/\r?\n/)) {
+      if (!ln || ln[0] === '#') continue;
+      const p = ln.split('|');
+      if (p[0] === 'T') blocks.push(cur = { file: p[1], page: +p[2], dist: p[3], election: p[4], seat: p[5], mag: +p[6] || 1, cands: p[7].split(';'), rows: [], tot: null, other: [] });
+      else if (p[0] === 'R') cur.rows.push({ label: p[1], v: p[2].split(';').map(Number) });
+      else if (p[0] === 'S') cur.tot = p[2].split(';').map(Number);
+      else if (p[0] === 'P') cur.other.push({ label: p[1], v: +p[2] });
+    }
+  }
+  const scanned = new Set();
+  for (const t of blocks) {
+    const f = byName.get(t.file);
+    if (!f) throw new Error('transcribed file not in the school index: ' + t.file);
+    scanned.add(t.file);
+    const src = addSrc(f.fy, `Delaware Department of Elections, ${t.dist} School District ${f.cat === 'referenda' || /Referendum/.test(t.election) ? 'referendum' : 'school board election'} official results (PDF)`, BASE + f.href);
+    const isRef = /Referendum/.test(t.election), date = (/^([A-Z][a-z]+ \d{1,2}, \d{4})/.exec(t.election) || [])[1];
+    const el = isRef ? `${date} ${t.dist} School District Referendum` : t.election;
+    const o = isRef ? 'b' : 'k', office = isRef ? 'SCHOOL REFERENDUM' : 'SCHOOL BOARD MEMBER', jur = t.dist + ' School District';
+    t.cands.forEach((name, k) => b.add({ y: f.fy, el, o, office, d: t.seat || null, jur, mag: t.mag, name, votes: t.tot[k], src }));
+    const lab = `${f.fy} ${el} ${t.dist} School District ${t.seat}`;
+    if (t.rows.length) t.cands.forEach((name, k) => check(`${lab} ${name}: polling-place rows summed vs printed Totals row`, t.rows.reduce((s, r) => s + r.v[k], 0), t.tot[k]));
+    for (const q of t.other) {
+      if (/^(Total Votes Cast|District Total Votes Received)$/.test(q.label)) check(`${lab}: candidates' votes vs printed ${q.label}`, t.tot.reduce((s, v) => s + v, 0), q.v);
+      const mv = /Machine Votes (FOR|AGAINST)$/.exec(q.label);
+      if (mv) { const k = mv[1] === 'FOR' ? 0 : 1; check(`${lab}: voting-machine rows summed vs printed ${q.label}`, t.rows.filter(r => !/absentee/i.test(r.label)).reduce((s, r) => s + r.v[k], 0), q.v); }
+    }
+  }
+  for (let i = SCHOOL_TODO.length - 1; i >= 0; i--) if (scanned.has(SCHOOL_TODO[i])) SCHOOL_TODO.splice(i, 1);
+  if (SCHOOL_TODO.length) console.log(SCHOOL_TODO.length, 'school files not yet read:\n' + SCHOOL_TODO.join('\n'));
 }
 
 write(st, { authority: 'Delaware Department of Elections', sources, contests: b.contests(), checks, notes });
