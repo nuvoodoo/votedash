@@ -171,6 +171,8 @@ function tally(rows, keyOf) {
   return [...m.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 }
 
+const AGG = new Map();
+function agg(text, ex) { const e = AGG.get(text) || { n: 0, ex: [] }; e.n++; if (e.ex.length < 8 && !e.ex.includes(ex)) e.ex.push(ex); AGG.set(text, e); }
 function main() {
   const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8'));
   // every DR-2 filed by a candidate committee, period years 2014-2026 (the API returns every matching row in one response)
@@ -178,15 +180,28 @@ function main() {
   for (let y = FIRST - 1; y <= LAST; y++) {
     const r = post(`reports-${y}-p1`, 'publicreports/state', { pageIndex: 1, pageSize: 1000, filters: [{ columnProp: 'periodYear', filter: String(y) }] });
     if (r.results.length !== r.filteredCount) throw new Error(`report list ${y}: ${r.results.length} of ${r.filteredCount}`);
-    reports.push(...r.results.filter(x => x.periodYear === String(y) && x.organizationType === 'Candidate'));
+    // every filer type the state route lists: candidate committees (state and local offices), PACs and parties
+    reports.push(...r.results.filter(x => x.periodYear === String(y)));
   }
+  // local committees (county, city and school candidates, county parties, local PACs and ballot issue committees) are listed
+  // by the Board's county route; the same DR-2 summary PDFs and the same searchable database
+  const cr = post('countyReports-all', 'publicreports/countyReports', { pageIndex: 1, pageSize: 1000, filters: [] });
+  if (cr.results.length !== cr.filteredCount) throw new Error(`county report list: ${cr.results.length} of ${cr.filteredCount}`);
+  const LOCALCAT = new Set();
+  for (const x of cr.results) if (+x.year >= FIRST - 1) {
+    LOCALCAT.add(x.committeeCode);
+    reports.push({ id: x.id, periodDescription: x.periodDescription, periodYear: String(x.year), reportType: x.reportType, organizationType: x.categoryType || 'Local', committeeCode: x.committeeCode, committeeName: x.committeeName, filedOn: x.filedDate, fileName: x.fileName, fileUrl: x.fileUrl, county: x.county, local: true });
+  }
+  { const seenU = new Set(); for (let i = reports.length - 1; i >= 0; i--) { if (seenU.has(reports[i].fileUrl)) reports.splice(i, 1); else seenU.add(reports[i].fileUrl); } }
   const cache = new Map();
-  const sum = r => { if (!cache.has(r.fileUrl)) cache.set(r.fileUrl, summary(get(ST, r.fileUrl))); return cache.get(r.fileUrl); };
+  // a report whose PDF the Board's server does not return (or that cannot be read) stays on the filer as an unread report
+  const NONE = { n: 0, missing: Object.keys(LINES), disagree: [], cand: null, due: null, committee: null, type: null, district: null, party: null, county: null };
+  const sum = r => { if (!cache.has(r.fileUrl)) { let s; try { s = summary(get(ST, r.fileUrl)); } catch (e) { s = { ...NONE, unavailable: true }; } cache.set(r.fileUrl, s); } return cache.get(r.fileUrl); };
   let n = 0;
   for (const r of reports) { sum(r); if (++n % 1000 === 0) console.log('DR-2 read', n, '/', reports.length); }
 
-  // committees whose reports name a state office
-  const codes = [...new Set(reports.filter(r => +r.periodYear >= FIRST && STATE_OFFICE.test(sum(r).type || '')).map(r => r.committeeCode))];
+  // every committee with a DR-2 from FIRST on: state and local candidates, PACs, parties
+  const codes = [...new Set(reports.filter(r => +r.periodYear >= FIRST).map(r => r.committeeCode))];
   const types = {}; for (const r of reports) { const t = sum(r).type || '(none)'; types[t] = (types[t] || 0) + 1; }
   console.log('DR-2 committee types:', types);
   const comm = new Map();
@@ -202,7 +217,7 @@ function main() {
     const info = comm.get(code);
     const reps = reports.filter(r => r.committeeCode === code).map(r => {
       const s = sum(r); const [a, b, sure, why, floor] = periodOf(r.periodDescription, r.periodYear, s.due);
-      if (why && +r.periodYear >= FIRST) notes.push(`${code}: ${why} — placed by the due date, no itemized check`);
+      if (why && +r.periodYear >= FIRST) agg(`period "${sp(r.periodDescription)}" disagrees with the report\u0027s statutory due date; placed by the due date, no itemized check`, code);
       return { r, s, y: +r.periodYear, start: a, end: b, sure, floor, tag: `${r.periodYear} ${sp(r.periodDescription)}` };
     });
     // report order: period end (or, when the period cannot be determined, the statutory due date)
@@ -217,8 +232,15 @@ function main() {
       if (x.floor && (!after || after < x.floor)) { x.start = x.floor; x.sure = false; }
       else if (after) { x.start = after; if (!reps[i - 1].sure) x.sure = false; }
     }
-    for (const x of reps) if (!x.end && x.y >= FIRST) { noPeriod++; notes.push(`${code} ${x.tag}: reporting period not determinable from the Board's description — totals kept, no itemized check`); }
+    for (const x of reps) if (!x.end && x.y >= FIRST) { noPeriod++; agg(`reporting period not determinable from the Board's description "${sp(x.r.periodDescription)}"; totals kept, no itemized check`, code); }
 
+    // what kind of filer: candidate committee / PAC / party / ballot issue; local = a county, city, school or other local filer
+    const orgT = [...reps].reverse().map(x => x.r.organizationType).find(Boolean) || '';
+    const ft = String(info && info.filerTypeName || '').toLowerCase();
+    const kind = /party/.test(ft) || /party/i.test(orgT) ? 'party' : /ballot/i.test(orgT) ? 'ballot' : /^(pac|candidate)$/.test(ft) ? ft : /PAC/i.test(orgT) ? 'pac' : 'candidate';
+    const lastType = [...reps].reverse().map(x => x.s.type).find(Boolean) || '';
+    const local = reps.some(x => x.r.local) || (kind === 'candidate' && lastType && !STATE_OFFICE.test(lastType));
+    const county = [...reps].reverse().map(x => x.r.county).find(Boolean) || (info && info.county) || null;
     let con = null, exp = null;
     if (info) {
       const body = t => ({ transactionType: t, transactionOption: t === 'CON' ? 1 : 2, primaryCommitteeId: info.id, secondaryCommitteeId: null, dateFrom: '2000-01-01T00:00:00Z', dateTo: '2026-12-31T00:00:00Z', referenceOption: 0, filedOption: 0 });
@@ -240,9 +262,10 @@ function main() {
       const dates = [...conC, ...expC].map(c => c.d).sort();
       if (!mine.length) { // itemized records in the Board's database, no DR-2 for this cycle in the Board's report list
         const lastRep = reps.filter(x => x.y >= FIRST).slice(-1)[0] || reps.slice(-1)[0];
-        notes.push(`${code} ${cyc}: ${conC.length} itemized contributions and ${expC.length} expenditures dated ${dates[0]}..${dates[dates.length - 1]} in the Board's database; the Board's report list has no DR-2 for this cycle`);
+        agg(`itemized records in the Board's database for a two-year cycle with no DR-2 on the Board's report list (the record shows 0 reports; raised, spent and cash are not stated)`, `${code} ${cyc}`);
         filers.push({
-          name: lastRep ? lastRep.s.cand || sp(lastRep.r.candidateName) || null : null, office: lastRep ? lastRep.s.type : null, district: lastRep ? lastRep.s.district || null : null, party: lastRep ? lastRep.s.party || null : null,
+          kind, local, county,
+          name: lastRep ? lastRep.s.cand || sp(lastRep.r.candidateName) || (kind !== 'candidate' ? sp(lastRep.r.committeeName) : null) || null : null, office: lastRep ? lastRep.s.type : null, district: lastRep ? lastRep.s.district || null : null, party: lastRep ? lastRep.s.party || null : null,
           committee: lastRep ? lastRep.s.committee || sp(lastRep.r.committeeName) : null, code, id: null, cycle: cyc, from: dates[0], to: dates[dates.length - 1],
           raised: null, spent: null, cash: null, reports: 0, top, contributors, payees,
           src: { url: 'https://webapp.iecdb.iowa.gov/publicReports/searchable-database', label: `IECDB searchable database, committee ${code}` },
@@ -284,7 +307,8 @@ function main() {
       const hi = [hi0, dates[dates.length - 1]].filter(Boolean).sort().slice(-1)[0] || null;
       const ok = !unread.length;
       filers.push({
-        name: ls.cand || sp(last0.r.candidateName) || null, office: ls.type, district: ls.district || null, party: ls.party || null,
+        kind, local, county,
+        name: ls.cand || sp(last0.r.candidateName) || (kind !== 'candidate' ? sp(last0.r.committeeName) : null) || null, office: ls.type, district: ls.district || null, party: ls.party || null,
         committee: ls.committee || sp(last0.r.committeeName), code, id, cycle: cyc, from, to: hi || null,
         // raised = cash (Schedule A) + in-kind (Schedule E) contributions, as each report states them
         raised: ok ? usd(mine.reduce((a, x) => a + x.s.A + x.s.E, 0)) : null, spent: ok ? usd(mine.reduce((a, x) => a + x.s.B, 0)) : null, cash: last0.s.n === 8 ? usd(last0.s.end) : null,
@@ -299,6 +323,7 @@ function main() {
   const bad = new Map(); for (const c of checks) if (c.ours !== c.official) { const a = bad.get(c.who) || []; a.push({ what: c.what, ours: c.ours, official: c.official }); bad.set(c.who, a); }
   for (const f of filers) { if (bad.has(f._who)) f.issues = bad.get(f._who); delete f._who; }
   console.log(codes.length, 'committees;', filers.length, 'records;', filers.filter(f => f.id).length, 'linked;', new Set(filers.filter(f => f.id).map(f => f.id)).size, 'officeholders;', noPeriod, 'reports without a determinable period');
+  for (const [text, e] of AGG) notes.push(`${e.n} DR-2 reports/records: ${text} (e.g. ${e.ex.join(', ')})`);
   notes.unshift('Iowa defines reporting periods, not a multi-year election cycle: each record covers a two-year election cycle (odd + even year, e.g. 2025–26) made of the DR-2 reports whose period year falls in it.',
     'raised = Schedule A cash + Schedule E in-kind contributions as stated on each DR-2; spent = Schedule B expenditures as stated; cash = ending cash on the cycle\'s latest DR-2.',
     'contributors and payees are summed from the Board\'s searchable database (itemized contributions incl. in-kind; itemized expenditures) dated within the two-year cycle (every itemized row dated from 2015 on is in one record); the database carries no employer/occupation or expenditure purpose.');

@@ -375,4 +375,148 @@ for (const [y, eid, ver, status] of [[2024, 122322, 356043, 'official'], [2026, 
   if (missing.length) console.log(`${y} county detail files not yet downloaded:`, missing.join(', '));
 }
 
+// ---------- primaries, special elections and city-school elections: the Secretary of State's results site ----------
+// Each election's detail.xml (results.enr.clarityelections.com/IA/{election id}/{report version}/reports/detailxml.zip; the same
+// ids are served at electionresults.iowa.gov) lists every contest with each choice's Election Day / Absentee votes by county.
+// Status is what the site's own header prints for that election ("Official Results" / "Unofficial Results"); the 2018 primary
+// snapshot prints neither, so it ships as unofficial. A party primary contest is titled "Office - Rep." / "- Dem." / "- Lib."
+// (2018: REP / DEM / LIB; 2020: Republican / Democratic) and ships with primary = the party's name. Specials: the election's
+// own name says "Special Election" (SD35 = Senate District 35, HD 100 = House District 100), so those contests carry sp.
+// Checks: per choice, Election Day + Absentee = stated totalVotes; per vote type, the county rows = the stated votes.
+const ELX = [
+  { y: 2018, id: 76338, ver: 207868, el: '2018 Primary Election', kind: 'primary', status: 'unofficial', note: 'The 2018 primary results snapshot on the state results site (election name "Primary Election 2018 - STATE only", timestamp 7/3/2018) prints no official/unofficial label, so it is marked unofficial; it carries state-level contests only.' },
+  { y: 2019, id: 98379, ver: 235794, el: '2019 City-School Election', kind: 'local', status: 'unofficial' },
+  { y: 2020, id: 103296, ver: 255539, el: '2020 Primary Election', kind: 'primary', status: 'official' },
+  { y: 2023, id: 118686, ver: 324701, el: '2023 City-School Election', kind: 'local', status: 'unofficial' },
+  { y: 2024, id: 121508, ver: 344769, el: '2024 Primary Election', kind: 'primary', status: 'official' },
+  { y: 2025, id: 123074, ver: 356352, el: '2025 Special Election SD35', kind: 'special', status: 'unofficial', note: 'The state results site prints no official/unofficial label for the 2025 Special Election SD35 and HD 100 results, so they are marked unofficial.' },
+  { y: 2025, id: 123279, ver: 356897, el: '2025 Special Election HD100', kind: 'special', status: 'unofficial' },
+  { y: 2025, id: 124196, ver: 366738, el: '2025 City-School Election', kind: 'local', status: 'unofficial', note: 'In the 2025 City-School Election results file, thousands of choices print the same figure for Election Day votes, Absentee votes and the stated total; the stated totals are shown here and each such row is published as a failed check.' },
+  { y: 2026, id: 126082, ver: 377216, el: '2026 Primary Election', kind: 'primary', status: 'official' },
+];
+const PSUF = /^(.*?) - (Rep\.|Dem\.|Lib\.|REP|DEM|LIB|Republican|Democratic|Libertarian)$/;
+const PNAME = s => /^rep/i.test(s) ? 'Republican' : /^dem/i.test(s) ? 'Democratic' : 'Libertarian';
+const xatt = (s, a) => { const m = s.match(new RegExp(`\\b${a}="([^"]*)"`)); return m ? m[1].replace(/&amp;/g, '&').replace(/&apos;/g, "'").replace(/&quot;/g, '"').replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16))) : null; };
+// city / school district / county / other local contest title -> builder keys
+function localOf(title, names) {
+  // a title as the state prints it; a few print no separator (the school or city name runs straight into the office) or a typo
+  let m =title.match(/^(.+?) - (.+)$/) || title.match(/^(City of .+?)- (.+)$/) || title.match(/^(.+?) ((?:Director|Pub\w+ Measure)\b.*)$/) || title.match(/^(City of .+?) (At-Large\b.*)$/) || title.match(/^(.+? School) (.+)$/);
+  if (!m) return null;
+  const jur = sq(m[1]); let rest = sq(m[2]);
+  const pm = rest.match(/(Pub\w+ Measure \w+)$/);
+  if (pm || (names.length && names.every(n => /^(Yes|No)$/i.test(n)))) return { o: 'b', office: 'PUBLIC MEASURE', d: pm ? pm[1] : rest, jur, mag: 1 };
+  const sp = /To Fill an? Vacancy/i.test(rest); rest = sq(rest.replace(/\s*-?\s*To Fill an? Vacancy/i, ' ').replace(/\s+-\s*$/, ''));
+  const dm = rest.match(/^(.*?)\s+(Ward|District|Dist\.)\s+(\S+)(.*)$/);
+  return dm ? { o: 'k', office: sq(dm[1] + dm[4]), d: `${dm[2] === 'Dist.' ? 'District' : dm[2]} ${dm[3]}`, jur, sp } : { o: 'k', office: rest, d: null, jur, sp };
+}
+for (const E of ELX) {
+  const { y, id, ver, el, kind, status } = E;
+  const base = `https://electionresults.iowa.gov/IA/${id}/${ver}/reports/`;
+  const zip = local(ST, `vd_IA_${id}_${ver}_detailxml.zip`);
+  const xml = text(unzip(zip, `vd_IA_${id}_${ver}_detailxml`).find(f => /detail\.xml$/i.test(f)));
+  const src = { url: base + 'detailxml.zip', label: `Iowa Secretary of State, ${el} results (${status === 'official' ? 'Official' : 'Unofficial'} Results), detail.xml` };
+  (sources[y] = sources[y] || []).push({ label: src.label, url: src.url });
+  if (E.note) notes.push({ y, text: E.note });
+  const seen = new Set(); let nContests = 0, unk = [];
+  for (const cm of xml.matchAll(/<Contest ([^>]*)>([\s\S]*?)<\/Contest>/g)) {
+    let title = sq(xatt(cm[1], 'text')); const mag = +xatt(cm[1], 'voteFor') || 1;
+    const ch = [...cm[2].matchAll(/<Choice ([^>]*)>([\s\S]*?)<\/Choice>/g)];
+    const names = ch.map(c => sq(xatt(c[1], 'text')));
+    let primary = null;
+    const ps = kind === 'primary' && title.match(PSUF); if (ps) { title = ps[1]; primary = PNAME(ps[2]); }
+    let k;
+    if (kind === 'local') k = localOf(title, names);
+    else {
+      const t2 = title.replace(/^State Senate\b/, 'State Senator');
+      k = /^Governor$/.test(t2) ? { o: 'x', office: 'GOVERNOR', d: null } : contestOf(t2);
+      if (k && k.o === 'x' && t2 === 'Lieutenant Governor') k = { o: 'x', office: 'LIEUTENANT GOVERNOR', d: null };
+    }
+    if (!k) { unk.push(title); continue; }
+    if (k.ticket) throw new Error(`${el} ${title}: joint ticket in a ${kind} file`);
+    const tag = `${y} ${el.replace(/^\d{4} /, '')} ${title}${primary ? ' (' + primary + ' primary)' : ''}${k.jur ? ' [' + k.jur + ']' : ''}`;
+    const dupKey = [title, primary].join('|'); if (seen.has(dupKey)) notes.push({ y, text: `${el}: the contest "${title}" is listed more than once in the results file; its choices' votes are added together under one contest.` }); seen.add(dupKey);
+    nContests++;
+    ch.forEach((c, i) => {
+      const total = num(xatt(c[1], 'totalVotes')); let vt = 0;
+      for (const v of c[2].matchAll(/<VoteType ([^>]*)>([\s\S]*?)<\/VoteType>/g)) {
+        const tv = num(xatt(v[1], 'votes')); vt += tv;
+        checks.push({ what: `${tag} ${names[i]} ${xatt(v[1], 'name')}: county rows = stated votes`, ours: [...v[2].matchAll(/<County [^>]*votes="([\d,]+)"/g)].reduce((a, m) => a + num(m[1]), 0), official: tv });
+      }
+      checks.push({ what: `${tag} ${names[i]}: Election Day + Absentee = stated totalVotes`, ours: vt, official: total });
+      const wi = /^Write-?in/i.test(names[i]);
+      b.add({ y, el, status, primary, ...k, sp: k.sp || kind === 'special' || undefined, mag: k.o === 'b' ? 1 : mag, name: names[i], party: xatt(c[1], 'party') || '', votes: total, writein: wi, src });
+    });
+  }
+  if (unk.length) console.log(`${el} unclassified (${unk.length}):`, [...new Set(unk)].slice(0, 12).join(' | '));
+  console.log(el, nContests, 'contests');
+}
+
+// ---------- county and other local contests in the primaries: the county pages of the state results site ----------
+// Same layout as the general election county pages above (participatingcounties in electionsettings.json: County|election id|
+// version|updated; each county's detail.xml has every contest on that county's primary ballot by precinct). The state-level
+// contests (federal, legislative, statewide) are in the state file above; every other contest ships with jur = the county.
+{
+  const pfs = fs.readdirSync(path.join(RAW, ST)).filter(f => /^vd_IA_\d{4}p_\d+_\d+_electionsettings\.json$/.test(f));
+  for (const sf of pfs) {
+    const [, y, eid, ver] = sf.match(/^vd_IA_(\d{4})p_(\d+)_(\d+)_/);
+    const E = ELX.find(e => e.y === +y && e.kind === 'primary'), status = E.status, el = E.el;
+    const dir = path.join(RAW, ST, `county${y}p`);
+    const settings = text(local(ST, sf));
+    const list = settings.match(/"participatingcounties"\s*:\s*\[([^\]]*)\]/)[1].split(',').map(s => s.trim().replace(/^"|"$/g, '')).filter(Boolean).map(s => s.split('|'));
+    const missing = []; let nC = 0;
+    for (const [county, cid, cver] of list) {
+      const zip = path.join(dir, county.replace(/ /g, '_') + '_detailxml.zip');
+      if (!fs.existsSync(zip) || !fs.statSync(zip).size) {
+        // a county page that publishes no detail.xml (the state site returns 404 for it) but has summary.csv: county totals per choice
+        const szip = path.join(dir, county.replace(/ /g, '_') + '_summary.zip');
+        if (!fs.existsSync(szip) || !fs.statSync(szip).size) { missing.push(county); continue; }
+        const surl = `https://results.enr.clarityelections.com/IA/${county.replace(/ /g, '_')}/${cid}/${cver}/reports/summary.zip`;
+        const ssrc = { url: surl, label: `Iowa Secretary of State, ${el} results, ${county} County summary.csv` };
+        if (!sources[y].some(s => s.url === surl)) sources[y].push({ label: ssrc.label, url: surl });
+        notes.push({ y: +y, text: `${county} County's ${el} results page on the state site publishes no detail.xml; its contests ship from the page's summary.csv (county totals per choice).` });
+        for (const r of csv(text(unzip(szip).find(f => /summary\.csv$/i.test(f)))).slice(1)) {
+          if (r.length < 5) continue;
+          const cm = sq(r[1]).match(/^(.*?)\s*\(Vote For (\d+)\)$/); let title = cm ? cm[1] : sq(r[1]); const mag = cm ? +cm[2] : 1;
+          let primary = null; const ps = title.match(PSUF); if (ps) { title = ps[1]; primary = PNAME(ps[2]); }
+          const t2 = title.replace(/^State Senate\b/, 'State Senator');
+          if (/^Governor$/.test(t2) || contestOf(t2) !== undefined) continue;
+          const dm = title.match(/^(.*?),?\s+(?:District|Dist\.?)\s+(\w+)(?:\s+To Fill an? Vacancy)?$/i);
+          const k = { o: 'k', office: (dm ? dm[1] : title).replace(/\s*-?\s*To Fill an? Vacancy$/i, ''), d: dm ? 'District ' + dm[2] : null, jur: county, sp: /Vacanc/i.test(title), mag };
+          b.add({ y: +y, el, status, primary, ...k, name: sq(r[2]), party: r[3] || '', votes: num(r[4]), writein: /^Write-?in/i.test(r[2]), src: ssrc });
+        }
+        continue;
+      }
+      const url = `https://results.enr.clarityelections.com/IA/${county.replace(/ /g, '_')}/${cid}/${cver}/reports/detailxml.zip`;
+      const xml = text(unzip(zip).find(f => /detail\.xml$/i.test(f)));
+      const src = { url, label: `Iowa Secretary of State, ${el} results, ${county} County detail.xml` };
+      if (!sources[y].some(s => s.url === url)) sources[y].push({ label: src.label, url });
+      for (const cm of xml.matchAll(/<Contest ([^>]*)>([\s\S]*?)<\/Contest>/g)) {
+        let title = sq(xatt(cm[1], 'text')); const mag = +xatt(cm[1], 'voteFor') || 1;
+        let primary = null; const ps = title.match(PSUF); if (ps) { title = ps[1]; primary = PNAME(ps[2]); }
+        const t2 = title.replace(/^State Senate\b/, 'State Senator');
+        if (/^Governor$/.test(t2) || contestOf(t2) !== undefined) continue; // a state-level contest: in the state file
+        const tag = `${y} ${county} County ${title}${primary ? ' (' + primary + ' primary)' : ''}`;
+        const ch = [...cm[2].matchAll(/<Choice ([^>]*)>([\s\S]*?)<\/Choice>/g)];
+        const names = ch.map(c => sq(xatt(c[1], 'text')));
+        const isQ = /Public Measure|^(Question|Public Question|Measure)\b/i.test(title) || (names.length && names.every(n => /^(Yes|No)$/i.test(n)));
+        const dm = !isQ && title.match(/^(.*?),?\s+(?:District|Dist\.?)\s+(\w+)(?:\s+To Fill an? Vacancy)?$/i);
+        const vac = /Vacanc/i.test(title);
+        const k = isQ ? { o: 'b', office: 'PUBLIC MEASURE', d: title, jur: county, mag: 1 }
+          : { o: 'k', office: (dm ? dm[1] : title).replace(/\s*-?\s*To Fill an? Vacancy$/i, ''), d: dm ? 'District ' + dm[2] : null, jur: county, sp: vac, mag };
+        nC++;
+        ch.forEach((c, i) => {
+          const total = num(xatt(c[1], 'totalVotes')); let vt = 0;
+          for (const v of c[2].matchAll(/<VoteType ([^>]*)>([\s\S]*?)<\/VoteType>/g)) {
+            const tv = num(xatt(v[1], 'votes')); vt += tv;
+            checks.push({ what: `${tag} ${names[i]} ${xatt(v[1], 'name')}: precinct rows = stated votes`, ours: [...v[2].matchAll(/<Precinct [^>]*votes="([\d,]+)"/g)].reduce((a, m) => a + num(m[1]), 0), official: tv });
+          }
+          checks.push({ what: `${tag} ${names[i]}: vote types = stated totalVotes`, ours: vt, official: total });
+          b.add({ y: +y, el, status, primary, ...k, name: names[i], party: xatt(c[1], 'party') || '', votes: total, writein: /^Write-?in/i.test(names[i]), src });
+        });
+      }
+    }
+    console.log(`${el} county pages: ${nC} county contests;`, missing.length ? 'not downloaded: ' + missing.join(', ') : 'all 99 counties');
+  }
+}
+
 write(ST, { authority: 'Iowa Secretary of State', sources, contests: b.contests(), checks, notes });
