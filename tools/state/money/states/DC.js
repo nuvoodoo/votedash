@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // District of Columbia — Office of Campaign Finance (OCF). Two official filing systems:
 //  * Fair Elections Program (publicly financed candidates), fairelections.ocf.dc.gov: public JSON API behind the site's
 //    "Filer Reports" pages — every filed report, each report's summary (beginning/closing cash, total receipts and
@@ -56,7 +56,7 @@ function fetchMany(jobs, conc = 4) {
       while (live < conc && i < jobs.length) {
         const { url, file } = jobs[i++]; live++;
         const run = a => execFile('curl.exe', ['-s', '-f', '-L', '--max-time', '300', '-A', UA, '-o', file + '.part', url], { windowsHide: true }, err => {
-          if (err || !fs.existsSync(file + '.part') || fs.statSync(file + '.part').size < 500) { if (a >= 4) return reject(new Error('failed ' + url)); return setTimeout(() => run(a + 1), 20000 * a); }
+          if (err || !fs.existsSync(file + '.part') || fs.statSync(file + '.part').size < 500) { if (a >= 4) { live--; done++; console.log('could not download', url); return next(); } return setTimeout(() => run(a + 1), 20000 * a); }
           fs.renameSync(file + '.part', file); live--; done++; if (done % 250 === 0) console.log('report PDFs fetched', done, 'of', jobs.length); next();
         });
         run(1);
@@ -108,12 +108,12 @@ function fep(roster, OFF, filers, checks, notes, sources) {
     if (!sums.length) continue;
     const first = sp(c.firstName), last = sp(c.lastName), name = sp(first + ' ' + last), committee = sp(reps[0].committeeName);
     const { office, district } = officeSplit(OFF[code]);
-    const id = link(roster, code, first, last), who = id || name, cyc = sp(c.election.displayName) || `election ${c.election.id}`;
+    const id = link(roster, code, first, last), who = id || name, cyc = sp(c.election.displayName) || `election ${c.election.id}`, rec = 'fep-' + rid;
     const cm = new Map(), pm = new Map(), kinds = { individual: 0, self: 0, committee: 0, other: 0 };
     const KIND = { A: 'individual', A1: 'individual', A2: 'self', A4: 'committee' };
     for (const x of sums) {
       const end = x.d.coveragePeriodEndDate.slice(0, 10), at = `${cyc}, ${committee}, ${x.name} (${end})`;
-      checks.push({ who, what: `${at}: beginning cash + receipts − expenditures = closing cash`, ours: usd(cents(x.d.beginCashOnHand) + cents(x.d.totalReceipts) - cents(x.d.totalExpenditures)), official: usd(cents(x.d.closeCashOnHand)) });
+      checks.push({ rec, who, what: `${at}: beginning cash + receipts − expenditures = closing cash`, ours: usd(cents(x.d.beginCashOnHand) + cents(x.d.totalReceipts) - cents(x.d.totalExpenditures)), official: usd(cents(x.d.closeCashOnHand)) });
       for (const [grp, ep, kindOf] of [['rec', '/Public/GetFilerReportContributions', 1], ['exp', '/Public/GetFilerReportExpenditures', 0]]) {
         for (const [key, stated] of Object.entries(x[grp] || {})) {
           if (!stated || !/^schedule/.test(key) || !stated.count) continue;
@@ -123,8 +123,8 @@ function fep(roster, OFF, filers, checks, notes, sources) {
             const j = fepPost(ep, { filerReportId: x.id, scheduleCode: sch, sortByField: '', sortOrderDesc: true, recordsPerPage: 1000, pageNum: pg, searchText: '' }, `fep/${grp}-${x.id}-${sch}-${pg}.json`);
             const g = j.gridData || []; rows.push(...g); if (rows.length >= j.totalCount || !g.length) break;
           }
-          checks.push({ who, what: `${at}: Schedule ${sch} itemized rows sum = stated schedule total`, ours: usd(rows.reduce((s, y) => s + cents(y.amount), 0)), official: usd(cents(stated.amount)) });
-          checks.push({ who, what: `${at}: Schedule ${sch} itemized row count = stated count`, ours: rows.length, official: stated.count });
+          checks.push({ rec, who, what: `${at}: Schedule ${sch} itemized rows sum = stated schedule total`, ours: usd(rows.reduce((s, y) => s + cents(y.amount), 0)), official: usd(cents(stated.amount)) });
+          checks.push({ rec, who, what: `${at}: Schedule ${sch} itemized row count = stated count`, ours: rows.length, official: stated.count });
           for (const y of rows) {
             if (kindOf) {
               const n = sp(y.contributorOrganizationCommittee), pl = place(y.contributorAddress), k = n + '|' + pl;
@@ -137,11 +137,11 @@ function fep(roster, OFF, filers, checks, notes, sources) {
         }
       }
     }
-    for (let i = 1; i < sums.length; i++) checks.push({ who, what: `${cyc}, ${committee}, ${sums[i].name}: beginning cash = prior report's closing cash`, ours: usd(cents(sums[i].d.beginCashOnHand)), official: usd(cents(sums[i - 1].d.closeCashOnHand)) });
+    for (let i = 1; i < sums.length; i++) checks.push({ rec, who, what: `${cyc}, ${committee}, ${sums[i].name}: beginning cash = prior report's closing cash`, ours: usd(cents(sums[i].d.beginCashOnHand)), official: usd(cents(sums[i - 1].d.closeCashOnHand)) });
     const lastR = sums[sums.length - 1];
     const contributors = [...cm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], e[3], e[4]]);
     filers.push({
-      name, office, district, party: null, committee, committeeId: reps[0].committeeId, id, cycle: cyc, system: 'Fair Elections Program',
+      rec, name, office, district, party: null, committee, committeeId: reps[0].committeeId, id, cycle: cyc, system: 'Fair Elections Program',
       from: sums[0].d.coveragePeriodStartDate.slice(0, 10), to: lastR.d.coveragePeriodEndDate.slice(0, 10),
       raised: usd(sums.reduce((s, x) => s + cents(x.d.totalReceipts), 0)), spent: usd(sums.reduce((s, x) => s + cents(x.d.totalExpenditures), 0)), cash: usd(cents(lastR.d.closeCashOnHand)),
       reports: sums.length,
@@ -155,11 +155,21 @@ function fep(roster, OFF, filers, checks, notes, sources) {
 }
 
 // ---------------------------------------------------------------- traditional e-filing -----------------------------
-function ocfReports(year) {
-  return JSON.parse(cached(`ocf/reports-${year}.json`, () => {
+// Every filer type in OCF's Financial Reports Search / Download Data dropdowns (type ids as the site lists them).
+const TYPES = { 2: 'Principal Campaign Committee', 3: 'Political Action Committee', 4: 'Initiative', 5: 'Recall', 6: 'Referendum', 7: 'Exploratory Committee', 8: 'Constituent Service Program', 11: 'Transition Committee', 12: 'Inaugural Committee', 13: 'Legal Defense Committee', 14: 'Independent Expenditure Committee', 15: 'Advisory Neighborhood Commission', 19: 'Senators & Representatives', 100: 'Single Independent Expenditures' };
+// OCF Form 16 (summary + detailed summary + cash summary) is the report form of these types; the others use their own forms
+const FORM16 = new Set([2, 3, 4, 5, 6, 7, 11, 12, 13, 14]);
+// office codes inside a Principal Campaign Committee id (PCC + code + 2-digit election year + number) beyond the Fair Elections table;
+// labels only where the committees' own names state the office
+const PARTY_OFFICE = { SEN: 'U.S. Senator (shadow)', REP: 'U.S. Representative (shadow)', DNM: 'Democratic National Committeeman', DNW: 'Democratic National Committeewoman', RNM: 'Republican National Committeeman', RNW: 'Republican National Committeewoman' };
+const pccOther = key => { const m = /^PCC(SEN|REP|DNM|DNW|RNM|RNW|LNC|RC|DC)\d{2}/.exec(key); return m ? m[1] : null; };
+const cssCode = key => { const m = /^CSS(CC[1-8]|CCL|CCC|MYR|ATG|SD[1-8]|SBL)/.exec(key); return m ? m[1] : null; };
+
+function ocfReports(year, type) {
+  return JSON.parse(cached(type === 2 ? `ocf/reports-${year}.json` : `ocf/reports-t${type}-${year}.json`, () => {
     const cj = path.join(DIR, '_ocf-cookies.txt'); if (fs.existsSync(cj)) fs.unlinkSync(cj);
     curl([OCF + '/FinancialReports'], cj);
-    curl(['-H', 'X-Requested-With: XMLHttpRequest', '--data', `ReportName=&FilerTypeId=2&FilingYear=${year}&FilerTypeReportId=&NameOfCommittee=&FirstName=&LastName=`, OCF + '/FinancialReports/SubmitSearch'], cj);
+    curl(['-H', 'X-Requested-With: XMLHttpRequest', '--data', `ReportName=&FilerTypeId=${type}&FilingYear=${year}&FilerTypeReportId=&NameOfCommittee=&FirstName=&LastName=`, OCF + '/FinancialReports/SubmitSearch'], cj);
     const cols = ['NameOfCommittee', 'CandidateName', 'CandidateKey', 'CommitteeKey', 'ReportName', 'ReportStatus', 'Section', 'FilingYear', 'SubmittedDate'];
     const q = 'draw=1' + cols.map((c, i) => `&columns%5B${i}%5D%5Bdata%5D=${c}&columns%5B${i}%5D%5Bname%5D=&columns%5B${i}%5D%5Bsearchable%5D=true&columns%5B${i}%5D%5Borderable%5D=true&columns%5B${i}%5D%5Bsearch%5D%5Bvalue%5D=&columns%5B${i}%5D%5Bsearch%5D%5Bregex%5D=false`).join('') + '&order%5B0%5D%5Bcolumn%5D=0&order%5B0%5D%5Bdir%5D=asc&length=100&search%5Bvalue%5D=&search%5Bregex%5D=false';
     const out = [];
@@ -167,104 +177,127 @@ function ocfReports(year) {
     return JSON.stringify(out);
   }).toString());
 }
-const reportUrl = r => `${OCF}/FinancialReports/EntireReport/${r.ScheduleMasterId}/${encodeURIComponent(`${r.CommitteeKey}_${r.FilingYear} ${r.ReportName}_${r.ReportStatus}`)}`;
+const reportUrl = r => r.ReportPath ? encodeURI(`${OCF}/${r.ReportPath}`) : `${OCF}/FinancialReports/EntireReport/${r.ScheduleMasterId}/${encodeURIComponent(`${r.CommitteeKey}_${r.FilingYear} ${r.ReportName}_${r.ReportStatus}`)}`;
 const money = s => { const t = String(s).trim(); const neg = /^\(.*\)$|^-/.test(t); return (neg ? -1 : 1) * Math.round(Number(t.replace(/[()$,\s-]/g, '')) * 100); };
-function parseOcfPdf(file) {
+const pad = x => String(x).padStart(2, '0');
+function parseOcfPdf(file, type) {
+  if (!fs.existsSync(file)) return { bad: 'report PDF could not be downloaded' };
   let t; try { t = L.pdf(file, 1, 8); } catch (e) { return { bad: 'PDF text could not be extracted' }; }
-  const per = /FROM:\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s+TO:\s*(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(t);
-  if (per) for (const i of [1, 2, 4, 5]) per[i] = per[i].padStart(2, '0');
+  const per = /FROM:\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s+TO:\s*(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(t)
+    || /Covering Period\s+(\d{1,2})\/(\d{1,2})\/(\d{4})[\s\S]{0,600}?through\s+(\d{1,2})\/(\d{1,2})\/(\d{4})/i.exec(t)
+    || /activity for[\s\S]{0,200}?(\d{1,2})\/(\d{1,2})\/(\d{4})[\s\S]{0,300}?(\d{1,2})\/(\d{1,2})\/(\d{4})/i.exec(t);
+  if (per) for (const i of [1, 2, 4, 5]) per[i] = pad(per[i]);
+  if (!per) return { bad: 'summary pages not readable (no period)' };
+  const when = { from: `${per[3]}-${per[1]}-${per[2]}`, to: `${per[6]}-${per[4]}-${per[5]}` };
+  if (!FORM16.has(type)) return { ...when, noTotals: true };
   const line = {}; // detailed summary page: "$ this-period $ cumulative <line code>"
   for (const m of t.matchAll(/\$\s*(\(?-?[\d,]+\.\d\d\)?)\s+\$\s*(\(?-?[\d,]+\.\d\d\)?)\s+(\d+(?:\([a-h]\))?)\s*$/gm)) line[m[3]] = [money(m[1]), money(m[2])];
   const at = t.indexOf('III. CASH SUMMARY');
   const cs = at < 0 ? '' : t.slice(at, at + 3000).split(/OCF FORM 16|SCHEDULE /)[0];
   const cash = [...cs.matchAll(/(\(?-?[\d,]+\.\d\d\)?)/g)].map(m => money(m[1]));
-  if (!per || !line['16'] || !line['22'] || cash.length !== 5) return { bad: `summary pages not readable (${!per ? 'no period' : !line['16'] || !line['22'] ? 'no line 16/22' : cash.length + ' cash-summary amounts'})` };
-  return { from: `${per[3]}-${per[1]}-${per[2]}`, to: `${per[6]}-${per[4]}-${per[5]}`, receipts: line['16'][0], expenditures: line['22'][0], contributions: line['11(g)'] ? line['11(g)'][0] : null, begin: cash[0], recCash: cash[1], subtotal: cash[2], expCash: cash[3], close: cash[4] };
+  if (!line['16'] || !line['22'] || cash.length !== 5) return { bad: `summary pages not readable (${!line['16'] || !line['22'] ? 'no line 16/22' : cash.length + ' cash-summary amounts'})` };
+  return { ...when, receipts: line['16'][0], expenditures: line['22'][0], contributions: line['11(g)'] ? line['11(g)'][0] : null, begin: cash[0], recCash: cash[1], subtotal: cash[2], expCash: cash[3], close: cash[4] };
 }
-function ocfDownload(kind, y) {
-  const name = `ocf/${kind.toLowerCase()}-pcc-${y}.csv`;
+function ocfDownload(kind, type, y) {
+  const name = `ocf/${kind.toLowerCase()}-${type === 2 ? 'pcc' : 't' + type}-${y}.csv`;
   cached(name, () => {
     const cj = path.join(DIR, '_ocf-cookies.txt'); if (fs.existsSync(cj)) fs.unlinkSync(cj);
     curl([OCF + '/DataDownload'], cj);
-    curl(['-H', 'X-Requested-With: XMLHttpRequest', '--data', `FilerTypeId=2&SearchType=${kind}&FromDate=01%2F01%2F${y}&ToDate=12%2F31%2F${y}`, OCF + '/DataDownload/SubmitSearch'], cj);
+    curl(['-H', 'X-Requested-With: XMLHttpRequest', '--data', `FilerTypeId=${type}&SearchType=${kind}&FromDate=01%2F01%2F${y}&ToDate=12%2F31%2F${y}`, OCF + '/DataDownload/SubmitSearch'], cj);
     return curl([OCF + '/DataDownload/Export?exportType=CSV'], cj);
   });
-  const rows = L.csv(fs.readFileSync(path.join(DIR, name)).toString('utf16le').replace(/^\uFEFF/, ''));
-  const hi = rows.findIndex(r => r[0] === 'Committee Name');
+  const rows = L.csv(fs.readFileSync(path.join(DIR, name)).toString('utf16le').replace(/^﻿/, ''));
+  // the header row is the one ending in "Amount" (some types print a title line above it); its first column names the committee
+  const hi = rows.findIndex(r => r.length > 5 && r[r.length - 1] === 'Amount');
   if (hi < 0) return { rows: [], bad: 0 };
   const h = rows[hi], body = rows.slice(hi + 1).filter(r => r.join('').trim());
-  return { rows: body.filter(r => r.length === h.length).map(r => Object.fromEntries(h.map((k, i) => [k, (r[i] || '').trim()]))), bad: body.filter(r => r.length !== h.length).length };
+  return { rows: body.filter(r => r.length === h.length).map(r => ({ ...Object.fromEntries(h.map((k, i) => [k, (r[i] || '').trim()])), 'Committee Name': (r[0] || '').trim(), type })), bad: body.filter(r => r.length !== h.length).length };
 }
 
 async function ocf(roster, OFF, filers, checks, notes, sources) {
-  const reps = YEARS.flatMap(y => ocfReports(y)).filter(r => codeOf(r.CommitteeKey));
-  sources.push({ label: 'OCF e-filing — Financial Reports Search (Principal Campaign Committees)', url: OCF + '/FinancialReports' });
-  const other = new Set(YEARS.flatMap(y => ocfReports(y)).filter(r => !codeOf(r.CommitteeKey)).map(r => r.CommitteeKey.replace(/^PCC([A-Z]+\d?).*/, '$1')));
-  notes.push(`e-filing committees for offices outside the Fair Elections office table (codes ${[...other].sort().join(', ')}: shadow U.S. Senator/Representative and party offices) are not state offices and are not included`);
+  const reps = [];
+  for (const t of Object.keys(TYPES)) for (const y of YEARS) for (const r of ocfReports(y, +t)) { r.type = +t; if (!r.CommitteeKey) r.CommitteeKey = 'SIE-' + norm(r.NameOfCommittee).replace(/ /g, '-'); reps.push(r); }
+  sources.push({ label: 'OCF e-filing — Financial Reports Search (every filer type)', url: OCF + '/FinancialReports' });
   // latest version of each report
   const byRep = new Map();
   for (const r of reps) { const k = r.CommitteeKey + '|' + r.FilingYear + '|' + sp(r.ReportName); const o = byRep.get(k); if (!o || r.SubmittedDate > o.SubmittedDate) byRep.set(k, r); }
   const latest = [...byRep.values()];
-  for (const r of latest) r.file = path.join(DIR, `ocf/report-${r.ScheduleMasterId}.pdf`);
+  for (const r of latest) r.file = path.join(DIR, r.ScheduleMasterId && r.ScheduleMasterId !== '0' ? `ocf/report-${r.ScheduleMasterId}.pdf` : `ocf/report-${r.ReportPath.replace(/[^\w]+/g, '_')}.pdf`);
   const todo = latest.filter(r => !(fs.existsSync(r.file) && fs.statSync(r.file).size)).map(r => ({ url: reportUrl(r), file: r.file }));
   console.log(latest.length, 'e-filing reports;', todo.length, 'PDFs to fetch');
   await fetchMany(todo);
-  for (const r of latest) Object.assign(r, { p: parseOcfPdf(r.file) });
-  // itemized records, matched to committees by committee name (the download carries no committee id)
-  const C = [], E = [];
-  for (const y of YEARS) {
-    const c = ocfDownload('Contributions', y), e = ocfDownload('Expenditures', y);
-    C.push(...c.rows); E.push(...e.rows);
-    if (c.bad || e.bad) notes.push(`OCF data download ${y}: ${c.bad + e.bad} CSV rows with a wrong field count`);
-    sources.push({ label: `OCF e-filing — Download Data, Principal Campaign Committee contributions and expenditures ${y}`, url: OCF + '/DataDownload' });
-  }
-  const keysByName = new Map();
-  for (const r of latest) { const n = norm(r.NameOfCommittee); (keysByName.get(n) || keysByName.set(n, new Set()).get(n)).add(r.CommitteeKey); }
-  const span = new Map(); // key -> [from, to] of its readable reports
-  for (const r of latest) if (!r.p.bad) { const s = span.get(r.CommitteeKey) || [r.p.from, r.p.to]; if (r.p.from < s[0]) s[0] = r.p.from; if (r.p.to > s[1]) s[1] = r.p.to; span.set(r.CommitteeKey, s); }
-  const keyFor = (name, d) => { const ks = [...(keysByName.get(norm(name)) || [])]; if (ks.length === 1) return ks[0]; const inSpan = ks.filter(k => span.has(k) && d >= span.get(k)[0] && d <= span.get(k)[1]); return inSpan.length === 1 ? inSpan[0] : null; };
-  const items = new Map(); let unmatched = 0;
-  for (const [kind, rows, dateCol] of [['c', C, 'Receipt Date'], ['e', E, 'Payment Date']]) for (const x of rows) {
-    const d = mdy(x[dateCol]); if (!d) continue;
-    const k = keyFor(x['Committee Name'], d);
-    if (!k) { if (keysByName.has(norm(x['Committee Name']))) unmatched++; continue; }
-    const id = k + '|' + cycleOf(d); const g = items.get(id) || items.set(id, { c: [], e: [] }).get(id); g[kind].push({ ...x, d });
-  }
-  if (unmatched) notes.push(`${unmatched} itemized e-filing records name a committee shared by more than one committee id and could not be placed`);
-  // per committee per cycle
-  const groups = new Map();
+  for (const r of latest) Object.assign(r, { p: parseOcfPdf(r.file, r.type) });
+  // per committee per cycle groups; an unreadable report is placed by its filing year (a January report covers the year before)
+  const groups = new Map(), span = new Map(); // span: key -> [from, to] of its readable reports
   for (const r of latest) {
-    if (r.p.bad) { notes.push(`${sp(r.NameOfCommittee)} (${r.CommitteeKey}), ${r.FilingYear} ${sp(r.ReportName)}: ${r.p.bad}; not in the totals — ${reportUrl(r)}`); }
-    // an unreadable report is placed by its filing year (a January 31st report covers the year before)
     const end = r.p.bad ? `${/^January/i.test(sp(r.ReportName)) ? r.FilingYear - 1 : r.FilingYear}-12-31` : r.p.to;
+    if (!r.p.bad) { const s = span.get(r.CommitteeKey) || [r.p.from, r.p.to]; if (r.p.from < s[0]) s[0] = r.p.from; if (r.p.to > s[1]) s[1] = r.p.to; span.set(r.CommitteeKey, s); }
     if (end < FIRST) continue;
     const id = r.CommitteeKey + '|' + cycleOf(end); (groups.get(id) || groups.set(id, []).get(id)).push(r);
   }
+  // itemized records. The download carries the committee's name, not its id: a name used by one committee id places the record;
+  // a name shared by several ids is placed when exactly one of them filed reports in the record's cycle (or whose reports span its
+  // date); otherwise it is kept as its own record for that name and cycle.
+  const keysByName = new Map();
+  for (const r of latest) { const n = r.type + '|' + norm(r.NameOfCommittee); (keysByName.get(n) || keysByName.set(n, new Set()).get(n)).add(r.CommitteeKey); }
+  const keyFor = (name, d, t) => {
+    const ks = [...(keysByName.get(t + '|' + norm(name)) || [])]; if (ks.length <= 1) return ks[0] || null;
+    const cyc = cycleOf(d), inCyc = ks.filter(k => groups.has(k + '|' + cyc)); if (inCyc.length === 1) return inCyc[0];
+    const inSpan = (inCyc.length ? inCyc : ks).filter(k => span.has(k) && d >= span.get(k)[0] && d <= span.get(k)[1]); return inSpan.length === 1 ? inSpan[0] : null;
+  };
+  const items = new Map(); let shared = 0, unlisted = 0, nbad = 0;
+  for (const t of Object.keys(TYPES)) {
+    if (+t === 100) continue;
+    for (const y of YEARS) {
+      const c = ocfDownload('Contributions', +t, y), e = ocfDownload('Expenditures', +t, y);
+      if (c.bad || e.bad) { nbad += c.bad + e.bad; notes.push(`OCF data download ${TYPES[t]} ${y}: ${c.bad + e.bad} CSV rows with a wrong field count`); }
+      sources.push({ label: `OCF e-filing — Download Data, ${TYPES[t]} contributions and expenditures ${y}`, url: OCF + '/DataDownload' });
+      for (const [kind, rows, dateCol] of [['c', c.rows, 'Receipt Date'], ['e', e.rows, 'Payment Date']]) for (const x of rows) {
+        const d = mdy(x[dateCol]); if (!d) continue;
+        const nm = norm(x['Committee Name']), has = keysByName.has(t + '|' + nm);
+        let k = has ? keyFor(x['Committee Name'], d, t) : null;
+        if (!k) { if (has) shared++; else unlisted++; k = `?${t}:${nm}`; }
+        const id = k + '|' + cycleOf(d); const g = items.get(id) || items.set(id, { c: [], e: [] }).get(id); g[kind].push({ ...x, d });
+      }
+    }
+  }
+  if (shared) notes.push(`${shared} itemized e-filing records name a committee shared by more than one committee id that neither the filing cycle nor the report dates separate; each is published as its own record for that committee name, filer type and cycle, with no committee id`);
+  if (unlisted) notes.push(`${unlisted} itemized e-filing records name a committee that has no report in the Financial Reports Search; each is published as its own record for that committee name, filer type and cycle`);
   for (const k of items.keys()) if (!groups.has(k) && k.split('|')[1] >= '2015') groups.set(k, []);
   let nrows = 0;
   for (const [gid, rs] of groups) {
-    const [key, cyc] = gid.split('|');
+    const [key, cyc] = gid.split('|'), rec = 'ocf-' + gid;
     if (+cyc.slice(-4) < 2016) continue;
-    const ok = rs.filter(r => !r.p.bad).sort((a, b) => a.p.from.localeCompare(b.p.from) || a.p.to.localeCompare(b.p.to));
-    const anyR = rs[0] || latest.find(r => r.CommitteeKey === key);
-    const committee = sp(anyR.NameOfCommittee), cand = sp(anyR.CandidateName), code = codeOf(key);
-    const { office, district } = officeSplit(OFF[code]);
-    const id = link(roster, code, cand.split(' ')[0], cand), who = id || cand;
-    for (const x of ok) {
-      const at = `${cyc}, ${committee}, ${sp(x.ReportName)} (${x.p.to})`;
-      checks.push({ who, what: `${at}: beginning cash + receipts − expenditures = closing cash (cash summary)`, ours: usd(x.p.begin + x.p.recCash - x.p.expCash), official: usd(x.p.close) });
-      checks.push({ who, what: `${at}: cash-summary receipts = detailed summary line 16`, ours: usd(x.p.recCash), official: usd(x.p.receipts) });
-      checks.push({ who, what: `${at}: cash-summary expenditures = detailed summary line 22`, ours: usd(x.p.expCash), official: usd(x.p.expenditures) });
-    }
-    for (let i = 1; i < ok.length; i++) checks.push({ who, what: `${cyc}, ${committee}, ${sp(ok[i].ReportName)} (${ok[i].p.to}): beginning cash = prior report's closing cash`, ours: usd(ok[i].p.begin), official: usd(ok[i - 1].p.close) });
+    const unk = key[0] === '?', type = unk ? +key.slice(1, key.indexOf(':')) : (rs[0] || latest.find(r => r.CommitteeKey === key)).type;
     const it = items.get(gid) || { c: [], e: [] };
+    const ok = rs.filter(r => !r.p.bad).sort((a, b) => a.p.from.localeCompare(b.p.from) || a.p.to.localeCompare(b.p.to));
+    const anyR = rs[0] || (unk ? latest.find(r => r.type === type && norm(r.NameOfCommittee) === key.slice(key.indexOf(':') + 1)) : latest.find(r => r.CommitteeKey === key));
+    const committee = sp(anyR ? anyR.NameOfCommittee : (it.c[0] || it.e[0])['Committee Name']), cand = sp(anyR ? anyR.CandidateName : '');
+    // office: the Fair Elections office for a candidate committee in its table; the office OCF's own committee name states for shadow/party offices; else the filer type
+    let office = TYPES[type], district = null, code = null, id = null;
+    if (!unk && type === 2) {
+      code = codeOf(key);
+      if (code) ({ office, district } = officeSplit(OFF[code]));
+      else { const pc = pccOther(key); office = PARTY_OFFICE[pc] || `Party office (OCF code ${pc})`; }
+      if (code) id = link(roster, code, cand.split(' ')[0], cand);
+    } else if (!unk && type === 8) { code = cssCode(key); if (code) id = link(roster, code, cand.split(' ')[0], cand); }
+    const who = id || cand || committee;
+    for (const x of ok) {
+      if (x.p.noTotals) continue;
+      const at = `${cyc}, ${committee}, ${sp(x.ReportName)} (${x.p.to})`;
+      checks.push({ rec, who, what: `${at}: beginning cash + receipts − expenditures = closing cash (cash summary)`, ours: usd(x.p.begin + x.p.recCash - x.p.expCash), official: usd(x.p.close) });
+      checks.push({ rec, who, what: `${at}: cash-summary receipts = detailed summary line 16`, ours: usd(x.p.recCash), official: usd(x.p.receipts) });
+      checks.push({ rec, who, what: `${at}: cash-summary expenditures = detailed summary line 22`, ours: usd(x.p.expCash), official: usd(x.p.expenditures) });
+    }
+    for (let i = 1; i < ok.length; i++) if (!ok[i].p.noTotals && !ok[i - 1].p.noTotals) checks.push({ rec, who, what: `${cyc}, ${committee}, ${sp(ok[i].ReportName)} (${ok[i].p.to}): beginning cash = prior report's closing cash`, ours: usd(ok[i].p.begin), official: usd(ok[i - 1].p.close) });
+    for (const r of rs) if (r.p.bad) notes.push(`${TYPES[type]} ${committee} (${r.CommitteeKey}), ${r.FilingYear} ${sp(r.ReportName)}: ${r.p.bad}; not in the totals — ${reportUrl(r)}`);
     const cm = new Map(), pm = new Map(), kinds = {};
     for (const x of it.c) {
       const n = sp(x['Contributor Organization Name'] || [x['Contributor First Name'], x['Contributor Middle Name'], x['Contributor Last Name']].filter(Boolean).join(' '));
       const pl = [sp(x['Contributor City']), sp(x['Contributor State'])].filter(Boolean).join(', '), k = n + '|' + pl;
       const e = cm.get(k) || [n, 0, 0, pl, '']; e[1] += money(x['Amount']); e[2]++;
       const eo = [sp(x['Employer Name']), sp(x['Occupation'])].filter(Boolean).join(' / '); if (eo) e[4] = eo; cm.set(k, e);
-      const t = sp(x['Contributor Type']) || 'Not stated'; kinds[t] = (kinds[t] || 0) + money(x['Amount']);
+      const t2 = sp(x['Contributor Type']) || 'Not stated'; kinds[t2] = (kinds[t2] || 0) + money(x['Amount']);
     }
     for (const x of it.e) {
       const n = sp(x['Payee Organization Name'] || [x['Payee First Name'], x['Payee Middle Name'], x['Payee Last Name']].filter(Boolean).join(' '));
@@ -272,19 +305,19 @@ async function ocf(roster, OFF, filers, checks, notes, sources) {
     }
     nrows += it.c.length;
     const contributors = [...cm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], e[3], e[4]]);
-    const first = ok[0], last = ok[ok.length - 1], bad = rs.filter(r => r.p.bad);
+    const first = ok[0], last = ok[ok.length - 1], bad = rs.filter(r => r.p.bad), full = ok.length && !bad.length && ok.every(r => !r.p.noTotals);
     const dates = [...it.c, ...it.e].map(x => x.d).sort();
     filers.push({
-      name: cand, office, district, party: null, committee, committeeId: key, id, cycle: cyc, system: 'e-filing',
+      rec, name: cand || committee, office, district, party: null, committee, committeeId: unk ? null : key, id, cycle: cyc, system: 'e-filing', filerType: TYPES[type],
       from: first ? first.p.from : dates[0], to: last ? last.p.to : dates[dates.length - 1],
-      raised: ok.length && !bad.length ? usd(ok.reduce((s, x) => s + x.p.receipts, 0)) : null, spent: ok.length && !bad.length ? usd(ok.reduce((s, x) => s + x.p.expenditures, 0)) : null, cash: last && !bad.length ? usd(last.p.close) : null,
+      raised: full ? usd(ok.reduce((s, x) => s + x.p.receipts, 0)) : null, spent: full ? usd(ok.reduce((s, x) => s + x.p.expenditures, 0)) : null, cash: full ? usd(last.p.close) : null,
       reports: ok.length,
       top: contributors.slice(0, 10).map(e => [e[0], e[1]]), contributors,
       payees: [...pm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], [...e[3]].join('; ')]),
       kinds: Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, usd(v)])),
       src: last ? { url: reportUrl(last), label: `OCF — ${committee}, ${sp(last.ReportName)} (${sp(last.ReportStatus)})` } : { url: OCF + '/FinancialReports', label: `OCF — ${committee}` },
     });
-    if (!rs.length) notes.push(`${committee} (${key}), ${cyc}: itemized records but no filed report in the Financial Reports Search`);
+    if (!rs.length && !unk) notes.push(`${committee} (${key}), ${cyc}: itemized records but no filed report in the Financial Reports Search`);
   }
   return nrows;
 }
@@ -295,6 +328,7 @@ async function main() {
   const OFF = offices();
   const n1 = fep(roster, OFF, filers, checks, notes, sources);
   const n2 = await ocf(roster, OFF, filers, checks, notes, sources);
+  notes.push('Report totals (receipts, expenditures, cash) are read from the report PDFs of the filer types that file OCF Form 16 (principal campaign committees, PACs, initiatives, referenda, recalls, exploratory, transition, legal defense and independent expenditure committees); Constituent Service Program, Senators & Representatives, Advisory Neighborhood Commission and single independent expenditure reports use other forms, so those filers carry the itemized contributors and payees from OCF Download Data without a stated total');
   console.log('contributor rows', n1 + n2, '; filers linked', filers.filter(f => f.id).length);
   L.write(ST, {
     authority: 'District of Columbia Office of Campaign Finance',
