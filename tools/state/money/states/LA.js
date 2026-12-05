@@ -404,6 +404,7 @@ async function main() {
       if (S.skip) continue;
       if (S.err) { notes.push(`${F.name} ${tag}: summary page not read (${S.err})`); continue; }
       const is2 = r.form === 'F202';
+      if (S.blank) notes.push(`${F.name} ${tag}: summary page leaves line${S.blank.length > 1 ? 's' : ''} ${S.blank.join(', ')} blank (read as $0)`);
       ok++; raised += S.l8; spent += is2 ? S.l16 : S.l13; contrib += S.l4; cash = is2 ? S.l20 : S.l18;
       const it = items.get('LA-' + r.n) || { con: [], exp: [], loan: [] };
       const sum = (a, f) => a.filter(f).reduce((t, x) => t + cents(x.ContributionAmt || x.ExpenditureAmt || x.LoanAmt), 0);
