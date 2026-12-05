@@ -202,7 +202,9 @@ const rosterOffice = o => o.office === 'upper' ? ['STATE SENATOR'] : o.office ==
 // same amount) for 267. Debt rows and any other type are listed per filer as otherReceipts.
 // Expenditures: every row except ExpenditureCode "Loan Payment" equals the stated Total Expenditures for 313 of the 381;
 // all rows for 300. Payees list every expenditure row as filed (loan payments included).
-const CONTRIB = new Set(['Direct', 'Unitemized', 'In-Kind', 'Interest', 'Misc', 'Loan']);
+// Over 2016-2025 cycles a "Missing" receipt type (a row filed with no type) is part of the stated total wherever it occurs and
+// moves no total away from a match, so it counts too.
+const CONTRIB = new Set(['Direct', 'Unitemized', 'In-Kind', 'Interest', 'Misc', 'Loan', 'Missing']);
 const SPENT = r => r.ExpenditureCode !== 'Loan Payment';
 
 function main() {
@@ -249,7 +251,9 @@ function main() {
     if (hits.length > 1) notes.push(`committee ${id} (${d.cand}): ${hits.length} officeholders match — left unlinked`);
     const who = rid || name;
     const C = con.get(id) || [], E = exp.get(id) || [];
-    const sorted = [...cyc].sort((a, b) => a.cycle - b.cycle);
+    // the page lists cycles newest first, and where it lists two entries for one year ("2016 Election" and "2016 Statewide not on
+    // ballot") the older entry's ending balance carries into the newer one: the carry-forward chain follows the page's order
+    const sorted = [...cyc].reverse();
     for (const c of mine) {
       const y = c.cycle, isCur = d.cur && d.cur.cycle === y, rec = filers.length, c0 = checks.length;
       if (c.inferred) notes.push(`committee ${id} (${d.cand || d.name}): the Financial Summary lists a reporting cycle with no year ("${c.label}"); shown as ${y} (the year after the next older listed cycle, or for a sole cycle the year its last report ended)`);
@@ -259,18 +263,29 @@ function main() {
       const from = `${y}-01-01` < (d.org || '') ? d.org : `${y}-01-01`;
       let to = isCur && d.end ? d.end : `${y}-12-31`;
       if (!isCur && d.disband && d.disband < to && d.disband >= from) to = d.disband;
+      // The Financial Summary page's Total Contributions leaves out unitemized receipts (its expenditures include unitemized ones;
+      // the committee page's contribution total includes them): on 2016-2025 cycles, dropping Unitemized rows from the bulk sum matches
+      // the stated total for most committee-cycles that have them, and keeping them for almost none.
+      // two Summary entries for one year share that year's bulk rows (the bulk file has no cycle on its rows): the rows and their
+      // checks go to the entry with the most activity, compared with the entries' summed figures; the other entry carries its stated figures
+      const grp = mine.filter(x => x.cycle === y), primary = grp.reduce((a, x) => x.con + x.exp > a.con + a.exp ? x : a, grp[0]), dup = grp.length > 1 && !isCur, isPrimary = c === primary;
+      const sumFig = k => grp.reduce((a, x) => a + x[k], 0);
+      const inC = isPrimary ? C.filter(r => r.ContributionDate.slice(0, 10) >= from && r.ContributionDate.slice(0, 10) <= to) : [];
+      const inE = isPrimary ? E.filter(r => r.Expenditure_Date.slice(0, 10) >= from && r.Expenditure_Date.slice(0, 10) <= to) : [];
+      const unit = inC.filter(r => r.Type === 'Unitemized').reduce((a, r) => a + cents(r.Amount), 0);
       // checks
-      checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: beginning balance + contributions - expenditures = stated ending balance (Financial Summary)`, ours: usd(c.beg + c.con - c.exp), official: usd(c.end) });
+      checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: beginning balance + contributions (Financial Summary, which leaves out unitemized receipts) + unitemized receipts in the bulk download dated ${from}..${to} - expenditures = stated ending balance (Financial Summary)`, ours: usd(c.beg + c.con + unit - c.exp), official: usd(c.end) });
       const prev = sorted[sorted.indexOf(c) - 1];
       if (prev) checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: beginning balance = ending balance of the ${prev.cycle} reporting cycle (Financial Summary)`, ours: usd(c.beg), official: usd(prev.end) });
       if (isCur) for (const [f, l] of [['beg', 'beginning balance'], ['con', 'total contributions'], ['exp', 'total expenditures'], ['end', 'ending balance']])
-        checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: committee page ${l} (through ${d.asOf}) = Financial Summary page ${l}`, ours: usd(d.cur[f]), official: usd(c[f]) });
-      const inC = C.filter(r => r.ContributionDate.slice(0, 10) >= from && r.ContributionDate.slice(0, 10) <= to);
-      const inE = E.filter(r => r.Expenditure_Date.slice(0, 10) >= from && r.Expenditure_Date.slice(0, 10) <= to);
-      const counted = inC.filter(r => CONTRIB.has(r.Type)), other = inC.filter(r => !CONTRIB.has(r.Type));
+        checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: committee page ${l} (through ${d.asOf}) = Financial Summary page ${l}${f === 'con' ? ' + unitemized receipts in the bulk download (the Summary page leaves them out)' : ''}`, ours: usd(d.cur[f]), official: usd(c[f] + (f === 'con' ? unit : 0)) });
+      const counted = inC.filter(r => CONTRIB.has(r.Type)), matchSet = inC.filter(r => CONTRIB.has(r.Type) && (isCur || r.Type !== 'Unitemized')), other = inC.filter(r => !CONTRIB.has(r.Type));
       const otherTypes = [...new Set(other.map(r => r.Type))];
-      checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: contributions in the bulk download dated ${from}..${to} (${[...CONTRIB].join(', ')}) = stated total contributions${otherTypes.length ? `; not counted: ${otherTypes.join(', ')}` : ''}`, ours: usd(counted.reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.con) });
-      checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: expenditures in the bulk download dated ${from}..${to} (all but Loan Payment) = stated total expenditures`, ours: usd(inE.filter(SPENT).reduce((a, r) => a + cents(r.Amount), 0)), official: usd(fig.exp) });
+      const ofEntries = dup ? ` (summed over the ${grp.length} Financial Summary entries listed for ${y})` : '';
+      if (isPrimary) {
+        checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: contributions in the bulk download dated ${from}..${to} (${[...CONTRIB].filter(t => isCur || t !== 'Unitemized').join(', ')}) = stated total contributions${ofEntries}${otherTypes.length ? `; not counted: ${otherTypes.join(', ')}` : ''}`, ours: usd(matchSet.reduce((a, r) => a + cents(r.Amount), 0)), official: usd(dup ? sumFig('con') : fig.con) });
+        checks.push({ who, cycle: String(y), committee: d.name || cm.get(id).CommitteeName, what: `${tag}: expenditures in the bulk download dated ${from}..${to} (all but Loan Payment) = stated total expenditures${ofEntries}`, ours: usd(inE.filter(SPENT).reduce((a, r) => a + cents(r.Amount), 0)), official: usd(dup ? sumFig('exp') : fig.exp) });
+      }
       // every contributor (receipts of the counted types), summed by name + city/state as filed
       const cmap = new Map();
       for (const r of counted) {
@@ -289,7 +304,7 @@ function main() {
       filers.push({
         name, office: d.office || d.type, type: d.type, district: d.district, party: d.party, committee: d.name || cm.get(id).CommitteeName, file: id, id: rid,
         cycle: String(y), cycleLabel: c.label || undefined, from, to, current: isCur || undefined, asOf: isCur ? d.asOf : undefined,
-        raised: usd(fig.con), spent: usd(fig.exp), cash: usd(fig.end), beginning: usd(fig.beg), debtsOwedBy: usd(c.debtBy), debtsOwedTo: usd(c.debtTo),
+        bulkOnOtherEntry: !isPrimary && grp.length > 1 ? true : undefined, raised: usd(fig.con), unitemized: isCur ? undefined : usd(unit), spent: usd(fig.exp), cash: usd(fig.end), beginning: usd(fig.beg), debtsOwedBy: usd(c.debtBy), debtsOwedTo: usd(c.debtTo),
         top: contributors.filter(x => x[1] > 0 && !/^\(/.test(x[0])).slice(0, 10).map(x => [x[0], x[1]]), contributors, payees,
         otherReceipts: Object.keys(receipts).length ? receipts : undefined,
         status: d.status, src: { url: `${SITE}SearchPages/CommitteeFinancialSummary.aspx?CaOrgId=${id}`, label: `Indiana Election Division — ${d.name || cm.get(id).CommitteeName} (file ${id}), ${y} reporting cycle` },
