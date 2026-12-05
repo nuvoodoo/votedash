@@ -77,13 +77,15 @@ async function main() {
   // 1. documents of every committee (state, local, federal-registered, parties, PACs, every type): Disclosure Reports with
   //    data for periods from 2015 (the cycle running in 2016); one filing per period: the amendment with the higher data id
   //    replaces the earlier one
-  const reps = new Map(), imageOnly = [], other = {};
+  const reps = new Map(), imageOnly = [], other = {}, infoRaw = [];
   await pool(all, 8, async c => {
     const t = await get(`${B}/CFOrgLkup/DocumentGeneralResult?sid=${c.SBoEID || ''}&ogid=${c.OrgGroupID}`, `docs/${key(c)}.html`);
     const m = /"data":(\{"Data":\[[\s\S]*?\],"Total":\d+\})/.exec(t);
     if (!m) { if (/Results Returned: 0\b/.test(t)) return; throw new Error('no document list for ' + key(c)); }
     const all = JSON.parse(m[1]).Data;
     for (const d of all) if (d.DataLink && d.DocumentType !== 'Disclosure Report') other[d.DocumentType + '|' + d.ReportType] = (other[d.DocumentType + '|' + d.ReportType] || 0) + 1;
+    // informational reports with data exports (independent expenditure, 48-hour, electioneering, judicial qualifying...) from 2016
+    for (const d of all) if (d.DataLink && d.DataLink !== '0' && (d.DocumentType !== 'Disclosure Report' || d.ReportType === '48-Hour Notice') && (iso(d.PeriodEndDate) || iso(d.ImageReceiptDate) || d.ReportYear + '-') >= '2016') infoRaw.push({ c, d });
     const dr = all.filter(d => d.DocumentType === 'Disclosure Report' && d.ReportType !== '48-Hour Notice');
     for (const d of dr) if (!d.DataLink && (iso(d.PeriodEndDate) || '9') >= '2016-01-01') imageOnly.push({ id: key(c), name: c.OrgName, d: d.ReportYear + ' ' + d.ReportType, end: d.PeriodEndDate, img: d.ImageLink });
     const ds = dr.filter(d => d.DataLink && iso(d.PeriodStartDate) >= '2015-01-01');
@@ -117,6 +119,8 @@ async function main() {
   console.log('report exports to fetch:', jobs.length);
   await pool(jobs, 24, ({ r, tp }) => get(`${B}/CFOrgLkup/ReportDetail?handler=Export&RID=${r.DataLink}&TP=${tp}&sid=&cn=`, `reports/${r.DataLink}-${tp.toLowerCase()}.csv`));
   if (process.env.STOP === 'reports') return;
+  console.log('informational reports with data from 2016:', infoRaw.length);
+  await pool(infoRaw.flatMap(x => ['CVR', 'SUM', 'REC', 'EXP'].map(tp => ({ r: x.d, tp }))), 16, ({ r, tp }) => get(`${B}/CFOrgLkup/ReportDetail?handler=Export&RID=${r.DataLink}&TP=${tp}&sid=&cn=`, `reports/${r.DataLink}-${tp.toLowerCase()}.csv`));
 
   const rd = f => { const p = path.join(DIR, f); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''; };
   const data = rid => {
@@ -249,9 +253,77 @@ async function main() {
       });
     }
   }
+  // informational reports (independent expenditure, 48-hour, electioneering communication...): one record per committee and
+  // year, attached to its filer by SBoE id / org group. Checks only where the report states a figure. An amended report
+  // (IsAmendment Y) replaces the earlier ones for the same report type and period.
+  const byId = new Map(all.map(c => [key(c), c]));
+  const infoBy = new Map(); for (const x of infoRaw) { const k = key(x.c); if (!infoBy.has(k)) infoBy.set(k, []); infoBy.get(k).push(x.d); }
+  let nInfo = 0, nInfoRecs = 0; const infoTypes = {};
+  for (const [id, ds0] of infoBy) {
+    const c = byId.get(id), sta = /^STA-/.test(c.SBoEID || ''), fed = /^FED-/.test(c.SBoEID || '');
+    const gk = new Map(); for (const d of ds0) { const k = `${d.ReportType}|${d.PeriodStartDate}|${d.PeriodEndDate}`; if (!gk.has(k)) gk.set(k, []); gk.get(k).push(d); }
+    const ds = [...gk.values()].flatMap(l => l.some(d => d.IsAmendment === 'Y') ? [l.reduce((a, d) => +d.DataLink > +a.DataLink ? d : a)] : l);
+    const byYear = new Map(); for (const d of ds) { const y = (iso(d.PeriodEndDate) || iso(d.ImageReceiptDate) || '').slice(0, 4) || String(d.ReportYear); if (!byYear.has(y)) byYear.set(y, []); byYear.get(y).push(d); }
+    for (const [yr, list] of byYear) {
+      list.sort((a, b) => (iso(a.PeriodStartDate) || iso(a.ImageReceiptDate)).localeCompare(iso(b.PeriodStartDate) || iso(b.ImageReceiptDate)) || +a.DataLink - +b.DataLink);
+      const rec = nrec++, tot = new Map(), pay = new Map(), reports = [], summary = [], dates = [];
+      let cvName = null, cvType = null, cvCand = null, raised = null, spent = null;
+      const comm = c.OrgName.replace(/\s*\([^)]*\)\)?\s*$/, '').replace(/\s+/g, ' ').trim();
+      const who = comm;
+      for (const d of list) {
+        const t = rd(`reports/${d.DataLink}-cvr.csv`), blocks = t.split(/\r?\n\r?\n/);
+        const cv = t ? rowsOf(blocks[0].slice(blocks[0].indexOf('\n') + 1))[0] : null;
+        if (cv) { cvName = cvName || cv['Committee Name'] || null; cvType = cv['Committee Type'] || cvType; const off = rowsOf((blocks.find(b => /^"?OFFICERS"?/.test(b.trim())) || '').replace(/^[^\n]*\n/, '')); cvCand = cvCand || (off.find(o => o.Type === 'Candidate') || {}).Name || null; }
+        const x = { r: d, ...data(d.DataLink) };
+        const s = x.s, has = k => k in s;
+        const start = iso(d.PeriodStartDate) || iso(d.ImageReceiptDate), end = iso(d.PeriodEndDate) || iso(d.ImageReceiptDate);
+        if (start) dates.push(start); if (end) dates.push(end);
+        const label = `${d.DocumentType}: ${d.ReportType}`;
+        const tag = `${id} ${d.ReportYear} ${label} (data ${d.DataLink}, ${start}..${end})`;
+        const ck = (what, ours, official) => checks.push({ who, rec, what: `${tag}: ${what}`, ours, official });
+        infoTypes[label] = (infoTypes[label] || 0) + 1; nInfo++;
+        if (has('Total Receipts')) raised = (raised || 0) + s['Total Receipts'].p;
+        if (has('Total Expenditures')) spent = (spent || 0) + s['Total Expenditures'].p;
+        if (has('Cash on Hand at Beginning') && has('Total Receipts') && has('Total Expenditures') && has('Cash on Hand at End of Reporting Period')) ck('beginning cash + total receipts - total expenditures = ending cash', $(BEG(s).p + TR(s).p - TE(s).p), $(END(s).p));
+        const cur = x.rec.filter(y => !String(y['Is Prior'] || '').trim() && y['Receipt Type Desc'] !== 'Contribution to be Reimbursed');
+        if (has('Total Receipts')) ck('itemized receipt lines (excluding prior-period items and contributions to be refunded) = stated Total Receipts - Loan Proceeds', $(sum(cur, y => cents(y.Amount))), $(TR(s).p - sec(s, 'Loan Proceeds', /^Loan Proceeds/i).p));
+        if (has('Total Expenditures')) ck('itemized expenditure lines = stated Total Expenditures - In-Kind Contributions - Loan Repayments', $(sum(x.exp, y => cents(y.Amount1))), $(TE(s).p - sec(s, 'In-Kind Contributions', /^In-Kind/i).p - sec(s, 'Loan Repayments', /^Loan Repayments/i).p));
+        for (const [k, v] of Object.entries(s)) if (v.p || v.c) summary.push([`${d.ReportType} ${start}..${end}`, k, $(v.p), $(v.c)]);
+        reports.push([label, start, end, d.DataLink, d.IsAmendment === 'Y' ? 'amended' : null]);
+        for (const y of x.rec) {
+          if (String(y['Is Prior'] || '').trim()) continue;
+          const rt = String(y['Receipt Type Desc'] || ''); if (NONCONTRIB.test(rt)) continue;
+          const nm = String(y.Name || '').replace(/\s+/g, ' ').trim(); if (!nm || /^Aggregated /i.test(nm)) continue;
+          const e = tot.get(nm) || { a: 0, n: 0, where: new Set(), emp: new Set() }; e.a += cents(y.Amount); e.n++;
+          const w = [y.City, y.State].map(v => String(v || '').trim()).filter(Boolean).join(', '); if (w) e.where.add(w);
+          const emp = [y['Employers Name'], y.Profession].map(v => String(v || '').trim()).filter(Boolean).join(' / '); if (emp) e.emp.add(emp);
+          tot.set(nm, e);
+        }
+        for (const y of x.exp) {
+          const nm = String(y.Name || '').replace(/\s+/g, ' ').trim(); if (!nm || /^Aggregated /i.test(nm)) continue;
+          const e = pay.get(nm) || { a: 0, n: 0, p: new Map() }; e.a += cents(y.Amount1); e.n++;
+          const pu = [String(y.Purpose || '').trim(), [y.Declaration, y.Candidate, y['Office Sought'] && `(${y['Office Sought']})`].map(v => String(v || '').trim()).filter(Boolean).join(' ')].filter(Boolean).join(' - '); if (pu) e.p.set(pu, (e.p.get(pu) || 0) + 1); pay.set(nm, e);
+        }
+      }
+      dates.sort();
+      const contributors = [...tot].sort((a, b) => b[1].a - a[1].a).map(([k, e]) => [k, $(e.a), e.n, [...e.where].join('; ') || null, [...e.emp].join('; ') || null]);
+      filers.push({
+        rec, name: cvName ? String(cvName).replace(/\s+/g, ' ').trim() : comm, office: null, district: null, party: null, committee: comm, id: null,
+        type: cvType || ((cov.get(id) || {}).type) || null, status: c.StatusDesc || null, sboe: c.SBoEID || null, local: !sta && !fed ? true : null,
+        cycle: `${yr} informational reports`, from: dates[0] || null, to: dates[dates.length - 1] || null,
+        raised: raised == null ? null : $(raised), spent: spent == null ? null : $(spent), cash: null,
+        top: contributors.slice(0, 10).map(x => [x[0], x[1]]), contributors,
+        payees: [...pay].sort((a, b) => b[1].a - a[1].a).map(([k, e]) => [k, $(e.a), e.n, [...e.p].sort((a, b) => b[1] - a[1]).map(q => q[0]).join('; ') || null]),
+        reports, summary,
+        src: { url: `${B}/CFOrgLkup/DocumentGeneralResult?sid=${c.SBoEID || ''}&ogid=${c.OrgGroupID}`, label: `NCSBE committee documents: ${c.OrgName} [${id}]` },
+      });
+      nInfoRecs++;
+    }
+  }
+  notes.push(`${nInfo} informational reports with data exports (independent expenditure reports, 48-hour notices, electioneering communication reports and correspondence-filed summaries; ${nInfoRecs} committee-year records, cycle "YYYY informational reports") are attached to their committees. The NCSBE's judicial qualifying contribution, voter-owned election and non-participating candidate reports with data exports are all dated before 2016.`);
+  console.log('informational reports', nInfo, 'records', nInfoRecs, JSON.stringify(infoTypes));
   // committees whose disclosure reports from 2016 on exist only as scanned images: one record each listing the scans
   const imgBy = new Map(); for (const r of imageOnly) { if (!imgBy.has(r.id)) imgBy.set(r.id, []); imgBy.get(r.id).push(r); }
-  const byId = new Map(all.map(c => [key(c), c]));
   let imgFilers = 0;
   for (const [id, list] of imgBy) {
     const c = byId.get(id), sta = /^STA-/.test(c.SBoEID || ''), fed = /^FED-/.test(c.SBoEID || '');
