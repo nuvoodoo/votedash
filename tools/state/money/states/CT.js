@@ -19,12 +19,16 @@ const LIST = 'https://seec.ct.gov/Portal/eCRIS/CurPreYears';
 const SUMMARY = 'https://seec.ct.gov/eCrisReporting/SearchingSummaryTotals.aspx';
 const REPORT_BASE = 'https://seec.ct.gov/eCrisReporting/';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+const SETS = [
+  { tail: 'ElectionYearCandidateExploratoryCommittees', cyc: y => `${y} election`, desc: 'election-year candidate and exploratory committees', cal: false },
+  { tail: 'CalendarYearPartyPACCommittees', cyc: y => `${y} calendar year`, desc: 'calendar-year party, PAC and other committees', cal: true },
+];
 const YEARS = [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026];
 const STATE_OFFICES = new Set(['State Representative', 'State Senator', 'Governor', 'Lieutenant Governor', 'Attorney General', 'Secretary of the State', 'State Treasurer', 'State Comptroller', 'Judge of Probate']);
 
 // a few bulk-file rows state the amount as "N/A": kept as filed, counted as 0 in sums, and reported in notes
 const NA = [];
-const cents = v => { const s = String(v).trim(); if (s === '') return 0; if (/^n\/a$/i.test(s)) return 0; const n = L.num(s.replace(/[$()]/g, '')); if (!Number.isFinite(n)) throw new Error('bad amount ' + v); return Math.round(n * 100) * (/^\(.*\)$/.test(s) ? -1 : 1); };
+const cents = v => { const s = String(v).trim(); if (s === '') return 0; if (/^n\/a$/i.test(s)) return 0; const n = L.num(s.replace(/[$()]/g, '').replace(/\.+$/, '')); if (!Number.isFinite(n)) { NA.push(`an amount filed as "${s}"`); return 0; } return Math.round(n * 100) * (/^\(.*\)$/.test(s) ? -1 : 1); };
 const usd = c => c / 100;
 const iso = d => { if (typeof d === 'number') { const t = new Date(Math.round((d - 25569) * 864e5)); return t.toISOString().slice(0, 10); } const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(String(d).trim()); return m ? `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}` : null; };
 const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -64,15 +68,34 @@ function summaryRows(html) {
 
 // --- bulk itemized files (CSV where published, otherwise the Excel file) -----------------------------------------------
 function listed() { return L.text(L.get(ST, LIST, 'CurPreYears.html')); }
-function bulk(kind, y) {
+// Some CSVs from the agency contain rows delimited by tabs instead of commas (same columns), and in 2016 one row is split
+// across two lines (tab-delimited start, then comma-delimited remainder after a stray quote). Rewrite them as ordinary CSV
+// rows so no filed record is lost.
+const q = v => /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+let FIXED = 0;
+const SHORT = [];
+function repairTabRows(t) {
+  if (!t.includes('\t')) return t;
+  const lines = t.split(/\r?\n/), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if ((ln.match(/\t/g) || []).length < 8) { out.push(ln); continue; }
+    let f = ln.split('\t');
+    if (/^",?$/.test(f[f.length - 1]) && i + 1 < lines.length) { f = f.slice(0, -1).concat(lines[++i].split(',')); }
+    FIXED++;
+    out.push(f.map(q).join(','));
+  }
+  return out.join('\n');
+}
+function bulk(kind, y, tail) {
   const page = listed();
-  const base = `${kind}${y}ElectionYearCandidateExploratoryCommittees`;
+  const base = `${kind}${y}${tail}`;
   const csvUrl = (new RegExp(`https?://[^"]*${base}\\.csv`, 'i').exec(page) || [])[0];
   const xUrl = (new RegExp(`https?://[^"]*${base}\\.xlsx?`, 'i').exec(page) || [])[0];
   if (csvUrl) {
-    const r = L.csv(L.text(L.get(ST, csvUrl)));
+    const r = L.csv(repairTabRows(L.text(L.get(ST, csvUrl))));
     const h = r[0].map(s => s.trim());
-    return { url: csvUrl, rows: r.slice(1).filter(x => x.length >= h.length - 1).map(x => Object.fromEntries(h.map((k, i) => [k, sp(x[i])]))) };
+    return { url: csvUrl, rows: r.slice(1).filter(x => { if (x.length >= h.length - 1) return true; if (x.join('').trim()) SHORT.push(`${csvUrl.split('/').pop()}: ${x.join(',').slice(0, 200)}`); return false; }).map(x => Object.fromEntries(h.map((k, i) => [k, sp(x[i])]))) };
   }
   if (xUrl) {
     const sheets = L.xlsx(L.get(ST, xUrl));
@@ -95,17 +118,19 @@ function main() {
   const filers = [], checks = [], notes = [], sources = [{ label: 'SEEC eCRIS Summary Totals Search', url: SUMMARY }];
   const seen = new Set();
   let nrows = 0;
-  for (const y of YEARS) {
-    const R = bulk('Receipts', y), D = bulk('Disbursements', y);
-    if (!R) { notes.push(`${y}: no receipts file listed on ${LIST}`); continue; }
-    sources.push({ label: `SEEC eCRIS data download — ${y} election-year receipts, candidate and exploratory committees`, url: R.url });
-    if (D) sources.push({ label: `SEEC eCRIS data download — ${y} election-year disbursements, candidate and exploratory committees`, url: D.url });
+  for (const set of SETS) for (const y of YEARS) {
+    const R = bulk('Receipts', y, set.tail), D = bulk('Disbursements', y, set.tail);
+    if (!R) { notes.push(`${y}: no ${set.desc} receipts file listed on ${LIST}`); continue; }
+    sources.push({ label: `SEEC eCRIS data download — ${y} ${set.desc} receipts`, url: R.url });
+    if (D) sources.push({ label: `SEEC eCRIS data download — ${y} ${set.desc} disbursements`, url: D.url });
     const rec = R.rows, dis = D ? D.rows : [];
-    const com = new Map();
+    const com = new Map(); // every committee in the file, whatever its type
+    const recBy = new Map(), disById = new Map();
+    for (const x of rec) (recBy.get(x['Committee ID']) || recBy.set(x['Committee ID'], []).get(x['Committee ID'])).push(x);
+    for (const x of dis) (disById.get(x['Committee ID']) || disById.set(x['Committee ID'], []).get(x['Committee ID'])).push(x);
     for (const x of [...rec, ...dis]) {
-      if (x['Committee Type'] !== 'Candidate Committee') continue;
       const id = x['Committee ID'];
-      if (!com.has(id)) com.set(id, { id, name: x['Committee'], first: x['Candidate First Name'], last: x['Candidate Last Name'], office: x['Office Sought'] || null, district: x['District'] || null });
+      if (!com.has(id)) com.set(id, { id, name: x['Committee'], type: x['Committee Type'], first: x['Candidate First Name'], last: x['Candidate Last Name'], office: x['Office Sought'] || null, district: x['District'] || null });
       const c = com.get(id); if (!c.office && x['Office Sought']) c.office = x['Office Sought']; if (!c.district && x['District']) c.district = x['District'];
     }
     // The bulk file carries each filed version of a report separately, and an amendment carries only the items it adds,
@@ -114,26 +139,29 @@ function main() {
     const byRep = new Map(); for (const x of rec) { const k = repKey(x['Committee ID'], x['Report Name'], iso(x['Period Start']), iso(x['Period End'])); (byRep.get(k) || byRep.set(k, []).get(k)).push(x); }
     const disBy = new Map(); for (const x of dis) { const k = repKey(x['Committee ID'], x['Report Name'], iso(x['Period Start']), iso(x['Period End'])); (disBy.get(k) || disBy.set(k, []).get(k)).push(x); }
     for (const c of com.values()) {
-      if (!STATE_OFFICES.has(c.office) || seen.has(c.id)) continue;
-      seen.add(c.id);
+      const sk = set.cal ? c.id + '|' + y : c.id;
+      if (seen.has(sk)) continue;
+      seen.add(sk);
+      // office: the office sought for a candidate committee; for every other committee the committee type as the agency names it
+      if (c.type !== 'Candidate Committee') c.office = c.type === 'Exploratory Committee' ? (c.office || 'Exploratory Committee') : c.type;
       const id = link(c);
-      const name = [c.first, c.last].filter(Boolean).join(' ').replace(/\s+/g, ' ');
-      const who = id || name;
-      const tag0 = `${y} election, ${c.name}`;
-      const reps = summaryRows(summaryPage(c.id, c.name)).filter(r => r.cid === c.id).sort((a, b) => (a.from || '').localeCompare(b.from || '') || (a.to || '').localeCompare(b.to || ''));
+      const name = [c.first, c.last].filter(Boolean).join(' ').replace(/\s+/g, ' ') || c.name;
+      const who = id || name, recNo = filers.length;
+      const tag0 = `${set.cyc(y)}, ${c.name}`;
+      const reps = summaryRows(summaryPage(c.id, c.name)).filter(r => r.cid === c.id && (!set.cal || (r.to || '').slice(0, 4) === String(y))).sort((a, b) => (a.from || '').localeCompare(b.from || '') || (a.to || '').localeCompare(b.to || ''));
       const keys = reps.map(r => repKey(r.cid, r.event, r.from, r.to));
       for (const r of reps) {
         const rows = byRep.get(repKey(r.cid, r.event, r.from, r.to)) || [];
         const ind = rows.filter(x => ['A', 'B'].includes(x['Section Letter'])).reduce((s, x) => s + cents(x['Amount']), 0);
         const cmt = rows.filter(x => x['Section Letter'] === 'C1').reduce((s, x) => s + cents(x['Amount']), 0);
-        checks.push({ who, what: `${tag0}, ${r.event} ${r.to}: contributions from individuals (A+B rows) = stated line`, ours: usd(ind), official: usd(r.individuals) });
-        checks.push({ who, what: `${tag0}, ${r.event} ${r.to}: contributions from other committees (C1 rows) = stated line`, ours: usd(cmt), official: usd(r.committees) });
-        checks.push({ who, what: `${tag0}, ${r.event} ${r.to}: beginning + receipts − expenses = ending`, ours: usd(r.begin + r.receipts - r.expenses), official: usd(r.end) });
+        checks.push({ who, rec: recNo, what: `${tag0}, ${r.event} ${r.to}: contributions from individuals (A+B rows) = stated line`, ours: usd(ind), official: usd(r.individuals) });
+        checks.push({ who, rec: recNo, what: `${tag0}, ${r.event} ${r.to}: contributions from other committees (C1 rows) = stated line`, ours: usd(cmt), official: usd(r.committees) });
+        checks.push({ who, rec: recNo, what: `${tag0}, ${r.event} ${r.to}: beginning + receipts − expenses = ending`, ours: usd(r.begin + r.receipts - r.expenses), official: usd(r.end) });
       }
-      for (let i = 1; i < reps.length; i++) checks.push({ who, what: `${tag0}, ${reps[i].event} ${reps[i].to}: beginning cash = prior report's ending cash`, ours: usd(reps[i].begin), official: usd(reps[i - 1].end) });
+      for (let i = 1; i < reps.length; i++) checks.push({ who, rec: recNo, what: `${tag0}, ${reps[i].event} ${reps[i].to}: beginning cash = prior report's ending cash`, ours: usd(reps[i].begin), official: usd(reps[i - 1].end) });
       if (!reps.length) notes.push(`${c.name} (${c.id}, ${y}): no reports in the Summary Totals Search; itemized records only`);
       // every receipt row of the committee in this election-year file (all reports), as filed
-      const items = rec.filter(x => x['Committee ID'] === c.id);
+      const items = recBy.get(c.id) || [];
       const cm = new Map(), kinds = { individual: 0, committee: 0, self: 0, other: 0 };
       for (const x of items) {
         const nm = sp(x['Contributor Name']), place = [sp(x['City']), sp(x['State'])].filter(Boolean).join(', ');
@@ -142,18 +170,19 @@ function main() {
         const eo = [sp(x['Employer']), sp(x['Occupation'])].filter(Boolean).join(' / '); if (eo) e[4] = eo;
         cm.set(nm + '|' + place, e);
         const sec = x['Section Letter'], form = x['Form'];
-        const kind = (String(form) === '30' ? { B: 'individual', C1: 'committee', E: 'self' } : { B: 'individual', C1: 'committee', H: 'self' })[sec] || 'other';
+        const cand = c.type === 'Candidate Committee' || c.type === 'Exploratory Committee';
+        const kind = (!cand ? { B: 'individual', C1: 'committee' } : String(form) === '30' ? { B: 'individual', C1: 'committee', E: 'self' } : { B: 'individual', C1: 'committee', H: 'self' })[sec] || 'other';
         kinds[kind] += cents(x['Amount']);
       }
       nrows += items.length;
       const contributors = [...cm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], e[3], e[4]]);
       const pm = new Map();
-      for (const x of dis.filter(x => x['Committee ID'] === c.id)) { const nm = sp(x['Payee']); if (/^n\/a$/i.test(String(x['Amount']).trim())) NA.push(`${c.name} (${y}): payment to ${nm}`); const e = pm.get(nm) || [nm, 0, 0, sp(x['Purpose of Expenditure'])]; e[1] += cents(x['Amount']); e[2]++; pm.set(nm, e); }
+      for (const x of disById.get(c.id) || []) { const nm = sp(x['Payee']); if (/^n\/a$/i.test(String(x['Amount']).trim())) NA.push(`${c.name} (${y}): payment to ${nm}`); const e = pm.get(nm) || [nm, 0, 0, sp(x['Purpose of Expenditure'])]; e[1] += cents(x['Amount']); e[2]++; pm.set(nm, e); }
       const payees = [...pm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], e[3]]);
       const last = reps[reps.length - 1];
       const itemFrom = items.map(x => iso(x['Period Start'])).filter(Boolean).sort()[0] || null, itemTo = items.map(x => iso(x['Period End'])).filter(Boolean).sort().pop() || null;
       filers.push({
-        name, office: c.office, district: c.district ? String(Number(c.district)) || c.district : null, party: null, committee: c.name, committeeId: c.id, id, cycle: `${y} election`,
+        rec: recNo, name, office: c.office, district: c.district ? (Number.isFinite(Number(c.district)) ? String(Number(c.district)) : c.district) : null, party: null, committee: c.name, committeeId: c.id, committeeType: c.type, id, cycle: set.cyc(y),
         from: reps.length ? reps[0].from : itemFrom, to: last ? last.to : itemTo,
         raised: reps.length ? usd(reps.reduce((s, r) => s + r.receipts, 0)) : null, spent: reps.length ? usd(reps.reduce((s, r) => s + r.expenses, 0)) : null, cash: last ? usd(last.end) : null,
         reports: reps.length,
@@ -164,11 +193,12 @@ function main() {
       if (filers.length % 200 === 0) console.log('filers', filers.length);
     }
   }
-  console.log('contributor rows', nrows);
-  for (const s of NA) notes.push(`${s}: amount filed as "N/A" (shown, counted as 0 in sums)`);
+  console.log('contributor rows', nrows, 'tab rows repaired', FIXED, 'unreadable short rows', SHORT.length);
+  for (const s of SHORT) notes.push(`Row in the agency's file could not be split into columns, shown here as filed — ${s}`);
+  for (const s of NA) notes.push(s.startsWith('an amount') ? `${s} (counted as 0 in sums)` : `${s}: amount filed as "N/A" (shown, counted as 0 in sums)`);
   L.write(ST, {
     authority: 'Connecticut State Elections Enforcement Commission (eCRIS)',
-    cycle: 'Every election year 2016–2026 (one filer record per candidate committee for a state office)',
+    cycle: 'Every year 2016–2026: candidate and exploratory committees by election year; party, PAC and every other committee type by calendar year',
     sources, filers, checks, notes,
   });
 }
