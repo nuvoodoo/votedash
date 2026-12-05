@@ -83,10 +83,16 @@ async function reportPage(id, r, fresh, S) {
   for (let i = 0; ; i++) {
     const h = await req('/tncamp/search/pub/report_full.htm?reportId=' + id, null, S);
     if (reportOk(h, r)) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, zlib.gzipSync(h)); return h; }
+    // the Registry answers some reports only with its own error page ("An unexpected error occurred"): reported as such
+    if (i > 3 && /An unexpected error occurred/.test(h)) return null;
     if (i > 3) throw new Error('report page not returned ' + id);
     await openSession(S);
   }
 }
+
+// position of a report in time from its name: year, then its place in that year
+const PERIOD = [[/^1st Quarter/, 1], [/Mid Year Supplemental/, 2], [/^2nd Quarter/, 2], [/^Pre-Primary/, 3], [/^Post-Primary/, 3.5], [/^3rd Quarter/, 4], [/^Pre-General/, 5], [/^Post-General/, 5.5], [/^4th Quarter/, 6], [/Year End Supplemental/, 6]];
+function periodKey(name) { const y = /(\d{4})\s*$/.exec(name), p = PERIOD.find(([re]) => re.test(name)); return y && p ? +y[1] * 10 + p[1] : null; }
 
 // ---- report page parsing
 function value(h, label) {
@@ -179,7 +185,7 @@ function parse(h) {
   console.log('filer records', all.length, 'reports', need.length);
   const parsed = new Map();
   const byId = new Map([...lists.values()].flat().map(x => [x.id, x]));
-  await many(need, async (id, S) => { parsed.set(id, parse(await reportPage(id, byId.get(id), !!process.env.MONEY_FRESH, S))); });
+  await many(need, async (id, S) => { const h = await reportPage(id, byId.get(id), !!process.env.MONEY_FRESH, S); parsed.set(id, h == null ? null : parse(h)); });
 
   const filers = [], allChecks = [], notes = [];
   for (const g of all) {
@@ -196,8 +202,18 @@ function parse(h) {
     const p = hits.length === 1 ? hits[0] : null;
     const tagOf = r => `[report ${r.id}] ${r.name}`;
     const who = p ? p.id : g.name, cycle = [...g.elections].join(' / ');
-    const checks = { push: c => allChecks.push({ ...c, cycle, committee: g.name }) }; // a check belongs to this record only
-    const reps = g.reports.map(r => ({ ...r, v: parsed.get(r.id) })).sort((a, b) => (a.submitted || '') < (b.submitted || '') ? -1 : (a.submitted || '') > (b.submitted || '') ? 1 : +a.id - +b.id);
+    const rec = filers.length; // the index this record gets
+    const checks = { push: c => allChecks.push({ ...c, cycle, committee: g.name, rec }) }; // a check belongs to this record only
+    for (const r of g.reports) if (parsed.get(r.id) === null) notes.push(`${g.name} ${tagOf(r)} (submitted ${r.submitted}): the Registry's report page returns its error page ("An unexpected error occurred"), so this report's figures are not included`);
+    // balance chain in period order, from the period the report's name states (an amendment is filed long after its
+    // period, so submission dates do not order them); where a name states no position in the year ("Supplemental 2017"),
+    // the Registry's own list order is kept
+    const reps = g.reports.filter(r => parsed.get(r.id)).map(r => ({ ...r, v: parsed.get(r.id) }));
+    // special elections (the Registry labels them "2023 (HOUSE 51)") run their own calendar (e.g. a Pre-Primary before the
+    // 2nd Quarter): their reports go in submission order
+    const special = [...g.elections].every(e => /\(/.test(e));
+    if (special) reps.sort((a, b) => (a.submitted || '').localeCompare(b.submitted || '') || +a.id - +b.id);
+    else if (reps.every(r => periodKey(r.name) != null)) { const ix = new Map(reps.map((r, i) => [r, i])); reps.sort((a, b) => periodKey(a.name) - periodKey(b.name) || ix.get(a) - ix.get(b)); }
     for (const [i, r] of reps.entries()) {
       const v = r.v, tag = tagOf(r), S = a => r2(a.reduce((s, x) => s + (x.amount || 0), 0));
       if (v.begin == null || v.end == null || v.receipts == null || v.disb == null) { notes.push(`${g.name} ${tag}: report summary not stated`); continue; }
@@ -216,10 +232,10 @@ function parse(h) {
     };
     const contributors = sum(ok.flatMap(r => [...r.v.items, ...r.v.inkind]), d => [d.place, d.job]);
     const payees = sum(ok.flatMap(r => r.v.paid), d => [d.purpose]);
-    const last_ = ok[ok.length - 1];
+    const last_ = ok[ok.length - 1], subs = ok.map(r => r.submitted).filter(Boolean).sort();
     filers.push({
-      name: p ? p.name : g.name, filed_as: g.name, candidate_id: g.cid, office: g.office, district, party: p ? p.party : (g.party || null), id: p ? p.id : null,
-      committee: g.name, cycle, from: ok.length ? ok[0].submitted : null, to: ok.length ? last_.submitted : null,
+      rec, name: p ? p.name : g.name, filed_as: g.name, candidate_id: g.cid, office: g.office, district, party: p ? p.party : (g.party || null), id: p ? p.id : null,
+      committee: g.name, cycle, from: subs[0] || null, to: subs[subs.length - 1] || null,
       primary: g.primary || null, general: g.general || null,
       raised: ok.length ? r2(ok.reduce((s, r) => s + r.v.receipts, 0)) : null, spent: ok.length ? r2(ok.reduce((s, r) => s + r.v.disb, 0)) : null,
       cash: ok.length && last_.v.end != null ? r2(last_.v.end) : null,

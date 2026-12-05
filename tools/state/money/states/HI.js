@@ -74,8 +74,10 @@ function fetchMany(jobs, conc = 4) {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         const run = (a) => execFile('curl.exe', ['-s', '-f', '-L', '--max-time', '120', '-A', UA, '-o', tmp, url], { windowsHide: true }, err => {
           const h = !err && fs.existsSync(tmp) ? fs.readFileSync(tmp, 'utf8') : '';
+          // the CSC server answers 200 with a zero-byte body for a few report files; that is its published content
+          if (!err && h.length === 0 && a >= 3) { fs.renameSync(tmp, file); live--; done++; return next(); }
           if (err || challenged(h) || h.length < 200) {
-            if (a >= 4) return reject(new Error('failed ' + url));
+            if (a >= 10) return reject(new Error('failed ' + url));
             return setTimeout(() => run(a + 1), 30000 * a);
           }
           fs.renameSync(tmp, file); live--; done++;
@@ -198,7 +200,7 @@ async function main() {
     }
     if (list.indexOf(c) % 200 === 0) console.log('candidates read', list.indexOf(c));
   }
-  const todo = dis.filter(j => !(fs.existsSync(j.file) && fs.statSync(j.file).size));
+  const todo = dis.filter(j => !fs.existsSync(j.file));
   console.log(dis.length, 'disclosure reports since', FIRST_FILED, ';', todo.length, 'to fetch');
   await fetchMany(todo);
 
@@ -233,19 +235,19 @@ async function main() {
       const nm = filedName.includes(',') ? sp(filedName.split(',').slice(1).join(',') + ' ' + filedName.split(',')[0]) : filedName;
       const isLatestEP = ep === eps[eps.length - 1];
       const id = (pe || isLatestEP) ? rosterLink(roster, { office, district, filedName }) : null;
-      const who = id || nm, tag = `${ep} election period, ${c.committee || c.name} (${c.reg})`;
+      const who = id || nm, tag = `${ep} election period, ${c.committee || c.name} (${c.reg})`, rec = filers.length; // the index this record gets
       for (const r of badReps) notes.push(`${tag}: Disclosure Report ${r.url} could not be read (${r.bad}); its figures are not in the totals`);
       for (const r of ok) {
         const at = `${tag}, ${r.rname}`;
-        checks.push({ who, cycle: ep, committee: c.committee, what: `${at}: cash at beginning + receipts − expenditures = cash at close (line 2 + 3 − 5 = 6)`, ours: usd(r.beg + r.recA - r.expA), official: usd(r.endA) });
-        checks.push({ who, cycle: ep, committee: c.committee, what: `${at}: contributions + other receipts + loans = total receipts (lines 12 + 13 + 14 = 15)`, ours: usd(r.contA + r.otherA + r.loanA), official: usd(r.l15A) });
-        checks.push({ who, cycle: ep, committee: c.committee, what: `${at}: expenditures + loans repaid + unpaid paid = subtotal (lines 16 + 17 + 18 = 19)`, ours: usd(r.schBA + r.l17A + r.l18A), official: usd(r.l19A) });
+        checks.push({ who, cycle: ep, committee: c.committee, rec, what: `${at}: cash at beginning + receipts − expenditures = cash at close (line 2 + 3 − 5 = 6)`, ours: usd(r.beg + r.recA - r.expA), official: usd(r.endA) });
+        checks.push({ who, cycle: ep, committee: c.committee, rec, what: `${at}: contributions + other receipts + loans = total receipts (lines 12 + 13 + 14 = 15)`, ours: usd(r.contA + r.otherA + r.loanA), official: usd(r.l15A) });
+        checks.push({ who, cycle: ep, committee: c.committee, rec, what: `${at}: expenditures + loans repaid + unpaid paid = subtotal (lines 16 + 17 + 18 = 19)`, ours: usd(r.schBA + r.l17A + r.l18A), official: usd(r.l19A) });
       }
-      for (let i = 1; i < ok.length; i++) checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}, ${ok[i].rname}: cash at beginning = prior report's cash at close`, ours: usd(ok[i].beg), official: usd(ok[i - 1].endA) });
+      for (let i = 1; i < ok.length; i++) checks.push({ who, cycle: ep, committee: c.committee, rec, what: `${tag}, ${ok[i].rname}: cash at beginning = prior report's cash at close`, ours: usd(ok[i].beg), official: usd(ok[i - 1].endA) });
       const last = ok[ok.length - 1];
       if (last && !badReps.length) {
-        checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}: election-period receipts to date (line 3, column B) = sum of the period's reports`, ours: usd(ok.reduce((s, r) => s + r.recA, 0)), official: usd(last.recB) });
-        checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}: election-period expenditures to date (line 5, column B) = sum of the period's reports`, ours: usd(ok.reduce((s, r) => s + r.expA, 0)), official: usd(last.expB) });
+        checks.push({ who, cycle: ep, committee: c.committee, rec, what: `${tag}: election-period receipts to date (line 3, column B) = sum of the period's reports`, ours: usd(ok.reduce((s, r) => s + r.recA, 0)), official: usd(last.recB) });
+        checks.push({ who, cycle: ep, committee: c.committee, rec, what: `${tag}: election-period expenditures to date (line 5, column B) = sum of the period's reports`, ours: usd(ok.reduce((s, r) => s + r.expA, 0)), official: usd(last.expB) });
       }
       const con = conBy.get(c.reg + '|' + ep) || [], exp = expBy.get(c.reg + '|' + ep) || [];
       // itemized Schedule A / B against the last report the open data covers
@@ -253,8 +255,8 @@ async function main() {
       if (ref && !badReps.length) {
         const sa = con.filter(x => x.date.slice(0, 10) <= ref.to).reduce((s, x) => s + cents(x.amount), 0);
         const sb = exp.filter(x => x.date.slice(0, 10) <= ref.to).reduce((s, x) => s + cents(x.amount), 0);
-        checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}: itemized contributions (Schedule A, open data) through ${ref.rname} = stated election-period Schedule A total (lines 11(a)(ii) + 11(b)(ii), column B)`, ours: usd(sa), official: usd(ref.schAB) });
-        checks.push({ who, cycle: ep, committee: c.committee, what: `${tag}: itemized expenditures (Schedule B, open data) through ${ref.rname} = stated election-period expenditures (line 16, column B)`, ours: usd(sb), official: usd(ref.schBB) });
+        checks.push({ who, cycle: ep, committee: c.committee, rec, what: `${tag}: itemized contributions (Schedule A, open data) through ${ref.rname} = stated election-period Schedule A total (lines 11(a)(ii) + 11(b)(ii), column B)`, ours: usd(sa), official: usd(ref.schAB) });
+        checks.push({ who, cycle: ep, committee: c.committee, rec, what: `${tag}: itemized expenditures (Schedule B, open data) through ${ref.rname} = stated election-period expenditures (line 16, column B)`, ours: usd(sb), official: usd(ref.schBB) });
       }
       const cm = new Map();
       for (const x of con) {
@@ -269,7 +271,7 @@ async function main() {
       const payees = [...pm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], [...e[3]].join('; ')]);
       const dates = [...con, ...exp].map(x => x.date.slice(0, 10)).sort();
       filers.push({
-        name: nm, filedName, office, district, party: (c.org && c.org.party) || null, committee: c.committee, committeeId: c.reg, id,
+        rec, name: nm, filedName, office, district, party: (c.org && c.org.party) || null, committee: c.committee, committeeId: c.reg, id,
         cycle: ep, from: ok.length ? ok[0].from : dates[0] || null, to: last ? last.to : dates[dates.length - 1] || null,
         raised: last && !badReps.length ? usd(last.recB) : null, spent: last && !badReps.length ? usd(last.l19B) : null, cash: last && !badReps.length ? usd(last.endA) : null,
         reports: ok.length, terminated: c.terminated === 'Yes',

@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Mississippi: Secretary of State, Elections Division. Every results file is a PDF printed by the SOS "Statewide
 // Election Management System" (SEMS) or a party spreadsheet; a few years also have a recap CSV.
 //  - SEMS "Official Recapitulation" PDFs: county columns x candidate rows, contest headings in bold, a TOTAL column on
@@ -322,7 +322,7 @@ function scans(file, { dates, label: lab = d => path.basename(d, '.pdf'), sp = (
 }
 // scanned party spreadsheets (county columns x candidate rows), transcribed wide: contest, name, pages, one column per
 // county as printed, TOTALS. Each candidate's county figures are checked against the printed TOTALS.
-function wideScan(file, { y, el, primary = null, runoff = false, doc, label, base = ERR }) {
+function wideScan(file, { y, el, primary = null, runoff = false, sp = false, doc, label, base = ERR }) {
   const rows = csv(text(local(st, 'transcribed/' + file))).filter(r => r.length > 3);
   const hdr = rows.shift(), pages = new Set();
   const out = new Map();
@@ -331,9 +331,9 @@ function wideScan(file, { y, el, primary = null, runoff = false, doc, label, bas
     r[2].split(' ').forEach(p => pages.add(+p));
     hdr.forEach((h, j) => {
       if (j < 3 || h === 'TOTALS' || !/^\d+$/.test(r[j])) return;
-      sum += +r[j]; b.add({ y, el, primary, runoff, ...c, name, party: primary || '', votes: +r[j], src: doc });
+      sum += +r[j]; b.add({ y, el, primary, runoff, ...c, sp, name, party: primary || '', votes: +r[j], src: doc });
     });
-    if (!sum) b.add({ y, el, primary, runoff, ...c, name, party: primary || '', votes: 0, src: doc });
+    if (!sum) b.add({ y, el, primary, runoff, ...c, sp, name, party: primary || '', votes: 0, src: doc });
     const tot = r[hdr.indexOf('TOTALS')];
     if (/^\d+$/.test(tot)) checks.push({ what: `${y} ${el}: ${c.office}${c.d ? ' ' + c.d : ''}: ${name} (county sum vs printed TOTALS, ${label})`, ours: sum, official: +tot });
     out.set(name, { c, sum, total: tot });
@@ -375,6 +375,85 @@ scans('2022-general.csv', {
   // Circuit District 17 Place 4 is printed in two parts (sub-districts 17-1 and 17-2), each with its own total
   const c = b.contests().find(x => x.y === 2018 && x.el === '2018 General Election' && x.office === 'CIRCUIT COURT' && x.d === 'District 17 Place 4');
   if (c) notes.push({ y: 2018, text: `2018 General Election, Circuit Court District 17 Place 4: the certified results print this contest in two parts, "Circuit Court 17-1" (Gerald W. Chatham, Sr. 38,459) and "Circuit Court 17-2" (Gerald W. Chatham, Sr. 22,064); the two parts are added together here.` });
+}
+
+// ---- special elections and runoffs published as one scanned "Election Summary Report" each (2017, 2020) ----
+scans('specials-2017-2020.csv', {
+  dates: {
+    '07/25/2017': { y: 2017, el: '2017 July Special Election' },
+    '11/07/2017': { y: 2017, el: '2017 November Special Election' },
+    '11/28/2017': { y: 2017, el: '2017 November Special Election Runoff', runoff: true },
+    '12/19/2017': { y: 2017, el: '2017 December Special Election' },
+    '06/23/2020': { y: 2020, el: '2020 June Special Election' },
+    '11/24/2020': { y: 2020, el: '2020 General Election Runoff', runoff: true },
+  },
+  label: d => d.split('/').slice(-2).join(' / ').replace(/\.pdf$/, ''),
+  sp: () => true, // each is a special election (or the runoff of one) by the SOS's own election names
+});
+wideScan('2020-republican-primary-runoff.csv', { y: 2020, el: '2020 Republican Primary Runoff', primary: R, runoff: true, doc: 'Certified Official RecapRepRunoff2020.pdf', label: 'Certified Official Recap, Republican Primary Runoff 2020' });
+wideScan('2022-special-hd119.csv', { y: 2022, el: '2022 July Special Election', sp: true, doc: '2022StateSpecial/District119/Harrison House District 119.pdf', label: 'Official Recapitulation, Special Election State House District 119 (July 19, 2022)', base: ER });
+
+// ---- county recapitulations (scanned), one file per county, read from each county's printed TOTAL column ----
+// Columns: doc, pages, contest (as printed; "LOCAL|jurisdiction|office|district" for a county or school office), county,
+// party, name, votes. A contest in several counties is the sum of the counties' figures.
+function countyScans(file, { y, el, sp = false, primary = null, runoff = false, statusOf = () => 'official', label }) {
+  const rows = csv(text(local(st, 'transcribed/' + file))).slice(1).filter(r => r.length >= 7 && r[0]);
+  const docs = new Map();
+  for (const [doc, pages, contest, county, party, name, votes] of rows) {
+    let c; if (contest.startsWith('LOCAL|')) { const [, jur, office, d] = contest.split('|'); c = { o: 'k', office, d, jur }; } else c = clsScan(contest);
+    b.add({ y, el, status: statusOf(county), primary, runoff, ...c, sp: c.sp || sp, name, party, votes: num(votes), src: doc });
+    if (!docs.has(doc)) docs.set(doc, { pages, county });
+  }
+  for (const [doc, d] of docs) {
+    src(y, `Mississippi Secretary of State, ${label(d.county)} (scanned)`, url(ER, doc));
+    notes.push({ y, text: `${el}: ${d.county} County's figures are read from the scanned "${label(d.county)}" (page${/-/.test(d.pages) ? 's' : ''} ${d.pages}), from its printed TOTAL column.` });
+  }
+}
+countyScans('2017-special-county.csv', { y: 2017, el: '2017 November Special Election', sp: true, label: c => `Official Recapitulation, ${c} County, November 7, 2017` });
+{
+  const dem = 'DEMOCRAT', rep = 'REPUBLICAN';
+  const rows = csv(text(local(st, 'transcribed/2025-special-primary.csv'))).slice(1).filter(r => r.length >= 7 && r[0]);
+  // one election per party and contest; the printed primary label is the party
+  for (const [doc, pages, contest, county, party, name, votes] of rows) {
+    const c = clsScan(contest), p = party === dem ? dem : rep;
+    // Coahoma County's recapitulation is headed "UnOfficial Recapitulation": that contest ships as unofficial
+    const unof = rows.some(r => r[2] === contest && r[3] === 'Coahoma');
+    b.add({ y: 2025, el: `2025 August 5 Special ${p === dem ? 'Democratic' : 'Republican'} Primary`, status: unof ? 'unofficial' : 'official', primary: p, ...c, sp: true, name, party: p, votes: num(votes), src: doc });
+  }
+  const seen = new Map();
+  for (const r of rows) { const d = seen.get(r[0]) || seen.set(r[0], { pages: r[1], county: r[3] }).get(r[0]); }
+  for (const [doc, d] of seen) {
+    src(2025, `Mississippi Secretary of State, Official Recapitulation, ${d.county} County, 2025 Special Primary (scanned)`, url(ER, doc));
+    notes.push({ y: 2025, text: `2025 Special Primary (August 5, 2025): ${d.county} County's figures are read from the scanned "${doc.split('/').pop()}" (page${/-/.test(d.pages) ? 's' : ''} ${d.pages}), from its printed TOTAL column.` });
+  }
+  notes.push({ y: 2025, text: `2025 Special Primary: the SOS posts one scanned recapitulation per county and no statewide summary; each contest is the sum of the county files posted. Coahoma County's file is headed "UnOfficial Recapitulation", so State Senate District 11 (Democratic) ships as unofficial.` });
+  // totals the counties print themselves (Electionware Summary Results Reports) against the recapitulation figures
+  const ck = (what, ours, official) => checks.push({ what: `2025 Special Primary: ${what}`, ours, official });
+  ck('State House District 16 (Democratic), Chickasaw County: Brady Davis + Rickey W. Thompson vs printed Contest Totals 68 (Summary Results Report)', 6 + 62, 68);
+  ck('State Senate District 42 (Republican), Greene County: three candidates vs printed Contest Totals 129 (Election Summary Report)', 69 + 3 + 57, 129);
+  ck('State Senate District 42 (Republican), Jones County: Don Hartness, recapitulation 3,637 vs Summary Report 3,635', 3637, 3635);
+  ck('State Senate District 42 (Republican), Jones County: Robin J. Robinson, recapitulation 1,131 vs Summary Report 1,129', 1131, 1129);
+  ck('State Senate District 42 (Republican), Jones County: RJ Robinson, recapitulation 62 vs Summary Report 62', 62, 62);
+  ck('State Senate District 42 (Republican), Jones County: recapitulation candidates + 5 write-ins vs printed Contest Totals 4,837 (Summary Report)', 3637 + 62 + 1131 + 5, 4837);
+  notes.push({ y: 2025, text: `2025 Special Primary, State Senate District 42 (Republican), Jones County: the county's recapitulation (shown) prints Don Hartness 3,637 and Robin J. Robinson 1,131; the county's Election Summary Report prints Don Hartness 3,635, RJ Robinson 62, Robin J. Robinson 1,129, Write-In Totals 5 and Contest Totals 4,837.` });
+}
+
+// ---- 2022 Republican Primary (June 7, 2022): the party's scanned county-by-county certification, read from its TOTAL column ----
+// (pages 2-17 of "2022 Republican Primary Official Results.pdf"; the TOTAL column is on pages 9 (first nine rows) and 17 (last rows))
+{
+  const doc = '2022 Republican Primary Official Results.pdf', el = '2022 Republican Primary';
+  const T = [
+    ['US House Of Rep 01-1st Congressional District', [['Trent Kelly', 27447], ['Mark D. Strauss', 3109]]],
+    ['US House Of Rep 02-2nd Congressional District', [['Michael Carson', 2966], ['Ronald Eller', 4564], ['Brian Flowers', 6087], ['Stanford Johnson', 487]]],
+    ['US House Of Rep 03-3rd Congressional District', [['Michael Cassidy', 23407], ['Thomas B. Griffin', 2785], ['Michael Guest', 23675]]],
+    ['US House Of Rep 04-4th Congressional District', [['Carl Boyanton', 3224], ['Raymond N. Brooks', 2405], ['Mike Ezell', 13020], ['Steven M. Palazzo', 16387], ['Kidron Peterson', 449], ['Clay Wagner', 11698], ['Brice Wiggins', 4859]]],
+  ];
+  for (const [contest, cands] of T) { const c = clsScan(contest); for (const [name, votes] of cands) b.add({ y: 2022, el, primary: R, ...c, name, party: R, votes, src: doc }); }
+  src(2022, 'Mississippi Republican Party, 2022 Republican Primary Official Results (posted by the Secretary of State, scanned)', url(ERR, doc));
+  notes.push({ y: 2022, text: `${el}: read from the scanned "2022 Republican Primary Official Results" (pages 9 and 17, the TOTAL column of the county-by-county recapitulation).` });
+  // county recapitulations posted beside the statewide files (Prentiss County Democratic primary; Wilkinson County Republican runoff)
+  src(2022, 'Mississippi Secretary of State, Official Recapitulation, Prentiss County, 2022 Democratic Primary (scanned)', url(ER, '2022DemocraticPrimary/Prentiss Official.pdf'));
+  src(2022, 'Mississippi Secretary of State, Official Recapitulation, Wilkinson County, 2022 Republican Primary Runoff (scanned)', url(ER, '2022RepublicanPrimaryRunoff/wilkinson.pdf'));
 }
 
 const contests = b.contests();

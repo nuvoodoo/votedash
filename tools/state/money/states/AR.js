@@ -103,9 +103,9 @@ function contributions(t, startRe, totalRe) {
     return { name, where: cs ? `${clean(cs[1].split(',').pop())}, ${cs[2]}` : null, emp, amt: e.money.length ? cents(e.money[0]) : null };
   });
 }
-function expenditures(t) {
-  const body = sections(t, /23\. ITEMIZED CAMPAIGN EXPENDITURES/, /24\. TOTAL ITEMIZED/);
-  const lines = body.split(/\r?\n/).map(clean).filter(l => l && !/^(23\.|Please Type|\(Use|Name and Address|Ark\. Code|Code shall|REVISED)/i.test(l));
+function expenditures(t, startRe = /23\. ITEMIZED CAMPAIGN EXPENDITURES/, endRe = /24\. TOTAL ITEMIZED/) {
+  const body = sections(t, startRe, endRe);
+  const lines = body.split(/\r?\n/).map(clean).filter(l => l && !/^(23\.|7\. ITEMIZED|Please Type|\(Use|Name and Address|Ark\. Code|Code shall|REVISED)/i.test(l));
   const out = []; let buf = [];
   for (const l of lines) {
     const m = /^(.*?)\s*(\d{1,2}\/\d{1,2}\/\d{4})\s+(\(?-?\$-?[\d,]+\.\d\d\)?)$/.exec(l);
@@ -199,20 +199,20 @@ function rosterMatch(roster, office, district, first, last) {
       // the latest period's report(s): a primary and a general track reported side by side are added together
       const cv = lt.reps.map(rp => cover(pdfText(path.join(DIR, `pdf/${rp.filerReportGuid}.pdf`), ['-raw', '-l', '1']) || ''));
       const label = lt.reps.map(rp => rp.reportName).join(' + ');
-      if (cv.some(c => !c['7'] || !c['8'] || !c['9'])) checks.push({ who: key, what: `${label}: cover summary readable`, ours: 0, official: 1 });
+      if (cv.some(c => !c['7'] || !c['8'] || !c['9'])) checks.push({ who: key, rec: 'e' + x.filerEntityID, what: `${label}: cover summary readable`, ours: 0, official: 1 });
       else {
         const c7 = cv.reduce((a, c) => a + c['7'].c, 0), c8 = cv.reduce((a, c) => a + c['8'].c, 0), b9 = cv.reduce((a, c) => a + c['9'].p, 0);
-        checks.push({ who: key, what: `filer list "Total Raised" = cumulative monetary contributions (line 7) on ${label}`, ours: Math.round(x.totalRaised * 100), official: c7 });
-        checks.push({ who: key, what: `filer list "Total Spent" = cumulative expenditures (line 8) on ${label}`, ours: Math.round(x.totalSpent * 100), official: c8 });
-        checks.push({ who: key, what: `filer list "Balance of Funds" = closing balance (line 9) on ${label}`, ours: Math.round(x.balanceofFunds * 100), official: b9 });
-        checks.push({ who: key, what: `monetary contributions in the bulk Contributions exports = cumulative line 7 on ${label}`, ours: s.con, official: c7 });
-        checks.push({ who: key, what: `expenditures in the bulk Expenditures exports = cumulative line 8 on ${label}`, ours: s.exp, official: c8 });
+        checks.push({ who: key, rec: 'e' + x.filerEntityID, what: `filer list "Total Raised" = cumulative monetary contributions (line 7) on ${label}`, ours: Math.round(x.totalRaised * 100), official: c7 });
+        checks.push({ who: key, rec: 'e' + x.filerEntityID, what: `filer list "Total Spent" = cumulative expenditures (line 8) on ${label}`, ours: Math.round(x.totalSpent * 100), official: c8 });
+        checks.push({ who: key, rec: 'e' + x.filerEntityID, what: `filer list "Balance of Funds" = closing balance (line 9) on ${label}`, ours: Math.round(x.balanceofFunds * 100), official: b9 });
+        checks.push({ who: key, rec: 'e' + x.filerEntityID, what: `monetary contributions in the bulk Contributions exports = cumulative line 7 on ${label}`, ours: s.con, official: c7 });
+        checks.push({ who: key, rec: 'e' + x.filerEntityID, what: `expenditures in the bulk Expenditures exports = cumulative line 8 on ${label}`, ours: s.exp, official: c8 });
       }
       if (!cyc) cyc = cv.map(c => c.year).filter(Boolean).pop() || null;
     }
     const contributors = sumUp(s.contrib, true); contributorRows += contributors.length;
     filers.push({
-      name, office: x.office, district: x.officeDistrictName || null, party: x.politicalParty || null, committee: x.committeeName || null, id: r ? r.id : null,
+      rec: 'e' + x.filerEntityID, name, office: x.office, district: x.officeDistrictName || null, party: x.politicalParty || null, committee: x.committeeName || null, id: r ? r.id : null,
       cycle: cyc ? `${cyc} election` : `registration ${x.filingYear}`, from: lt ? mdy(lt.first) : null, to: lt ? mdy(lt.end) : null,
       raised: x.totalRaised, spent: x.totalSpent, cash: x.balanceofFunds,
       top: top10(contributors), contributors, payees: payUp(s.pay),
@@ -234,7 +234,7 @@ function rosterMatch(roster, office, district, first, last) {
     const reps = [...v.values()].sort((a, b) => (mdy(a.reportEndDate) || '').localeCompare(mdy(b.reportEndDate) || '') || (mdy(a.filedDate) || '').localeCompare(mdy(b.filedDate) || ''));
     const x0 = items[0]; const office = OFF_LEG[x0.officeType];
     const nm = clean(x0.filerName); const [ln, fnm] = nm.split(',').map(clean);
-    let district = null, year = null, prev = null, p7 = 0, p8 = 0, lastCv = null;
+    let district = null, year = null, prev = null, prevCo = null, p7 = 0, p8 = 0, lastCv = null;
     const contrib = [], pay = [];
     const who0 = nm;
     const rc = [];
@@ -246,6 +246,19 @@ function rosterMatch(roster, office, district, first, last) {
       const cv = cover(t);
       if (!district) { const d = /District Number:\s*\n\s*(\d+)/.exec(t); if (d) district = String(+d[1]); }
       if (cv.year) year = cv.year;
+      // the Carryover Fund Reporting Form (funds kept after an election): its own summary, lines 3–6, and its itemized
+      // expenditures (line 7, totals on lines 8–10); its balance chain runs over the carryover reports only
+      if (/^\s*CARRYOVER FUND REPORTING FORM/.test(t)) {
+        const a = re => lineAmt(t, re);
+        const b3 = a(/\n\s*3\. Balance of carryover funds at beginning/), i4 = a(/\n\s*4\. Interest/), e5 = a(/\n\s*5\. Total expenditures/), c6 = a(/\n\s*6\. Balance of carryover funds at close/);
+        if ([b3, i4, e5, c6].some(v => v == null)) { rc.push({ what: `${label}: carryover fund summary lines 3–6 readable`, ours: 0, official: 1 }); prevCo = null; continue; }
+        rc.push({ what: `${label}: carryover line 3 + 4 − 5 = line 6`, ours: b3 + i4 - e5, official: c6 });
+        if (prevCo !== null) rc.push({ what: `${label}: carryover balance at beginning (line 3) = previous carryover report's closing balance`, ours: b3, official: prevCo });
+        const l10 = a(/\n\s*10\. TOTAL EXPENDITURES/); if (l10 != null) rc.push({ what: `${label}: carryover line 5 = line 10`, ours: e5, official: l10 });
+        const ex = expenditures(t, /7\. ITEMIZED EXPENDITURES/, /8\. TOTAL ITEMIZED EXPENDITURES/);
+        const l8 = a(/\n\s*8\. TOTAL ITEMIZED EXPENDITURES/); if (l8 != null) rc.push({ what: `${label}: itemized carryover expenditures read from section 7 = line 8`, ours: ex.reduce((s, c) => s + c.amt, 0), official: l8 });
+        pay.push(...ex); prevCo = c6; continue;
+      }
       if (!cv['4'] || !cv['7'] || !cv['8'] || !cv['9']) { rc.push({ what: `${label}: cover summary lines 4–9 readable`, ours: 0, official: 1 }); prev = null; continue; }
       const v5 = cv['5'] ? cv['5'].p : 0, v6 = cv['6'] ? cv['6'].p : 0;
       rc.push({ what: `${label}: line 4 + 5 + 6 + 7 − 8 = line 9`, ours: cv['4'].p + v5 + v6 + cv['7'].p - cv['8'].p, official: cv['9'].p });
@@ -264,10 +277,10 @@ function rosterMatch(roster, office, district, first, last) {
     if (lastCv && lastCv.cv['8'].c !== null) rc.push({ what: `sum of every report's period expenditures (line 8) = cumulative line 8 on the last report, ${lastCv.label}`, ours: p8, official: lastCv.cv['8'].c });
     const r = rosterMatch(roster, office === 'Secretary of State' ? 'Secretary Of State' : office === 'Auditor of State' ? 'Auditor Of State' : office, district, fnm || '', ln || '');
     const key = r ? r.id : who0;
-    for (const c of rc) checks.push({ who: key, ...c });
+    for (const c of rc) checks.push({ who: key, rec: 'l' + rid, ...c });
     const contributors = sumUp(contrib, true); contributorRows += contributors.length;
     filers.push({
-      name: nm, office, district, party: null, committee: null, id: r ? r.id : null,
+      rec: 'l' + rid, name: nm, office, district, party: null, committee: null, id: r ? r.id : null,
       cycle: year ? `${year} election` : `registration ${x0.registrationYear}`, from: reps.length ? mdy(reps[0].reportStartDate) : null, to: reps.length ? mdy(reps[reps.length - 1].reportEndDate) : null,
       raised: lastCv ? p7 / 100 : null, spent: lastCv ? p8 / 100 : null, cash: lastCv ? lastCv.cv['9'].p / 100 : null,
       top: top10(contributors), contributors, payees: payUp(pay),

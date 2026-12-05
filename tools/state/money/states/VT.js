@@ -144,20 +144,20 @@ async function main() {
       if (t.expenditurePurpose) e.purp.add(t.expenditurePurpose);
     }
     if (sum && sum.filerReportGuid) {
-      checks.push({ who, what: `${tag}: monetary contributions and loans summed from itemized transactions = stated cycle-to-date monetary contributions`, ours: money(mon), official: money(cents(sum.monetaryContributionCumulative)) });
-      checks.push({ who, what: `${tag}: in-kind contributions summed from itemized transactions = stated cycle-to-date in-kind contributions`, ours: money(ink), official: money(cents(sum.inKindContributionCumulative)) });
-      checks.push({ who, what: `${tag}: monetary expenditures summed from itemized transactions = stated cycle-to-date monetary expenditures`, ours: money(emon), official: money(cents(sum.monetaryExpenditureCumulative)) });
-      checks.push({ who, what: `${tag}: in-kind expenditures summed from itemized transactions = stated cycle-to-date in-kind expenditures`, ours: money(eink), official: money(cents(sum.inKindExpenditureCumulative)) });
-      checks.push({ who, what: `${tag}: total raised on the candidate list = stated cycle-to-date monetary + in-kind contributions`, ours: money(cents(sum.monetaryContributionCumulative) + cents(sum.inKindContributionCumulative)), official: money(cents(c.totalRaised)) });
-      checks.push({ who, what: `${tag}: total spent on the candidate list = stated cycle-to-date monetary + in-kind expenditures`, ours: money(cents(sum.monetaryExpenditureCumulative) + cents(sum.inKindExpenditureCumulative)), official: money(cents(c.totalSpent)) });
-      checks.push({ who, what: `${tag} latest report${latest ? ' ' + latest.reportName : ''}: beginning balance + monetary contributions - monetary expenditures = stated ending balance`, ours: money(cents(sum.startBalance) + cents(sum.monetaryContribution) - cents(sum.monetaryExpenditure)), official: money(cents(sum.endBalance)) });
+      checks.push({ who, rec: g, what: `${tag}: monetary contributions and loans summed from itemized transactions = stated cycle-to-date monetary contributions`, ours: money(mon), official: money(cents(sum.monetaryContributionCumulative)) });
+      checks.push({ who, rec: g, what: `${tag}: in-kind contributions summed from itemized transactions = stated cycle-to-date in-kind contributions`, ours: money(ink), official: money(cents(sum.inKindContributionCumulative)) });
+      checks.push({ who, rec: g, what: `${tag}: monetary expenditures summed from itemized transactions = stated cycle-to-date monetary expenditures`, ours: money(emon), official: money(cents(sum.monetaryExpenditureCumulative)) });
+      checks.push({ who, rec: g, what: `${tag}: in-kind expenditures summed from itemized transactions = stated cycle-to-date in-kind expenditures`, ours: money(eink), official: money(cents(sum.inKindExpenditureCumulative)) });
+      checks.push({ who, rec: g, what: `${tag}: total raised on the candidate list = stated cycle-to-date monetary + in-kind contributions`, ours: money(cents(sum.monetaryContributionCumulative) + cents(sum.inKindContributionCumulative)), official: money(cents(c.totalRaised)) });
+      checks.push({ who, rec: g, what: `${tag}: total spent on the candidate list = stated cycle-to-date monetary + in-kind expenditures`, ours: money(cents(sum.monetaryExpenditureCumulative) + cents(sum.inKindExpenditureCumulative)), official: money(cents(c.totalSpent)) });
+      checks.push({ who, rec: g, what: `${tag} latest report${latest ? ' ' + latest.reportName : ''}: beginning balance + monetary contributions - monetary expenditures = stated ending balance`, ours: money(cents(sum.startBalance) + cents(sum.monetaryContribution) - cents(sum.monetaryExpenditure)), official: money(cents(sum.endBalance)) });
     }
     const contributors = [...donors.values()].sort((a, b) => b.c - a.c).map(e => [e.name, money(e.c), e.n, e.pl, null]);
     const pay = [...payees.values()].sort((a, b) => b.c - a.c).map(e => [e.name, money(e.c), e.n, [...e.purp].join('; ') || null]);
     nCon += contributors.length; nPay += pay.length;
     const starts = disc.map(r => String(r.startDate || '').slice(0, 10)).filter(Boolean).sort();
     const ends = disc.map(r => String(r.endDate || '').slice(0, 10)).filter(Boolean).sort();
-    filers.push({ name: c.filerName, office: c.office, district: p ? p.district || null : null, party: c.party || null,
+    filers.push({ rec: g, name: c.filerName, office: c.office, district: p ? p.district || null : null, party: c.party || null,
       committee: `${c.filerName} (candidate, ${cyc})`, id: p ? p.id : null, cycle: cyc,
       from: starts[0] || null, to: latest && latest.endDate ? latest.endDate.slice(0, 10) : (ends[ends.length - 1] || null),
       raised: money(cents(c.totalRaised)), spent: money(cents(c.totalSpent)), cash: sum && sum.filerReportGuid ? money(cents(sum.endBalance)) : null,

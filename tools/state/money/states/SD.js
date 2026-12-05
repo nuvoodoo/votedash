@@ -11,6 +11,8 @@
 // pre-primary, post-primary, pre-general and termination reports close in the year they are filed. Supplemental statements
 // (pre-election large-contribution notices) repeat items the next regular report itemizes and are not added. Where a committee
 // filed the same report more than once (an amendment), the latest filing is used.
+// Paper and scanned-image filings ("Uploaded/Paper Filings") are listed on their filer records; a cycle whose only filings
+// are on paper still gets its record.
 // Checks per report: each itemized section = the section's stated TOTAL; beginning + income - expenses = ending balance; and each
 // report's beginning balance = the committee's previous report's ending balance.
 const fs = require('fs');
@@ -89,6 +91,11 @@ const TABLES = [
 ];
 function parse(doc) {
   const lines = fs.readFileSync(path.join(TXT, doc + '.txt'), 'utf8').split(/\r?\n/).map(l => l.replace(/\f/g, ''));
+  // a wide amount wrapped in the PDF cell ("$3,756,372.8" / "6"): the last cent digit printed on a line of its own
+  for (let i = 0; i < lines.length; i++) if (/\$\s*[\d,]*\.\d\s*$/.test(lines[i])) {
+    let j = i + 1; while (j < lines.length && j < i + 3 && !lines[j].trim()) j++;
+    if (/^\s*\d\s*$/.test(lines[j] || '')) { lines[i] = lines[i].replace(/\s*$/, '') + lines[j].trim(); lines[j] = ''; }
+  }
   const fl = lines.map(flat);
   const stated = re => { const i = fl.findIndex(x => re.test(x)); if (i < 0) return null; for (let j = i; j < i + 3; j++) { const m = AMT.exec(lines[j] || ''); if (m) return money(m[1]); } return null; };
   const r = {
@@ -96,6 +103,8 @@ function parse(doc) {
     begin: stated(/^(Beginning Balance\b|Balance of cash and cash equivalents on hand)/),
     income: stated(/^TOTAL of (cash )?Income\b/i), expenses: stated(/^TOTAL of (cash )?Expenses\b/i),
     end: stated(/^(ENDING BALANCE\b|Amount of cash on hand at the end)/),
+    // "N/A - Itemization in Separate Document": the items were filed as a separate (scanned) Supporting Documentation upload
+    separate: /Itemization in\s+(\$[\d,.]+\s+)?Separate\s+(\$[\d,.]+\s+)?Document|\bSee attached\b/i.test(fl.join(' ')),
     tables: [],
   };
   let afterExp = false;
@@ -125,18 +134,34 @@ function parse(doc) {
       else if (items.length && cells.some(Boolean)) items[items.length - 1].cells = items[items.length - 1].cells.map((x, k) => (x + ' ' + (cells[k] || '')).trim()); // a wrapped row
     }
     i = j;
-    r.tables.push({ label, dir, items: items.filter(x => x.amount || x.cells.some(Boolean)), total });
+    // $0.00 placeholder lines ("N/A - Itemization in Separate Document", "NONE", the form's own instruction text) are not items
+    const placeholder = x => !x.amount && /^(N\/A\b|NONE$|List a categorical description|[,\s]*(SD)?$)/i.test(x.cells.filter(Boolean).join(' ').trim());
+    r.tables.push({ label, dir, items: items.filter(x => (x.amount || x.cells.some(Boolean)) && !placeholder(x)), total });
   }
   return r;
 }
 
 const OFFICE = t => t.replace(/^(Legislative Committee - |Statewide Candidate Committee - )/, '') || t;
 const cycleOf = y => (y % 2 ? y : y - 1);
+const cycleLabel = c => `${c}–${String(c + 1).slice(2)}`;
+
+// "Uploaded/Paper Filings" on each committee page (img-docs.json, files in pdf-img/): reports filed on paper or uploaded as
+// scanned images (mostly 2015-2018, plus the itemization attachments some committees file as "Supporting Documentation").
+// Their figures are handwritten or typed on scanned pages and are not read here; each is listed on its filer record.
+const PAPER = (() => { const m = new Map(); for (const d of JSON.parse(fs.readFileSync(L.local(ST, 'img-docs.json'), 'utf8'))) (m.get(d.cid) || m.set(d.cid, []).get(d.cid)).push(d); return m; })();
+function paper(cm) {
+  return (PAPER.get(cm.cid) || []).map(d => {
+    const t = /(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(d.filed);
+    return { doc: d.doc, type: d.kind, title: d.title, filed: `${t[3]}-${t[1].padStart(2, '0')}-${t[2].padStart(2, '0')}`, url: `${SITE}Document.aspx?DocumentID=${d.doc}&type=img` };
+  });
+}
 
 (async () => {
   const roster = JSON.parse(fs.readFileSync(path.join(ROSTER, ST + '.json'), 'utf8'));
-  const all = committees().filter(c => /Candidate Committee|^Legislative Committee/.test(c.type));
   const notes = [], filers = [], checks = [];
+  // the search lists some committees more than once (same cid and rid): each committee is one set of records
+  const all = [], seenCm = new Set();
+  for (const c of committees().filter(c => /Candidate Committee|^Legislative Committee/.test(c.type))) { const k = c.cid + '|' + c.rid; if (seenCm.has(k)) { notes.push(`${c.name} (committee ${c.cid}) is listed more than once in the committee search`); continue; } seenCm.add(k); all.push(c); }
   const per = all.map(cm => ({ cm, fl: filings(cm) }));
   const docs = [];
   for (const { fl } of per) for (const f of fl) if (!/^(Statement of Organization|Supplemental Statement)/i.test(f.type)) docs.push(f.doc);
@@ -146,7 +171,8 @@ const cycleOf = y => (y % 2 ? y : y - 1);
   const rkey = p => { const t = norm(p.name.replace(/,?\s+(Jr|Sr|II|III|IV)\.?$/i, '')).split(' '); return [t[0], t[t.length - 1]]; };
   const STATEWIDE = { Governor: 'Governor', 'Lieutenant Governor': 'Lt. Governor', 'Attorney General': 'Attorney General', 'Secretary of State': 'Secretary of State', 'State Auditor': 'State Auditor', 'State Treasurer': 'State Treasurer', 'Commissioner of School and Public Lands': 'Commissioner of School and Public Lands', 'Public Utilities Commissioner': 'Public Utilities Commissioner' };
   function link(cm) {
-    const a = norm(cm.cand.replace(/,?\s+(Jr|Sr|II|III|IV)\.?$/i, '')).split(' ').filter(Boolean); if (!a.length) return null;
+    // the search lists the candidate with a courtesy title after the name ("Carl Perry Mr.", "Erin Healy Ms.")
+    const a = norm(cm.cand.replace(/\s+(Mr|Mrs|Ms|Miss|Dr)\.?\s*$/i, '').replace(/,?\s+(Jr|Sr|II|III|IV)\.?$/i, '')).split(' ').filter(Boolean); if (!a.length) return null;
     const legis = /^Legislative Committee/.test(cm.type);
     const hits = roster.filter(p => {
       const [f, l] = rkey(p);
@@ -160,7 +186,7 @@ const cycleOf = y => (y % 2 ? y : y - 1);
   for (const { cm, fl } of per) {
     const p = link(cm);
     // issues attach to the records whose id (linked) or name (unlinked) is the check's who
-    const fname = p ? p.name : (cm.cand || cm.name);
+    const fname = p ? p.name : (cm.cand.replace(/\s+(Mr|Mrs|Ms|Miss|Dr)\.?\s*$/i, '').trim() || cm.name);
     const who = p ? p.id : fname;
     // regular reports; an amended report (same report, filed again) replaces the earlier filing
     const byKey = new Map();
@@ -174,23 +200,40 @@ const cycleOf = y => (y % 2 ? y : y - 1);
       if (o) notes.push(`${cm.name}: ${key} filed more than once (${o.filed}, ${f.filed}); the later filing is used`);
       if (!o || o.at < r.at) byKey.set(key, r);
     }
+    // paper/scanned filings: a regular report filed only on paper joins the committee's reports (its figures unread); every
+    // other paper filing (amendments, itemization attachments, supplemental statements, statements of organization) is listed
+    const extra = [];
+    for (const f of paper(cm)) {
+      const yr = +f.filed.slice(0, 4), ye = /Year[- ]?End/i.test(f.type), py = ye ? yr - 1 : yr;
+      const regular = /^(Pre-General|Pre-Primary|Pre-Convention|Year[- ]End|Termination|Post-Primary.*)$/i.test(f.type);
+      const key = /^Year[- ]End$/i.test(f.type) ? `${py} Year-End` : /^Termination/i.test(f.type) ? `Termination ${f.filed}` : `${yr} ${f.type}`;
+      if (regular && !byKey.has(key)) byKey.set(key, { ...f, key, py, to: ye ? `${py}-12-31` : f.filed, at: f.filed + 'T00:00', scanned: true });
+      else extra.push({ ...f, py, report: `${f.title}, filed ${f.filed}` });
+    }
     const reps = [...byKey.values()].sort((a, b) => a.to.localeCompare(b.to) || a.at.localeCompare(b.at));
     let prev = null;
     for (const r of reps) {
+      const cycle = cycleLabel(cycleOf(r.py)), committee = cm.name;
+      if (r.scanned) { Object.assign(r, { begin: null, income: null, expenses: null, end: null, tables: [] }); prev = r; continue; }
       Object.assign(r, parse(r.doc));
       const lab = `${cm.name}, ${r.key}`;
-      if (prev && r.begin != null && prev.end != null) checks.push({ who, what: `${lab}: beginning balance = ${prev.key} ending balance`, ours: r2(prev.end), official: r2(r.begin) });
-      if ([r.begin, r.income, r.expenses, r.end].every(v => v != null)) checks.push({ who, what: `${lab}: beginning + income - expenses = ending balance`, ours: r2(r.begin + r.income - r.expenses), official: r2(r.end) });
-      else checks.push({ who, what: `${lab}: summary of income and expenditures read`, ours: 0, official: 1 });
-      for (const t of r.tables) checks.push({ who, what: `${lab}: itemized ${t.label} = stated TOTAL`, ours: r2(t.items.reduce((a, x) => a + x.amount, 0)), official: t.total == null ? null : r2(t.total) });
+      if (prev && r.begin != null && prev.end != null) checks.push({ who, cycle, committee, rec: cm.cid + '|' + cycleOf(r.py), what: `${lab}: beginning balance = ${prev.key} ending balance`, ours: r2(prev.end), official: r2(r.begin) });
+      if ([r.begin, r.income, r.expenses, r.end].every(v => v != null)) checks.push({ who, cycle, committee, rec: cm.cid + '|' + cycleOf(r.py), what: `${lab}: beginning + income - expenses = ending balance`, ours: r2(r.begin + r.income - r.expenses), official: r2(r.end) });
+      else checks.push({ who, cycle, committee, rec: cm.cid + '|' + cycleOf(r.py), what: `${lab}: summary of income and expenditures read`, ours: 0, official: 1 });
+      // a section with no stated TOTAL line has no figure to check against
+      for (const t of r.tables) if (t.total != null) checks.push({ who, cycle, committee, rec: cm.cid + '|' + cycleOf(r.py), what: `${lab}: itemized ${t.label} = stated TOTAL${r.separate ? ' (the report refers its itemization to a separately filed document)' : ''}`, ours: r2(t.items.reduce((a, x) => a + x.amount, 0)), official: r2(t.total) });
       prev = r;
     }
     // one record per cycle
     const cyc = new Map();
     for (const r of reps) { const c = cycleOf(r.py); if (c < FIRST_CYCLE) continue; (cyc.get(c) || cyc.set(c, []).get(c)).push(r); }
-    const orgs = fl.filter(f => /^Statement of Organization/i.test(f.type)).map(f => f.filed).sort();
+    // a cycle with only listed paper filings (no regular report) still gets its record
+    for (const f of extra) { const c = cycleOf(f.py); if (c >= FIRST_CYCLE && !cyc.has(c) && !/^Statement of Organization/i.test(f.type)) cyc.set(c, []); }
+    const orgs = [...fl, ...paper(cm)].filter(f => /^Statement of Organization/i.test(f.type)).map(f => f.filed).sort();
     for (const [c, rs] of [...cyc].sort((a, b) => a[0] - b[0])) {
-      const start = `${c}-01-01`, org = orgs.find(d => d >= start && d <= rs[0].to);
+      const others = extra.filter(f => cycleOf(f.py) === c);
+      const end0 = rs.length ? rs[0].to : others.map(f => f.filed).sort()[0];
+      const start = `${c}-01-01`, org = orgs.find(d => d >= start && d <= end0);
       const con = new Map(), pay = new Map();
       for (const r of rs) for (const t of r.tables) for (const x of t.items) {
         nItems++;
@@ -209,20 +252,23 @@ const cycleOf = y => (y % 2 ? y : y - 1);
         }
       }
       const contributors = [...con.values()].sort((a, b) => b[1] - a[1]);
-      const last = rs[rs.length - 1];
+      const last = rs[rs.length - 1] || { to: others.map(f => f.filed).sort().pop(), end: null };
       const num = v => v == null ? null : v;
+      const sum = k => !rs.length || rs.some(r => r[k] == null) ? null : r2(rs.reduce((a, r) => a + r[k], 0));
       filers.push({
-        name: fname, office: p ? p.office : OFFICE(cm.type),
+        rec: cm.cid + '|' + c, name: fname, office: p ? p.office : OFFICE(cm.type),
         district: p ? p.district : ((/\bDist(?:rict|\.)?\s*#?\s*(\d+[AB]?)\b/i.exec(cm.name) || [])[1] || null), party: p ? p.party : null, id: p ? p.id : null,
-        committee: cm.name, cycle: `${c}–${String(c + 1).slice(2)}`, from: org && org > start ? org : start, to: last.to,
-        raised: rs.some(r => r.income == null) ? null : r2(rs.reduce((a, r) => a + r.income, 0)),
-        spent: rs.some(r => r.expenses == null) ? null : r2(rs.reduce((a, r) => a + r.expenses, 0)), cash: num(last.end),
-        reports: rs.map(r => r.key),
+        committee: cm.name, cycle: cycleLabel(c), from: org && org > start ? org : start, to: last.to,
+        raised: sum('income'), spent: sum('expenses'), cash: num(last.end),
+        reports: rs.map(r => r.scanned ? `${r.key} (scanned image: ${r.url})` : r.key),
+        scanned: others.length ? others.map(f => `${f.report}: ${f.url}`) : undefined,
         top: contributors.slice(0, 10).map(x => [x[0], x[1]]), contributors, payees: [...pay.values()].sort((a, b) => b[1] - a[1]),
         src: { url: `${SITE}Search/SearchResults.aspx?cid=${cm.cid}&rid=${cm.rid}`, label: `South Dakota Secretary of State campaign finance, ${cm.name}` },
       });
     }
   }
+  const nPaper = all.reduce((a, cm) => a + paper(cm).length, 0);
+  notes.push(`${nPaper} filings of these committees are paper or scanned-image uploads ("Uploaded/Paper Filings"); they are listed on their filer records with their links, and their figures and itemized contributors are not included in the totals and contributor lists. A cycle whose regular reports include one has no raised/spent total.`);
   console.log('committees', all.length, 'records', filers.length, 'linked', new Set(filers.filter(f => f.id).map(f => f.id)).size, 'items', nItems);
   L.write(ST, {
     authority: 'South Dakota Secretary of State, Campaign Finance',

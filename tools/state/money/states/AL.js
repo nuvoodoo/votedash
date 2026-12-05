@@ -203,20 +203,20 @@ function endingBalance(id) {
         if (d) {
           const b = r2(d.beginningBalance), ca = r2(d.cashContributions), o = r2(d.otherReceipts), e = r2(d.expenditures), en = r2(d.endingBalance);
           raised += ca + o; spent += e; cash = en; to = `${y}-12-31`;
-          checks.push({ who: key, what: `${label} cycle, ${y} Annual Financial Summary: beginning + cash contributions + other receipts − expenditures = ending balance`, ours: b + ca + o - e, official: en });
-          const p = Y[y - 1]; if (p) checks.push({ who: key, what: `${label} cycle, ${y} Annual Financial Summary: beginning balance = ${y - 1} ending balance`, ours: b, official: r2(p.endingBalance) });
+          checks.push({ who: key, cycle: label, rec: c.committeeId + '|' + label, what: `${label} cycle, ${y} Annual Financial Summary: beginning + cash contributions + other receipts − expenditures = ending balance`, ours: b + ca + o - e, official: en });
+          const p = Y[y - 1]; if (p) checks.push({ who: key, cycle: label, rec: c.committeeId + '|' + label, what: `${label} cycle, ${y} Annual Financial Summary: beginning balance = ${y - 1} ending balance`, ours: b, official: r2(p.endingBalance) });
           const t = tx[y] || { cash: 0, other: 0, exp: 0 };
-          checks.push({ who: key, what: `${label} cycle, ${y}: cash contributions in the SoS ${y} bulk file = Annual Financial Summary "Total Cash Contributions"`, ours: t.cash, official: ca });
-          checks.push({ who: key, what: `${label} cycle, ${y}: other receipts in the SoS ${y} bulk file = Annual Financial Summary "Total Other Receipts"`, ours: t.other, official: o });
-          checks.push({ who: key, what: `${label} cycle, ${y}: expenditures in the SoS ${y} bulk file = Annual Financial Summary "Total Expenditures"`, ours: t.exp, official: e });
+          checks.push({ who: key, cycle: label, rec: c.committeeId + '|' + label, what: `${label} cycle, ${y}: cash contributions in the SoS ${y} bulk file = Annual Financial Summary "Total Cash Contributions"`, ours: t.cash, official: ca });
+          checks.push({ who: key, cycle: label, rec: c.committeeId + '|' + label, what: `${label} cycle, ${y}: other receipts in the SoS ${y} bulk file = Annual Financial Summary "Total Other Receipts"`, ours: t.other, official: o });
+          checks.push({ who: key, cycle: label, rec: c.committeeId + '|' + label, what: `${label} cycle, ${y}: expenditures in the SoS ${y} bulk file = Annual Financial Summary "Total Expenditures"`, ours: t.exp, official: e });
         } else { // the current year: bulk transactions, cash on hand from the latest filed report
           const t = tx[y] || { cash: 0, other: 0, exp: 0 }; raised += t.cash + t.other; spent += t.exp;
           const lf = latest.get(c.id);
           if (lf) {
             const en = endingBalance(lf.ID); cash = en === undefined ? null : en; to = lf.end;
             const open = lastY ? r2(Y[lastY].endingBalance) : 0;
-            if (en === undefined) checks.push({ who: key, what: `${label} cycle: latest filed report (filing ${lf.ID}) summary readable`, ours: 0, official: 1 });
-            else checks.push({ who: key, what: `${label} cycle: ${lastY ? lastY + ' ending balance' : 'opening balance 0'} + ${y} cash contributions + other receipts − expenditures (SoS ${y} bulk files) = ending balance on the latest filed report (${lf.DESCRIPTION.replace(/^\d{4} /, '')} ${lf.begin}..${lf.end}, filing ${lf.ID})`, ours: open + t.cash + t.other - t.exp, official: en });
+            if (en === undefined) checks.push({ who: key, cycle: label, rec: c.committeeId + '|' + label, what: `${label} cycle: latest filed report (filing ${lf.ID}) summary readable`, ours: 0, official: 1 });
+            else checks.push({ who: key, cycle: label, rec: c.committeeId + '|' + label, what: `${label} cycle: ${lastY ? lastY + ' ending balance' : 'opening balance 0'} + ${y} cash contributions + other receipts − expenditures (SoS ${y} bulk files) = ending balance on the latest filed report (${lf.DESCRIPTION.replace(/^\d{4} /, '')} ${lf.begin}..${lf.end}, filing ${lf.ID})`, ours: open + t.cash + t.other - t.exp, official: en });
           } else to = `${y}-12-31`;
         }
       }
@@ -228,7 +228,7 @@ function endingBalance(id) {
       filers.push({
         name, office: c.office, district: clean(c.jurisdiction || c.district) || null, party: c.party || null,
         committee: `Principal campaign committee of ${name} (FCPA ${c.committeeId}, ${c.committeeStatus.toLowerCase()})`, id: who,
-        cycle: label, from: `${ys[0]}-01-01`, to,
+        cycle: label, rec: c.committeeId + '|' + label, from: `${ys[0]}-01-01`, to,
         raised: raised / 100, spent: spent / 100, cash: cash === null ? null : cash / 100,
         top: contributors.slice(0, 10).map(x => [x[0], x[1]]), contributors, payees, kinds,
         src: { url: `${BASE}/page.request.do?page=page.acfPublicCommitteeDetails&type=${Buffer.from('pcc').toString('base64')}&id=${encodeURIComponent(Buffer.from(String(c.id)).toString('base64'))}`, label: `Alabama FCPA committee ${c.committeeId}` },

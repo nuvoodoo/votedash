@@ -464,4 +464,6 @@ if (fallbacks.length) console.error('  names by line count (no column match):\n 
   console.error(`  2026: ${n} districts on the results site`);
 }
 
+// the Secretary of State's Previous Election Results page (sos.nebraska.gov/previous-elections) lists results for 2016-2026 only as the generals, primaries and the 2022 Special CG1 election; it publishes none for 2017, 2019, 2021, 2023 or 2025
+notes.push({ y: 2022, text: 'The Nebraska Secretary of State publishes statewide results for no odd-year election (2017, 2019, 2021, 2023, 2025) and for no special election other than the 2022 Special Election for Congressional District 1.' });
 write(st, { authority: 'Nebraska Secretary of State / Board of State Canvassers', sources, contests: b.contests(), checks, notes });

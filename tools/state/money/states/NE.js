@@ -55,6 +55,7 @@ const fields = html => {
   return f;
 };
 const postback = (page, target, extra = {}) => req(page.url, { ...fields(page.text), __EVENTTARGET: target, __EVENTARGUMENT: '', ...extra });
+const unviewable = [];
 const cached = async (name, make) => { const f = path.join(DIR, name); if (fs.existsSync(f) && fs.statSync(f).size) return fs.readFileSync(f); const b = await make(); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, b); return b; };
 
 // ---- candidate search: every candidate committee registered under a last name ------------------------------------
@@ -100,6 +101,8 @@ async function statements(org) {
     fs.mkdirSync(path.join(DIR, 'org'), { recursive: true }); fs.writeFileSync(path.join(DIR, `org/${org}.html`), page.text);
     const out = [];
     for (const r of filingRows(page.text).filter(r => /Form B-1\b/.test(r.form) && r.begin >= '2016-01-01')) {
+      // a statement the public site lists without a link (status Checked In, not yet viewable) has no PDF to read: recorded in the notes
+      if (!r.ctl) { unviewable.push(`org ${org} ${r.desc} ${r.begin}..${r.end} (filed ${r.filed}, status ${r.status})`); continue; }
       const hit = await postback(page, `ctl00$Content$dgdFilingHistory$${r.ctl}$lnkFilingHist`);
       const id = /FilingAmendmentSelect\.aspx\?FilingID=(\d+)/.exec(hit.url);
       if (!id) throw new Error(`org ${org} ${r.desc}: no filing id (landed on ${hit.url})`);
@@ -237,6 +240,7 @@ async function main() {
     const v = Object.fromEntries(F.map((f, i) => [f, Math.round(Number(r[18 + i] || 0) * 100)]));
     rec(base.key, +md(r[16]).slice(0, 4), base).st.push({ sys: 'old', desc: `statement received ${r[9]} (filing type ${r[13]}, nature ${r[14]})`, begin: md(r[16]), end: md(r[17]), v });
   }
+  if (unviewable.length) notes.push('statements the NADC public site lists with no viewable report (status Checked In), so no summary figures could be read: ' + unviewable.join('; '));
   if (noOffice) notes.push(`${noOffice} statements (2016-2020) are from candidate committees with no candidate/office record (FORMA1CAND) in the NADC data; they are listed under the committee name with no office`);
   const seenAB = new Set();
   for (const r of rd('formb1ab.txt').slice(1)) {
@@ -310,7 +314,7 @@ async function main() {
   console.log('records', filers.length, 'linked officeholders', linked.size, 'of', roster.length, '; unlinked:', unlinked.join('; '));
   // the lib keys a filer's discrepancies by id (else name); give each record's checks that key
   const byWho = new Map(filers.map(f => [f.who, f]));
-  for (const c of checks) { const f = byWho.get(c.who); c.who = f.id || f.name; }
+  for (const c of checks) { const f = byWho.get(c.who); c.who = f.id || f.name; c.cycle = f.cycle; c.committee = f.committee; }
   for (const f of filers) delete f.who;
   L.write(ST, { authority: 'Nebraska Accountability and Disclosure Commission (NADC)', cycle: 'election years 2016-2026 (calendar years)', sources, filers, checks, notes });
 }

@@ -535,6 +535,52 @@ function partyCheck(e, party, f, label) {
   }
   for (const c of mine) if (!used.has(c) && c.cands.size > 1 && c.o !== 'k') unmatched.push(`${e.el} ${party}: not in party certification: ${labelOf(c)}`);
 }
+// ---- 2026 "Republication Results From The Special Congressional Election" (SoS election-data page, workbook dated 2026-09):
+// a Summary sheet with each congressional district's districtwide totals (Districts 1, 2, 6 and 7) and one sheet per county
+// with that county's portion of each district. The Summary totals ship; each candidate's county portions are checked against them.
+{
+  const rel = 'election-data/2026-09/Republication%20Results%20From%20The%20Special%20Congressional%20Election.xlsx';
+  const url = SOS + rel, src = { url, label: 'Alabama Secretary of State, Republication Results From The Special Congressional Election (2026)' };
+  const el = '2026 Special Congressional Election';
+  (sources[2026] ||= []).push(src);
+  const wb = xlsx(xget(rel));
+  // a sheet -> [{ d, rows: [[candidate, votes]], total }] for each 4-column block of "U.S. Congress — Congressional District n"
+  const blocks = rows => {
+    const out = [];
+    // a sheet can hold several stacked tables, each starting with a row of district titles
+    rows.forEach((hr, hi) => {
+      if (!hr.some(x => /Congressional District \d+/.test(clean(x)))) return;
+      for (let c = 0; c < hr.length; c++) {
+        const m = /Congressional District (\d+)/.exec(clean(hr[c])); if (!m) continue;
+        const g = { d: m[1], rows: [], total: null };
+        for (const r of rows.slice(hi + 3)) { const n = clean(r[c]); if (!n) break; if (/^Total Votes$/i.test(n)) { g.total = r[c + 1]; break; } g.rows.push([n, r[c + 1]]); }
+        out.push(g);
+      }
+    });
+    return out;
+  };
+  const num = v => (typeof v === 'number' || /^\d+$/.test(String(v).trim())) ? +v : null;
+  const sum = new Map(); // district -> candidate -> county sum
+  const bad = [];
+  for (const [sn, rows] of Object.entries(wb)) {
+    if (sn === 'Summary') continue;
+    for (const g of blocks(rows)) for (const [n, v] of g.rows) {
+      const m = sum.get(g.d) || new Map(); sum.set(g.d, m);
+      if (num(v) === null) bad.push(`${sn} County, District ${g.d}, ${n}: "${v}"`);
+      m.set(n, (m.get(n) || 0) + (num(v) || 0));
+    }
+  }
+  for (const g of blocks(wb.Summary)) {
+    let all = 0;
+    for (const [n, v] of g.rows) {
+      b.add({ y: 2026, el, o: 'f', office: 'UNITED STATES REPRESENTATIVE', d: g.d, sp: true, name: n, party: '', votes: +v, src });
+      all += +v;
+      checks.push({ what: `2026 Special Congressional Election, UNITED STATES REPRESENTATIVE ${g.d}: ${n} (county sheets vs Summary)`, ours: (sum.get(g.d) || new Map()).get(n) || 0, official: +v });
+    }
+    checks.push({ what: `2026 Special Congressional Election, UNITED STATES REPRESENTATIVE ${g.d}: total votes (Summary candidates vs printed total)`, ours: all, official: +g.total });
+  }
+  if (bad.length) notes.push({ y: 2026, text: `2026 Special Congressional Election: the workbook's county sheets print a non-numeric vote count where a number belongs (${bad.join('; ')}); the Summary sheet's districtwide totals are shown.` });
+}
 if (process.env.AL_DEBUG) fs.writeFileSync(process.env.AL_DEBUG, unmatched.join('\n'));
 // Where the county precinct files and the State Canvassing Board's certified canvass give different figures for a contest,
 // the certified canvass (the later and more authoritative document) is what ships; the check comparing the precinct-file

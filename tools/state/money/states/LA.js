@@ -28,26 +28,14 @@ const DIR = path.join(L.RAW, ST);
 const FROM = '2016-01-01';
 fs.mkdirSync(DIR, { recursive: true });
 
-const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const ent = s => String(s).replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
 const iso = d => { const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(String(d).trim()); return m ? `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}` : null; };
 const cents = v => { const s = String(v).replace(/[$,\s"]/g, ''); const neg = /^\(.*\)$/.test(s) || s.startsWith('-'); const n = Math.round(Number(s.replace(/[()\-]/g, '')) * 100); if (!Number.isFinite(n)) throw new Error('bad amount ' + v); return neg ? -n : n; };
 const usd = c => c / 100;
 
-// ---------- HTTP (curl, one request at a time, retried; the site is a plain ASP.NET WebForms app)
-const JAR = path.join(DIR, 'cookies.txt');
-function curl(args, enc = 'latin1') {
-  for (let a = 0; ; a++) {
-    try { return execFileSync('curl.exe', ['-s', '-f', '--max-time', '180', '-c', JAR, '-b', JAR, '-A', UA, ...args], { encoding: enc, maxBuffer: 1 << 29, windowsHide: true }); }
-    catch (e) { if (a >= 4) throw e; sleep(5000 * (a + 1)); }
-  }
-}
+// ---------- HTTP: curl with a cookie jar per session (the site is a plain ASP.NET WebForms app); form posts carry the
+// page's hidden fields
 const hidden = h => { const o = {}; for (const m of h.matchAll(/<input type="hidden" name="([^"]+)" id="[^"]*" value="([^"]*)"/g)) o[m[1]] = m[2]; return o; };
-const BODY = path.join(DIR, 'post-body.txt');
-function post(url, page, extra, more = []) {
-  fs.writeFileSync(BODY, Object.entries({ ...hidden(page), ...extra }).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&'));
-  return curl([...more, '--data-binary', '@' + BODY, url]);
-}
 
 // ---------- office classification (office text as filed: "office / parish-city / district")
 // returns { cls: 'state' | 'local' | 'ambiguous', office, chamber, seat } ; seat = the district as filed (or its number)
@@ -82,50 +70,92 @@ function classify(text) {
 
 // ---------- stage 1: every e-filer row of the advanced search (blank criteria = all filers), with filer ids resolved for
 // candidate rows whose office is (or may be) a state office. Cached as RAW/LA/adv-rows.json.
-function crawlRows() {
+// The grid only pages forward ("Next"; its "go to page" box is ignored by the server), so the search is split by the
+// form's Year box (election year) into one search per year, read by a few sessions at once, plus the rows that carry no
+// election date or a date before 1800 (the full search sorted by Election Date, read until the rows dated 1800 or later begin). Every page's rows are cached
+// as RAW/LA/adv/{unit}-{page}.json, so an interrupted crawl resumes; the rows read must add up to the record count the
+// site states for the whole search.
+async function crawlRows() {
   const f = path.join(DIR, 'adv-rows.json');
-  if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8'));
-  if (fs.existsSync(JAR)) fs.unlinkSync(JAR);
-  const s = curl([SITE + 'SearchByNameAdv.aspx']);
-  let r = post(SITE + 'SearchByNameAdv.aspx', s, { __EVENTTARGET: 'ctl00$ContentPlaceHolder1$SearchLinkButton', __EVENTARGUMENT: '', 'ctl00$ContentPlaceHolder1$NameTextBox': '', 'ctl00$ContentPlaceHolder1$OfficeTextBox': '', 'ctl00$ContentPlaceHolder1$YearTextBox': '' }, ['-L']);
-  const pages = +((/CurrentPageLabel">of (\d+)</.exec(r) || [, '0'])[1]);
-  if (!pages) throw new Error('page count not read on the results page');
-  // the agency's list of every e-filer ("Last, First" -> filer id, from the contributions search page). A search row's name
-  // ("First Last") that matches exactly one list entry takes that id; any other row is resolved by posting back its name
-  // link (the site redirects to ViewEFiler.aspx?FilerID=...). main() verifies each id against the filer's own reports.
+  if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8')).map(r => (r.id && (r.id = r.id.trim()), r)); // ids in the agency's filer list carry a trailing space
+  const AD = path.join(DIR, 'adv'); fs.mkdirSync(AD, { recursive: true });
   const lf = L.get(ST, SITE + 'SearchEfilingContributors.aspx', 'filer-list.html');
   const lh = fs.readFileSync(lf, 'latin1');
   const names = [...lh.matchAll(/<li class="rcbItem">([^<]*)<\/li>/g)].map(m => ent(m[1]));
-  const lids = JSON.parse(/"itemData":(\[[^\]]*\])/.exec(lh)[1]).map(x => x.value);
+  const lids = JSON.parse(/"itemData":(\[[^\]]*\])/.exec(lh)[1]).map(x => x.value.trim());
   if (names.length !== lids.length) throw new Error('filer list names/ids differ');
   const byName = new Map();
   names.forEach((n, i) => { const parts = n.split(', '); for (let k = 1; k < parts.length; k++) { const full = (parts.slice(k).join(', ') + ' ' + parts.slice(0, k).join(', ')).replace(/\s+/g, ' ').trim().toLowerCase(); const s = byName.get(full) || new Set(); s.add(lids[i]); byName.set(full, s); } });
-  const rows = []; let page = 0, posted = 0;
-  for (;;) {
-    page++;
-    const re = /id="(ctl00_ContentPlaceHolder1_ResultsGridView_ctl\d+)_FullNameLinkButton"[^>]*>([^<]*)<\/a>\s*<\/td><td[^>]*>\s*<span[^>]*>([^<]*)<\/span>\s*<\/td><td[^>]*>([^<]*)<\/td><td[^>]*>([^<]*)<\/td>/g;
-    const got = [...r.matchAll(re)];
-    if (!got.length) throw new Error('no rows on results page ' + page);
-    for (const m of got) {
-      const row = { name: ent(m[2]), type: ent(m[3]), el: ent(m[4]), office: ent(m[5]), id: null };
-      const hit = byName.get(row.name.toLowerCase());
-      if (row.type === 'Candidate' && classify(row.office).cls !== 'local' && hit && hit.size === 1) { row.id = [...hit][0]; row.idBy = 'list'; }
-      else if (row.type === 'Candidate' && classify(row.office).cls !== 'local') {
-        posted++;
-        const target = m[1].replace(/_/g, '$') + '$FullNameLinkButton';
-        const hdr = path.join(DIR, 'post-hdr.txt');
-        post(SITE + 'SearchResultsAdv.aspx', r, { __EVENTTARGET: target, __EVENTARGUMENT: '' }, ['-D', hdr]);
-        const loc = /Location: \S*FilerID=([A-Z0-9]+)/i.exec(fs.readFileSync(hdr, 'latin1'));
-        if (!loc) throw new Error('no filer id for ' + row.name + ' on page ' + page);
-        row.id = loc[1];
+  const { execFile } = require('child_process');
+  const YEARS = []; for (let y = 1800; y <= 3001; y++) YEARS.push(String(y)); // the box takes an exact year; the agency files undated-election rows as 1/1/3000 or 1/1/3001, and some dates carry typos
+  const units = ['none', ...YEARS];
+  const unitsFile = path.join(AD, 'units.json'); const done_ = fs.existsSync(unitsFile) ? JSON.parse(fs.readFileSync(unitsFile, 'utf8')) : {}; // units read completely: row count
+  const W = 4; let total = done_.total == null ? null : done_.total; const count = {}; let done = 0;
+  const pageFile = (u, p) => path.join(AD, `${u}-${p}.json`);
+  const rowRe = /id="(ctl00_ContentPlaceHolder1_ResultsGridView_ctl\d+)_FullNameLinkButton"[^>]*>([^<]*)<\/a>\s*<\/td><td[^>]*>\s*<span[^>]*>([^<]*)<\/span>\s*<\/td><td[^>]*>([^<]*)<\/td><td[^>]*>([^<]*)<\/td>/g;
+  const stated = r => { const m = /([\d,]+) records? were found/.exec(r); return m ? +m[1].replace(/,/g, '') : /No records|0 records/i.test(r) ? 0 : null; };
+  const worker = async w => {
+    const jar = path.join(AD, `jar${w}.txt`), body = path.join(AD, `body${w}.txt`), hdr = path.join(AD, `hdr${w}.txt`);
+    const c = (args) => new Promise((res, rej) => { const go = a => execFile('curl.exe', ['-s', '-f', '--max-time', '180', '-c', jar, '-b', jar, '-A', UA, ...args], { encoding: 'latin1', maxBuffer: 1 << 29, windowsHide: true }, (e, out) => e ? (a < 4 ? setTimeout(() => go(a + 1), 5000 * (a + 1)) : rej(e)) : res(out)); go(0); });
+    const p = (url, page, extra, more = []) => { fs.writeFileSync(body, Object.entries({ ...hidden(page), ...extra }).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&')); return c([...more, '--data-binary', '@' + body, url]); };
+    for (let ui = w; ui < units.length; ui += W) {
+      const u = units[ui];
+      if (done_[u] != null) { count[u] = done_[u]; continue; }
+      if (fs.existsSync(jar)) fs.unlinkSync(jar);
+      const s = await c([SITE + 'SearchByNameAdv.aspx']);
+      let r = await p(SITE + 'SearchByNameAdv.aspx', s, { __EVENTTARGET: 'ctl00$ContentPlaceHolder1$SearchLinkButton', __EVENTARGUMENT: '', 'ctl00$ContentPlaceHolder1$NameTextBox': '', 'ctl00$ContentPlaceHolder1$OfficeTextBox': '', 'ctl00$ContentPlaceHolder1$YearTextBox': u === 'none' ? '' : u }, ['-L']);
+      const n = stated(r);
+      if (n === null) throw new Error('record count not read for search unit ' + u);
+      if (u === 'none') {
+        total = done_.total = n;
+        for (let t = 0; t < 2; t++) {
+          r = await p(SITE + 'SearchResultsAdv.aspx', r, { __EVENTTARGET: 'ctl00$ContentPlaceHolder1$ResultsGridView', __EVENTARGUMENT: 'Sort$ElectionDate' });
+          if (!ent([...r.matchAll(rowRe)][0][4])) break;
+          if (t === 1) throw new Error('sorting by Election Date did not bring the undated rows first');
+        }
       }
-      rows.push(row);
+      if (!n) { count[u] = done_[u] = 0; fs.writeFileSync(unitsFile, JSON.stringify(done_)); continue; }
+      const pages = +((/CurrentPageLabel">of (\d+)</.exec(r) || [, '1'])[1]);
+      let got = 0;
+      for (let page = 1; page <= pages; page++) {
+        if (page > 1) r = await p(SITE + 'SearchResultsAdv.aspx', r, { __EVENTTARGET: '', __EVENTARGUMENT: '', 'ctl00$ContentPlaceHolder1$ResultsGridView$ctl01$NextLinkButton': 'Next' });
+        const at = (/ctl01\$GotoPageTextBox" type="text" value="(\d+)"/.exec(r) || [, pages === 1 ? '1' : ''])[1];
+        if (+at !== page) throw new Error(`unit ${u}: expected result page ${page}, the site returned page ${at}`);
+        let rows;
+        if (fs.existsSync(pageFile(u, page))) rows = JSON.parse(fs.readFileSync(pageFile(u, page), 'utf8'));
+        else {
+          const ms = [...r.matchAll(rowRe)];
+          if (!ms.length) throw new Error(`no rows on unit ${u} page ${page}`);
+          rows = [];
+          for (const m of ms) {
+            const row = { name: ent(m[2]), type: ent(m[3]), el: ent(m[4]), office: ent(m[5]), id: null };
+            if (u === 'none' && row.el && !(+(iso(row.el) || '9999').slice(0, 4) < 1800)) continue; // 'none': undated rows and dates before 1800 (typos such as 10/4/0200), which sort first
+            if (u !== 'none' && !(iso(row.el) || '').startsWith(u)) throw new Error(`unit ${u} page ${page}: row dated ${row.el}`);
+            const hit = byName.get(row.name.toLowerCase());
+            if (row.type === 'Candidate' && classify(row.office).cls !== 'local' && hit && hit.size === 1) { row.id = [...hit][0]; row.idBy = 'list'; }
+            else if (row.type === 'Candidate' && classify(row.office).cls !== 'local') {
+              const target = m[1].replace(/_/g, '$') + '$FullNameLinkButton';
+              await p(SITE + 'SearchResultsAdv.aspx', r, { __EVENTTARGET: target, __EVENTARGUMENT: '' }, ['-D', hdr]);
+              const loc = /Location: \S*FilerID=([A-Z0-9]+)/i.exec(fs.readFileSync(hdr, 'latin1'));
+              if (!loc) throw new Error('no filer id for ' + row.name + ` on unit ${u} page ${page}`);
+              row.id = loc[1];
+            }
+            rows.push(row);
+          }
+          fs.writeFileSync(pageFile(u, page), JSON.stringify(rows));
+        }
+        got += rows.length;
+        if (u === 'none' && rows.length < 20) break; // the rows dated 1800 or later begin on this page
+      }
+      if (u !== 'none' && got !== n) throw new Error(`unit ${u}: read ${got} rows, the site states ${n}`);
+      count[u] = done_[u] = got; fs.writeFileSync(unitsFile, JSON.stringify(done_));
+      console.log('search unit', u, got, 'rows;', ++done, 'units done');
     }
-    if (page % 25 === 0) console.log('search page', page, 'of', pages, rows.length, 'rows,', posted, 'ids by postback');
-    if (/NextLinkButton[^>]*disabled/.test(r) || !/NextLinkButton/.test(r)) break;
-    r = post(SITE + 'SearchResultsAdv.aspx', r, { __EVENTTARGET: '', __EVENTARGUMENT: '', 'ctl00$ContentPlaceHolder1$ResultsGridView$ctl01$NextLinkButton': 'Next' });
-  }
-  if (page !== pages) throw new Error(`read ${page} result pages, the site states ${pages}`);
+  };
+  await Promise.all(Array.from({ length: W }, (_, w) => worker(w)));
+  const rows = [];
+  for (const u of units) for (let page = 1; fs.existsSync(pageFile(u, page)); page++) rows.push(...JSON.parse(fs.readFileSync(pageFile(u, page), 'utf8')));
+  if (rows.length !== total) throw new Error(`read ${rows.length} search rows, the site states ${total} records for the whole search`);
   fs.writeFileSync(f, JSON.stringify(rows));
   return rows;
 }
@@ -138,8 +168,12 @@ async function fetchMany(jobs, conc = 4) {
   const one = j => new Promise(res => {
     fs.mkdirSync(path.dirname(j.file), { recursive: true });
     const tmp = j.file + '.part';
-    const go = a => execFile('curl.exe', ['-s', '-f', '--max-time', '300', '-A', UA, '-o', tmp, j.url], { windowsHide: true }, err => {
-      if (!err && fs.existsSync(tmp) && fs.statSync(tmp).size > 0 && (!j.check || j.check(tmp))) { fs.renameSync(tmp, j.file); return res(); }
+    const go = a => execFile('curl.exe', ['-s', '-f', '-L', '--max-time', '300', '-A', UA, '-o', tmp, j.url], { windowsHide: true }, err => {
+      if (!err && fs.existsSync(tmp) && fs.statSync(tmp).size > 0 && (!j.check || j.check(tmp))) {
+        // a scanner may hold the new file for a moment (EBUSY): retry the rename
+        const mv = k => { try { fs.renameSync(tmp, j.file); res(); } catch (e) { if (k >= 30) { failed.push(j); return res(); } setTimeout(() => mv(k + 1), 2000); } };
+        return mv(0);
+      }
       if (a < 3) return setTimeout(() => go(a + 1), 4000 * (a + 1));
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp); failed.push(j); res();
     });
@@ -216,12 +250,12 @@ async function streamCsv(file, onRow) {
 }
 
 module.exports = { classify, crawlRows, parseFiler, parseSummary, streamCsv };
-if (require.main === module && process.argv[2] === 'crawl') console.log(crawlRows().length, 'rows');
+if (require.main === module && process.argv[2] === 'crawl') crawlRows().then(r => console.log(r.length, 'rows'), e => { console.error(e); process.exit(1); });
 else if (require.main === module) main().catch(e => { console.error(e); process.exit(1); });
 
 // ---------- build
 async function main() {
-  const rows = crawlRows();
+  const rows = await crawlRows();
   const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8').replace(/^﻿/, ''));
   const notes = [];
 
@@ -245,11 +279,12 @@ async function main() {
       const texts = e.texts.filter((t, i) => e.cls[i].cls === 'state');
       return { cls: 'state', office: pick, chamber: (st.find(c => c.chamber) || {}).chamber || null, seat: seats.length === 1 ? seats[0] : seats.length ? seats.join('; ') : null, filed: texts.sort((a, b) => b.length - a.length)[0], mixed: offices.length > 1 };
     }
-    if (e.cls.some(c => c.cls === 'local')) return { cls: 'local' };
+    if (e.cls.some(c => c.cls === 'local')) return { cls: 'local', filed: e.texts[e.cls.findIndex(c => c.cls === 'local')] };
     return { cls: 'ambiguous', filed: e.texts[0] };
   };
-  const ids = [...fe.keys()].filter(id => [...fe.get(id).values()].some(e => decide(e).cls !== 'local'));
-  console.log(rows.length, 'search rows;', ids.length, 'filers with a state (or undetermined) office');
+  // every filer the search lists, state and local offices alike
+  const ids = [...fe.keys()];
+  console.log(rows.length, 'search rows;', ids.length, 'filers');
 
   // filer pages
   let failed = await fetchMany(ids.map(id => ({ url: filerUrl(id), file: filerFile(id), check: f => /Electronically Filed Reports for/.test(fs.readFileSync(f, 'latin1')) })));
@@ -259,33 +294,41 @@ async function main() {
   // for that election date
   for (const F of filers) {
     const els = new Set(F.reports.map(r => r.el));
-    for (const r of rows) if (r.id === F.id && r.idBy === 'list' && /^\d{4}-/.test(iso(r.el) || '') && !els.has(iso(r.el))) {
+    for (const r of rows) if (r.id === F.id && r.idBy === 'list' && /^\d{4}-/.test(iso(r.el) || '') && iso(r.el) < '3000' && !els.has(iso(r.el))) { // 1/1/3000 and 1/1/3001: the agency's rows without an election
       const m = fe.get(F.id); const e = m && m.get(iso(r.el));
       if (e) { m.delete(iso(r.el)); notes.push(`Not included: search row "${r.name}" (${r.el}, ${r.office}) matched filer ${F.id} by name, but that filer's page has no report for ${r.el}`); }
     }
   }
 
-  // reports in scope: Form 102, not superseded, election 2016 or later (or Annual with a period from 2016 on), state office
+  // reports in scope: Form 102, not superseded, election 2016 or later (or Annual with a period from 2016 on), any office
+  // the filer's search rows for local offices carry no filer id; they are found by the filer's name (rows of another
+  // filer id excluded) so that a report for a local candidacy is told apart from one whose office is not on file
+  const byName = new Map();
+  for (const r of rows) { if (r.type !== 'Candidate') continue; const k = r.name.toLowerCase(); const a = byName.get(k) || []; a.push(r); byName.set(k, a); }
+  const localEls = F => { const m = new Map(); for (const r of byName.get(F.name.toLowerCase()) || []) { if (r.id && r.id !== F.id) continue; const el = iso(r.el); if (!el || el >= '3000' || classify(r.office).cls !== 'local') continue; m.set(el, { el, local: true, filed: ent(r.office) }); } return m; };
+  const unknown = { cls: 'state', office: null, chamber: null, seat: null, filed: null };
   const scope = [];
-  const ambiguous = [];
   for (const F of filers) {
     const els = fe.get(F.id);
-    const dated = [...els.values()].filter(e => /^\d{4}-/.test(e.el)).sort((a, b) => a.el.localeCompare(b.el));
+    const loc = localEls(F);
+    const dated = [...els.values(), ...[...loc.values()].filter(e => !els.has(e.el))].filter(e => /^\d{4}-/.test(e.el)).sort((a, b) => a.el.localeCompare(b.el));
     for (const r of F.reports) {
       if (r.form !== 'F102' || r.sup) continue;
       let cyc, d;
       if (/^\d{4}-\d\d-\d\d$/.test(r.el)) {
         if (r.el < FROM) continue;
-        const e = els.get(r.el); d = e ? decide(e) : null; cyc = 'Election of ' + r.el;
-        if (!e) { ambiguous.push(`${F.name} (${F.id}) report LA-${r.n}: election ${r.el} has no office row in the filer search`); continue; }
+        const e = els.get(r.el); cyc = 'Election of ' + r.el;
+        // no row with this filer's id for this election: the office from a same-name local row, otherwise not on file
+        d = e ? decide(e) : loc.has(r.el) ? { cls: 'local', filed: loc.get(r.el).filed } : unknown;
       } else {
         if (!r.from || r.from < FROM) continue;
         // a report the agency files under "Annual": the office of the filer's latest election on or before the period end
         const prior = dated.filter(e => e.el <= r.to); const e = prior[prior.length - 1];
-        if (!e) { ambiguous.push(`${F.name} (${F.id}) annual report LA-${r.n}: no earlier election in the filer search`); continue; }
-        d = decide(e); cyc = 'Annual ' + r.to.slice(0, 4); r.officeFrom = e.el;
+        cyc = 'Annual ' + r.to.slice(0, 4);
+        d = !e ? unknown : e.local ? { cls: 'local', filed: e.filed } : decide(e); if (e) r.officeFrom = e.el;
       }
-      if (d.cls === 'local') continue;
+      // a local candidacy ships with its office as filed
+      if (d.cls === 'local') d = { cls: 'state', office: d.filed || null, chamber: null, seat: null, filed: d.filed, local: true };
       // a judicial office whose filed text does not say which court ships with the office as filed
       if (d.cls === 'ambiguous') d = { cls: 'state', office: d.filed || null, chamber: null, seat: null, filed: d.filed };
       scope.push({ F, r, cyc, d });
@@ -378,7 +421,6 @@ async function main() {
       checks.push({ who: link.get(fid) || list[0].F.name, cycle: c.cyc, what: `${c.cyc} LA-${c.n} beginning funds (line 14) = LA-${p.n} funds at close (line 18)`, ours: usd(p.S.l18), official: usd(c.S.l14) });
     }
   }
-  for (const a of ambiguous) notes.push('Not included (no state-office candidacy on file for that election): ' + a);
   for (const n of notes.slice(0, 20)) console.log('note:', n);
   console.log(notes.length, 'notes');
   L.write(ST, {
@@ -401,18 +443,23 @@ function linker(roster, groups) {
   const SUF = new Set(['jr', 'sr', 'ii', 'iii', 'iv', 'dr', 'md']);
   const parts = n => norm(n).replace(/["()]/g, ' ').split(' ').filter(w => w && !SUF.has(w));
   const STATEWIDE = { Governor: 'Governor', 'Lieutenant Governor': 'Lieutenant Governor', 'Attorney General': 'Attorney General', 'Secretary of State': 'Secretary of State', 'State Treasurer': 'State Treasurer', 'Commissioner of Agriculture and Forestry': 'Commissioner of Agriculture and Forestry', 'Commissioner of Insurance': 'Commissioner of Insurance' };
+  // the roster's short first names and the full names filed with the agency
+  const NICK = { chuck: 'charles', debbie: 'deborah', ed: 'edward', jeff: 'jeffrey', joe: 'joseph', mike: 'michael', nicky: 'nicholas', robby: 'robert', tony: 'anthony', liz: 'elizabeth', vinney: 'vincent' };
   const cand = new Map(); // roster id -> Set(filer ids)
   for (const g of groups.values()) {
     const { F, d } = g;
     for (const p of roster) {
-      const officeOk = p.office === 'upper' ? d.chamber === 'upper' && d.seat === String(p.district)
-        : p.office === 'lower' ? d.chamber === 'lower' && d.seat === String(p.district)
+      const seats = String(d.seat || '').split('; '); // a filer whose search rows give more than one seat for the election
+      const officeOk = p.office === 'upper' ? d.chamber === 'upper' && seats.includes(String(p.district))
+        : p.office === 'lower' ? d.chamber === 'lower' && seats.includes(String(p.district))
         : STATEWIDE[p.office] === d.office;
       if (!officeOk) continue;
       const a = parts(p.name), b = parts(F.name);
-      if (!b.includes(a[a.length - 1])) continue;
+      // surname: the roster's last word, or either half of a hyphenated surname (Jackson-Andrews)
+      const sur = String(p.name).trim().split(/\s+/).pop(); const surs = [a[a.length - 1], ...(/-/.test(sur) ? parts(sur.replace(/-/g, ' ')) : [])];
+      if (!surs.some(s => b.includes(s))) continue;
       const first = a[0]; const raw = norm(F.name);
-      if (!(b[0] === first || b[0].startsWith(first) || first.startsWith(b[0]) || raw.includes('"' + first) || raw.includes('(' + first) || b.includes(first))) continue;
+      if (!(b.includes(NICK[first]) || b[0] === first || b[0].startsWith(first) || first.startsWith(b[0]) || raw.includes('"' + first) || raw.includes('(' + first) || b.includes(first))) continue;
       let s = cand.get(p.id); if (!s) cand.set(p.id, s = new Set()); s.add(F.id);
     }
   }

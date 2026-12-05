@@ -164,16 +164,16 @@ const add = (m, k, amt, extra) => { const e = m.get(k) || { amt: 0, n: 0, ...ext
   for (const F of filers.values()) {
     const c = F.c, y = F.y;
     const p = link.get(ident(c.CandidateName) + '|' + c.OfficeName + '|' + (Object.values(OFFICE).includes(c.OfficeName) ? c.District : ''));
-    const id = p ? p.id : null, who = id || c.CandidateName;
+    const id = p ? p.id : null, who = id || c.CandidateName, rec = out.length; // the index this record gets
     const s = json(get(ST, `${BASE}/api/Organization/GetCandidateSummaryInformation?memberId=${c.IDNumber}&year=${y}`, `summary/${y}_${c.IDNumber}.json`))[0] || {};
     const reps = F.reps.slice().sort((a, b) => a.StartofPeriod.localeCompare(b.StartofPeriod));
     const label = `${y} election (${c.OfficeName}${c.District ? ' ' + c.District : ''})`;
-    if (c.TotalContributions != null) checks.push({ who, what: `${label}: Σ itemized contribution rows in the CON bulk files = CFIS TotalContributions`, ours: dollars(F.con), official: dollars(cents(c.TotalContributions)) });
-    if (c.TotalExpenditures != null) checks.push({ who, what: `${label}: Σ itemized expenditure rows in the EXP bulk files = CFIS TotalExpenditures`, ours: dollars(F.exp), official: dollars(cents(c.TotalExpenditures)) });
-    if (F.orgs.size > 1) checks.push({ who, what: `${label}: itemized rows matched by candidate name and report come from one committee (OrgIDs ${[...F.orgs].join(', ')})`, ours: F.orgs.size, official: 1 });
+    if (c.TotalContributions != null) checks.push({ who, rec, what: `${label}: Σ itemized contribution rows in the CON bulk files = CFIS TotalContributions`, ours: dollars(F.con), official: dollars(cents(c.TotalContributions)) });
+    if (c.TotalExpenditures != null) checks.push({ who, rec, what: `${label}: Σ itemized expenditure rows in the EXP bulk files = CFIS TotalExpenditures`, ours: dollars(F.exp), official: dollars(cents(c.TotalExpenditures)) });
+    if (F.orgs.size > 1) checks.push({ who, rec, what: `${label}: itemized rows matched by candidate name and report come from one committee (OrgIDs ${[...F.orgs].join(', ')})`, ours: F.orgs.size, official: 1 });
     const contributors = [...F.contributors.values()].sort((a, b) => b.amt - a.amt).map(e => [e.nm, dollars(e.amt), e.n, e.place, e.job]);
     out.push({
-      name: c.CandidateName, office: c.OfficeName, district: c.District || null, party: c.Party || null, committee: null, id,
+      rec, name: c.CandidateName, office: c.OfficeName, district: c.District || null, party: c.Party || null, committee: null, id,
       cycle: `${y} election`, from: reps.length ? reps[0].StartofPeriod.slice(0, 10) : null, to: reps.length ? reps[reps.length - 1].EndOfPeriod.slice(0, 10) : null,
       raised: c.TotalContributions == null ? null : dollars(cents(c.TotalContributions)),
       spent: c.TotalExpenditures == null ? null : dollars(cents(c.TotalExpenditures)),

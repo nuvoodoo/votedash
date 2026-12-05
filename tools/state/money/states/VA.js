@@ -229,23 +229,23 @@ function main() {
     const f = { name: latest.cand, office: withSeat.office[0], district: withSeat.office[1], party, committee: `${latest.committee} (${g.code})`, id, cycle: label(g.cycle),
       from: list[0].start, to: latest.end, raised: 0, spent: 0, cash: null, top: [], contributors: [], payees: [],
       src: { url: latest.account ? SEARCH + 'Committee/Index/' + latest.account : SEARCH, label: `Virginia Department of Elections campaign finance reports, committee ${g.code}` } };
-    const who = id || f.name, tag = `${g.code} cycle ${f.cycle}`;
+    const who = id || f.name, tag = `${g.code} cycle ${f.cycle}`; f.rec = tag;
     let raised = 0, spent = 0, cash = null;
     for (const r of list) {
       const gg = G.get(r.id), h = H.get(r.id);
       if (!h) {
         missing++;
-        checks.push({ who, what: `${tag}: report ${r.id} (${r.start}–${r.end}) has a Schedule H summary in the bulk data`, ours: 'no', official: 'yes' });
+        checks.push({ who, rec: tag, what: `${tag}: report ${r.id} (${r.start}–${r.end}) has a Schedule H summary in the bulk data`, ours: 'no', official: 'yes' });
       } else {
         raised += h.rec; spent += h.pay; cash = h.end;
-        checks.push({ who, what: `${tag}: report ${r.id} (${r.start}–${r.end}) beginning + receipts − payments = ending balance`, ours: money(h.beg + h.recAll - h.pay), official: money(h.end) });
+        checks.push({ who, rec: tag, what: `${tag}: report ${r.id} (${r.start}–${r.end}) beginning + receipts − payments = ending balance`, ours: money(h.beg + h.recAll - h.pay), official: money(h.end) });
       }
       if (gg) {
-        checks.push({ who, what: `${tag}: report ${r.id} (${r.start}–${r.end}) Schedule A rows = Schedule G Schedule A total`, ours: money(sumA.get(r.id) || 0), official: money(gg.a) });
-        checks.push({ who, what: `${tag}: report ${r.id} Schedule B rows = Schedule G Schedule B total`, ours: money(sumB.get(r.id) || 0), official: money(gg.b) });
-        checks.push({ who, what: `${tag}: report ${r.id} Schedule D rows = Schedule G Schedule D total`, ours: money(sumD.get(r.id) || 0), official: money(gg.d) });
+        checks.push({ who, rec: tag, what: `${tag}: report ${r.id} (${r.start}–${r.end}) Schedule A rows = Schedule G Schedule A total`, ours: money(sumA.get(r.id) || 0), official: money(gg.a) });
+        checks.push({ who, rec: tag, what: `${tag}: report ${r.id} Schedule B rows = Schedule G Schedule B total`, ours: money(sumB.get(r.id) || 0), official: money(gg.b) });
+        checks.push({ who, rec: tag, what: `${tag}: report ${r.id} Schedule D rows = Schedule G Schedule D total`, ours: money(sumD.get(r.id) || 0), official: money(gg.d) });
       } else if (!r.noact) {
-        checks.push({ who, what: `${tag}: report ${r.id} (${r.start}–${r.end}) has a Schedule G statement in the bulk data`, ours: 'no', official: 'yes' });
+        checks.push({ who, rec: tag, what: `${tag}: report ${r.id} (${r.start}–${r.end}) has a Schedule G statement in the bulk data`, ours: 'no', official: 'yes' });
       }
     }
     g.who = who; g.tag = tag;
@@ -264,8 +264,8 @@ function main() {
     list.sort((a, b) => a.start.localeCompare(b.start) || a.end.localeCompare(b.end));
     for (let i = 1; i < list.length; i++) {
       const pv = list[i - 1], r = list[i], g = groups.get(r.gk), h = H.get(r.id), ph = H.get(pv.id);
-      checks.push({ who: g.who, what: `${g.tag}: report ${r.id} starts the day after report ${pv.id} ends`, ours: new Date(Date.parse(pv.end) + 864e5).toISOString().slice(0, 10), official: r.start });
-      if (ph && h) checks.push({ who: g.who, what: `${g.tag}: report ${r.id} beginning balance = report ${pv.id} ending balance`, ours: money(ph.end), official: money(h.beg) });
+      checks.push({ who: g.who, rec: g.tag, what: `${g.tag}: report ${r.id} starts the day after report ${pv.id} ends`, ours: new Date(Date.parse(pv.end) + 864e5).toISOString().slice(0, 10), official: r.start });
+      if (ph && h) checks.push({ who: g.who, rec: g.tag, what: `${g.tag}: report ${r.id} beginning balance = report ${pv.id} ending balance`, ours: money(ph.end), official: money(h.beg) });
     }
   }
   if (left.length) console.log('not linked:', left.join('; '));

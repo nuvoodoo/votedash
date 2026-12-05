@@ -26,7 +26,9 @@ const local = (st, name) => { const f = path.join(RAW, st, name); if (!fs.exists
 // summed per contributor: [name, amount, count, city/state as filed, employer/occupation as filed].
 function write(st, { authority, cycle, sources, filers, checks, notes = [] }) {
   const bad = checks.filter(c => c.ours !== c.official);
-  for (const f of filers) { const k = f.id || f.name; const mine = bad.filter(c => c.who === k && (c.cycle == null || c.cycle === f.cycle) && (c.committee == null || c.committee === f.committee)); if (mine.length) f.issues = mine.map(c => ({ what: c.what, ours: c.ours, official: c.official })); }
+  // a check carrying rec belongs to the one filer record with that rec; otherwise it is matched by id (else name), cycle and committee
+  for (const f of filers) { const k = f.id || f.name; const mine = bad.filter(c => c.rec != null ? c.rec === f.rec : c.who === k && (c.cycle == null || c.cycle === f.cycle) && (c.committee == null || c.committee === f.committee)); if (mine.length) f.issues = mine.map(c => ({ what: c.what, ours: c.ours, official: c.official })); }
+  for (const f of filers) delete f.rec;
   const out = { state: st, authority, cycle, built: new Date().toISOString().slice(0, 10), sources, checks: { n: checks.length, failed: bad }, notes, filers, dropped: [] };
   fs.mkdirSync(DATA, { recursive: true });
   // gzipped: a big state's full contributor lists run past 100 MB as plain JSON

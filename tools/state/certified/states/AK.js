@@ -27,6 +27,7 @@ const fmt = n => n == null ? 'none' : Number(n).toLocaleString('en-US');
 
 // ---------- contest titles ----------
 // title as printed -> { o, office, d, ballot, sp, ticket } or null (statistics rows). Unknown titles stop the import.
+let RECALL = false; // set while reading a recall election's report
 function classify(title) {
   let r = clean(title).replace(/^"+|"+$/g, '').replace(/\s*\(Vote for\s+\d+\)$/i, '');
   let ballot = null, sp = false, m;
@@ -44,6 +45,11 @@ function classify(title) {
   if ((m = U.match(/^SENATE DISTRICT ([A-T])$/))) return out('u', 'STATE SENATE', m[1]);
   if ((m = U.match(/^HOUSE DISTRICT (\d+)$/))) return out('l', 'STATE HOUSE', m[1]);
   if (/^(BALLOT MEASURE|BM ?#)/.test(U)) return out('b', 'BALLOT MEASURE', r);
+  // REAA (regional school board) seats, advisory questions and board-size questions; in a recall election the seat is the question
+  if ((m = r.match(/^REAA (\d+(?:-\d+)?)(?:,\s*SEAT\s+([A-Z])|\s+(Advisory Question|Board Expansion))$/i))) {
+    const jur = 'REAA ' + m[1];
+    return m[2] ? (RECALL ? out('b', 'RECALL', 'Seat ' + m[2].toUpperCase(), { jur }) : out('k', 'SCHOOL BOARD', 'Seat ' + m[2].toUpperCase(), { jur })) : out('b', 'BALLOT MEASURE', m[3], { jur });
+  }
   // judicial retention: "Supreme Crt-Justice Bolger", "Sup Court JD1 George", "Superior Court JD3 - Morse", "Dis Court JD3 Chung"
   if ((m = r.match(/^(Supreme (?:Crt|Court)|Court of Appeals|Sup(?:erior)? Court|Dis(?:trict)? Court)\s*(JD\d)?\s*-?\s*(?:Justice |Judge )?(.+)$/i))) {
     const court = /^Supreme/i.test(m[1]) ? 'SUPREME COURT' : /Appeals/i.test(m[1]) ? 'COURT OF APPEALS' : /^Sup/i.test(m[1]) ? 'SUPERIOR COURT' : 'DISTRICT COURT';
@@ -51,8 +57,8 @@ function classify(title) {
   }
   throw new Error(`unknown contest title "${title}"`);
 }
-const ck = c => [c.o, c.office, String(c.d || '').toUpperCase().replace(/[^A-Z0-9]/g, ''), c.ballot || '', c.sp ? 'SP' : ''].join('|');
-const lab = c => `${c.office}${c.d ? ' ' + c.d : ''}${c.ballot ? ' (' + c.ballot + ' ballot)' : ''}${c.sp ? ' (special)' : ''}`;
+const ck = c => [c.o, c.office, String(c.d || '').toUpperCase().replace(/[^A-Z0-9]/g, ''), c.ballot || '', c.sp ? 'SP' : '', c.jur || ''].join('|');
+const lab = c => `${c.jur ? c.jur + ' ' : ''}${c.office}${c.d ? ' ' + c.d : ''}${c.ballot ? ' (' + c.ballot + ' ballot)' : ''}${c.sp ? ' (special)' : ''}`;
 const isWrite = n => /^write-?in/i.test(clean(n));
 const isStat = n => /^(Number of Precincts|Registered Voters|Times Counted|Times Cast|Total Votes|Cards Cast|Overvotes|Undervotes)/i.test(clean(n));
 const PARTY = { NA: 'NO PARTY', NON: 'NO PARTY', N: 'NO PARTY', UN: 'NO PARTY', UND: 'NO PARTY', U: 'NO PARTY', GRE: 'GREEN', GRN: 'GREEN' };
@@ -90,18 +96,18 @@ function compare(E, ours, off, label, { writeins = true, total = false } = {}) {
 }
 
 // Election Summary Report (Dominion) PDF, -raw text: blocks "Candidate Party Total" ... "Total Votes N" then the contest title
-function summaryPdf(f) {
+function summaryPdf(f, noParty = false) {
   const L = pdfRaw(f).split(/\r?\n/).map(clean), out = {};
   for (let i = 0; i < L.length; i++) {
-    if (L[i] !== 'Candidate Party Total') continue;
+    if (L[i] !== 'Candidate Party Total' && L[i] !== 'Candidate Total') continue;
     const rows = []; let j = i + 1, total = null, held = '';
     for (; j < L.length; j++) {
       const t = L[j].match(/^Total Votes ([\d,]+)$/); if (t) { total = num(t[1]); break; }
       const line = clean(held + ' ' + L[j]);
-      const m = line.match(/^(.*?) ([\d,]+) [\d.]+%$/);
+      const m = line.match(/^(.*?) ([\d,]+) [\d.]+%$/) || (noParty ? line.match(/^(.+, .+?) ([\d,]+)$/) : null); // a REAA runoff report prints no percent column
       if (!m) { if (held.length > 120) throw new Error(`${f}: unparsed line "${line}"`); held = line; continue; } // long name wrapped onto the next line
       held = '';
-      const pm = m[1].match(/^(.*) ([A-Z]{2,4}(?:\/[A-Z]{2,4})?)$/); // party, or a ticket's two parties "DEM/NON"
+      const pm = noParty ? null : m[1].match(/^(.*) ([A-Z]{2,4}(?:\/[A-Z]{2,4})?)$/); // party, or a ticket's two parties "DEM/NON"
       rows.push({ name: pm && !isWrite(m[1]) && !/^(YES|NO)$/i.test(m[1]) ? pm[1] : m[1], party: pm ? pm[2] : '', v: num(m[2]) });
     }
     // contest title: the line after the next "Precincts Reported:" line, or the line before it when a page break follows
@@ -503,6 +509,127 @@ function addLtGov(contests) {
     out.push({ ...c, office: 'LIEUTENANT GOVERNOR', c: c.c.map(x => [mate(x[0]), x[1], x[2]]), rcv: c.rcv ? c.rcv.map(x => [mate(x[0]), x[1]]) : undefined, rounds: c.rounds ? c.rounds.map(r => ({ ...r, c: r.c.map(x => [mate(x[0]), x[1]]) })) : undefined });
   }
   return contests.concat(out);
+}
+
+// ---------- REAA (Regional Educational Attendance Area) school board elections, runoffs, recounts and recalls ----------
+// The Division runs these for the rural school districts that have no city or borough government. Files: GEMS HTML reports
+// (2016-2019), Election Summary Report XML + PDF (2020-2022), Election Summary Report PDF (2023-2026). Each contest is a
+// board seat (jur = the REAA / district number as printed, d = the seat), an advisory or board-size question, or a recall.
+// Checks: every contest's candidates + write-in against the report's own Total Votes; for 2020-2022 the XML against the
+// PDF of the same report, candidate by candidate. A recount replaces the canvass figures (both are quoted in a note); a
+// tie settled by draw is quoted from the Division's recount document.
+const RB = 'https://www.elections.alaska.gov/results/';
+const RLIST = 'https://www.elections.alaska.gov/election-results/';
+const rf = n => get(st, RLIST, 'reaa/' + n);
+function htmReaa(f) {
+  const t = clean(text(f).replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ')), out = {};
+  const ix = [...t.matchAll(/(REAA \d+(?:-\d+)?(?:, Seat [A-Z]| Advisory Question| Board Expansion)) Total Number of Precincts/g)];
+  ix.forEach((m, i) => {
+    const seg = t.slice(m.index + m[0].length, i + 1 < ix.length ? ix[i + 1].index : undefined), tv = seg.match(/Total Votes ([\d,]+)/);
+    if (!tv) throw new Error(`${f}: no Total Votes for ${m[1]}`);
+    const c = classify(m[1]), e = { c, cand: new Map(), w: 0, total: num(tv[1]), rows: [] };
+    for (const x of seg.slice(seg.indexOf(tv[0]) + tv[0].length).matchAll(/(.+?) ([\d,]+) [\d.]+%/g)) {
+      const n = clean(x[1]); e.rows.push({ name: n.replace(/^Write-in Votes$/i, 'Write-in'), party: '', v: num(x[2]) });
+    }
+    for (const r of e.rows) if (isWrite(r.name)) e.w += r.v; else e.cand.set(nk(r.name), r.v);
+    if (out[ck(c)]) throw new Error(`${f}: ${m[1]} twice`);
+    out[ck(c)] = e;
+  });
+  return out;
+}
+const pdfReaa = (f, recall = false) => { RECALL = recall; try { return summaryPdf(f, true); } finally { RECALL = false; } };
+function compareReaa(E, ours, off, label) {
+  const P = `${E.y} ${E.el}`;
+  for (const [k, e] of Object.entries(ours)) {
+    const o = off[k], L = lab(e.c);
+    if (!o) { checks.push({ what: `${P} ${L} present in ${label}`, ours: 1, official: 0 }); continue; }
+    for (const r of e.rows) if (!isWrite(r.name)) checks.push({ what: `${P} ${L} ${r.name} vs ${label}`, ours: r.v, official: o.cand.has(nk(r.name)) ? o.cand.get(nk(r.name)) : null });
+    for (const n of o.cand.keys()) if (!e.cand.has(n)) checks.push({ what: `${P} ${L} ${n} only in ${label}`, ours: null, official: o.cand.get(n) });
+    checks.push({ what: `${P} ${L} write-in vs ${label}`, ours: e.w, official: o.w });
+  }
+  for (const k of Object.keys(off)) if (!ours[k]) checks.push({ what: `${P} ${lab(off[k].c)} in ${label} but not in the file read`, ours: 0, official: 1 });
+}
+// recount / tie-break documents: the figures replace the canvass; the draw winner is quoted from the document
+function recountReaa(E, list, f, url, label, recall = false) {
+  addSrc(E.y, label, url);
+  const rec = pdfReaa(f, recall), drawn = clean(pdfRaw(f).replace(/\r?\n/g, ' ')).match(/WINNER BY LOT \(DRAW\) IS: (.+?) Election results reviewed|Winner drawn by lot is (.+?)$/i);
+  for (const [k, r] of Object.entries(rec)) {
+    const e = list[k]; if (!e) throw new Error(`${f}: recount contest ${k} not in the canvass`);
+    const fig = x => x.rows.map(y => `${y.name} ${fmt(y.v)}`).join(', ');
+    notes.push({ y: E.y, text: `${E.el}, ${lab(e.c)}: the canvass gives ${fig(e)}${e.total != null ? ` (Total Votes ${fmt(e.total)})` : ''}; ${label} gives ${fig(r)} (Total Votes ${fmt(r.total)}). The recount figures are published.${drawn ? ` The Division's document records the tie as settled by a draw: "${clean(drawn[1] || drawn[2])}" wins by lot.` : ''}` });
+    checks.push({ what: `${E.y} ${E.el} ${lab(e.c)} recount: same candidates as canvass`, ours: r.cand.size, official: e.cand.size });
+    list[k] = r;
+  }
+}
+function emitReaa(E, list, srcs) {
+  for (const s of srcs) addSrc(E.y, s.label, s.url);
+  for (const e of Object.values(list)) {
+    const c = e.c, base = { y: E.y, el: E.el, o: c.o, office: c.office, d: c.d, jur: c.jur, runoff: !!E.runoff, status: E.status, src: srcs[0] };
+    for (const r of e.rows) b.add({ ...base, name: r.name, party: '', votes: r.v, writein: isWrite(r.name) });
+    if (e.total != null) checks.push({ what: `${E.y} ${E.el} ${lab(c)}: candidates + write-in vs the report's Total Votes`, ours: e.rows.reduce((a, r) => a + r.v, 0), official: e.total });
+  }
+}
+{
+  const lbl = (E, kind, file) => `Alaska Division of Elections, ${E.el} ${kind}${file ? ` (${file})` : ''}`;
+  const EL2 = (y, el, extra = {}) => ({ y, el, ...extra });
+  // GEMS HTML years
+  for (const [y, name, url, pdfUrl] of [
+    [2016, '16REAA_results.htm', RB + '16REAA/data/results.htm', RB + '16REAA/data/results.pdf'],
+    [2017, '17REAA_results.htm', RLIST, null],
+    [2018, '18REAA_results.htm', RB + '18REAA/data/results.htm', null],
+    [2019, '19REAA_results.htm', RB + '19REAA/data/results.htm', null],
+  ]) {
+    const E = EL2(y, `${y} Regional Educational Attendance Area Election`), list = htmReaa(rf(name));
+    emitReaa(E, list, [{ url, label: lbl(E, 'official results') }, ...(pdfUrl ? [{ url: pdfUrl, label: lbl(E, 'official results (PDF)') }] : [])]);
+  }
+  for (const [y, name, el, url] of [[2016, '16REAA_22runoff.htm', '2016 Regional Educational Attendance Area 22 Runoff', RLIST], [2017, '17REAA_resultsRF.htm', '2017 Regional Educational Attendance Area Runoff', RLIST]]) {
+    const E = EL2(y, el, { runoff: true });
+    emitReaa(E, htmReaa(rf(name)), [{ url, label: lbl(E, 'official results', name) }]);
+  }
+  // 2020-2022: XML read, PDF of the same report as the check
+  for (const [y, el, runoff, xml, pdfn, xmlUrl, pdfUrl, rec] of [
+    [2020, '2020 Regional Educational Attendance Area Election', false, '20REAA_ElectionSummaryReportRPT5.xml', '20REAA_ElectionSummaryReportRPT5.pdf', RB + '20REAA/data/sovc/ElectionSummaryReportRPT5.xml', RB + '20REAA/data/sovc/ElectionSummaryReportRPT5.pdf'],
+    [2021, '2021 Regional Educational Attendance Area Election', false, '21REAA_ElectionSummaryReportRPT_final.xml', '21REAA_ElectionSummaryReportRPT_final.pdf', RB + '21REAA/ElectionSummaryReportRPT_final.xml', RB + '21REAA/ElectionSummaryReportRPT_final.pdf', { f: '21REAA_ElectionSummaryReport-3G.pdf', url: RLIST, label: 'Alaska Division of Elections, 2021 Lower Yukon School District Recount for Seat G (REAA 3)' }],
+    [2022, '2022 Regional Educational Attendance Area Election', false, '22REAA_ElectionSummaryReportRPT.xml', '22REAA_ElectionSummaryReportRPT.pdf', RB + '22REAA/ElectionSummaryReportRPT.xml', RB + '22REAA/ElectionSummaryReportRPT.pdf'],
+    [2022, '2022 Regional Educational Attendance Area Runoff', true, '22REAA_ElectionSummaryReportRPT_Runoff.xml', '22REAA_ElectionSummaryReportRPT_Runoff.pdf', 'https://elections.alaska.gov/results/22REAA/ElectionSummaryReportRPT_Runoff.xml', 'https://elections.alaska.gov/results/22REAA/ElectionSummaryReportRPT_Runoff.pdf'],
+  ]) {
+    const E = EL2(y, el, { runoff }), list = {};
+    const xo = summaryXml(rf('' + xml)), po = pdfReaa(rf(pdfn));
+    for (const [k, e] of Object.entries(xo)) { if (!po[k]) throw new Error(`${el}: ${k} not in the PDF`); list[k] = { ...e, total: po[k].total }; }
+    compareReaa(E, list, po, 'the same report as PDF');
+    if (rec) recountReaa(E, list, rf(rec.f), rec.url, rec.label);
+    emitReaa(E, list, [{ url: xmlUrl, label: lbl(E, 'Summary Report (OFFICIAL RESULTS, XML)') }, { url: pdfUrl, label: lbl(E, 'Summary Report (OFFICIAL RESULTS, PDF)') }]);
+  }
+  // 2021 runoff, 2023-2026: PDF Summary Reports
+  for (const [y, el, runoff, recall, pdfn, url, rec] of [
+    [2021, '2021 Regional Educational Attendance Area Runoff', true, false, '21REAA_REAA22 Runoff.pdf', RLIST],
+    [2023, '2023 Alaska Gateway School District Recall Election', false, true, '23REAA16RECALL_ElectionSummaryReportRPT.pdf', 'https://elections.alaska.gov/results/23REAA16RECALL/ElectionSummaryReportRPT.pdf'],
+    [2023, '2023 Regional Educational Attendance Area Election', false, false, '23REAA_ElectionSummaryReportRPT.pdf', RB + '23REAA/ElectionSummaryReportRPT.pdf', [{ f: '23REAA_ElectionSummaryReportRecount.pdf', url: RB + '23REAA/ElectionSummaryReportRecount.pdf', label: 'Alaska Division of Elections, 2023 Bering Strait School District Recount for Seat F (REAA 2-3)' }]],
+    [2023, '2023 Regional Educational Attendance Area Runoff', true, false, '23REAA_ElectionSummaryReportRPT_RO_ofc.pdf', RB + '23REAA/ElectionSummaryReportRPT_RO_ofc.pdf'],
+    [2024, '2024 Regional Educational Attendance Area Election', false, false, '24REAA_ElectionSummaryReportRPT.pdf', RB + '24REAA/ElectionSummaryReportRPT.pdf', [{ f: '24REAA_REAA13-1-B-Recount.pdf', url: RB + '24REAA/REAA13-1-B-Recount.pdf', label: 'Alaska Division of Elections, 2024 REAA 13-1 Seat B Recount Results' }, { f: '24REAA_REAA23-B-Recount.pdf', url: RB + '24REAA/REAA23-B-Recount.pdf', label: 'Alaska Division of Elections, 2024 REAA 23 Seat B Recount Results' }]],
+    [2025, '2025 Regional Educational Attendance Area Election', false, false, '25REAA_ElectionSummaryReportRPT.pdf', RB + '25REAA/ElectionSummaryReportRPT.pdf'],
+    [2026, '2026 Alaska Gateway School District Recall Election', false, true, '26REAA16RC_ElectionSummaryReportRPT.pdf', 'https://www.elections.alaska.gov/wp-content/uploads/2026/07/ElectionSummaryReportRPT-1.pdf'],
+    [2026, '2026 Regional Educational Attendance Area Election', false, false, '26REAA_ElectionSummaryReportRPT.pdf', RB + '26REAA/ElectionSummaryReportRPT.pdf'],
+  ]) {
+    const E = EL2(y, el, { runoff }), list = pdfReaa(rf(pdfn), recall);
+    for (const r of rec || []) recountReaa(E, list, rf(r.f), r.url, r.label);
+    emitReaa(E, list, [{ url, label: lbl(E, 'Summary Report (OFFICIAL RESULTS)') }]);
+  }
+  // 2017 Whale Pass incorporation election (January 3, 2017): the incorporation question and the city council candidates
+  {
+    const E = EL2(2017, '2017 Whale Pass Incorporation Election'), f = rf('17WhalePass_results.pdf');
+    const L = pdfRaw(f).split(/\r?\n/).map(clean), list = {};
+    for (let i = 0; i < L.length; i++) {
+      const t = L[i].match(/^Total Votes (\d+)$/); if (!t) continue;
+      const title = L[i - 5], c = /^Ballot Question #1 Incorporation$/.test(title) ? { o: 'b', office: 'BALLOT MEASURE', d: 'Question #1 Incorporation', jur: 'Whale Pass' } : title === 'City Council Candidates' ? { o: 'k', office: 'CITY COUNCIL', d: null, jur: 'Whale Pass' } : null;
+      if (!c) throw new Error(`${f}: unknown contest "${title}"`);
+      const e = { c, cand: new Map(), w: 0, total: +t[1], rows: [] };
+      for (let j = i + 1; j < L.length; j++) { const m = L[j].match(/^(.+) ([\d,]+) [\d.]+%$/); if (!m) break; e.rows.push({ name: m[1], party: '', v: num(m[2]) }); }
+      list[ck(c)] = e;
+    }
+    if (Object.keys(list).length !== 2) throw new Error(`${f}: ${Object.keys(list).length} contests`);
+    emitReaa(E, list, [{ url: RLIST, label: lbl(E, 'Election Summary Report (official results)', '17WhalePass_results.pdf') }]);
+  }
 }
 
 const all = addLtGov(addRcv(b.contests()));

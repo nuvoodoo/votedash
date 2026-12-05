@@ -366,15 +366,19 @@ function sitePage(date, url, name, post) {
   const f = path.join(RAW, st, 'results-site', date, name + '.html');
   if (fs.existsSync(f) && fs.statSync(f).size) return fs.readFileSync(f, 'utf8');
   fs.mkdirSync(path.dirname(f), { recursive: true });
-  const jar = f + '.cookies', part = f + '.part', args = ['-s', '-f', '-L', '--max-time', '300', '-A', UA, '-c', jar, '-o', part, url];
+  const jar = f + '.cookies', part = f + '.part', body = f + '.body', args = ['-s', '-f', '-L', '--max-time', '300', '-A', UA, '-c', jar, '-o', part, url];
   if (post) {
     const html = execFileSync('curl.exe', ['-s', '-f', '-L', '--max-time', '300', '-A', UA, '-c', jar, url], { encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 28 });
     args.splice(5, 0, '-b', jar);
-    for (const m of html.matchAll(/<input type="hidden" name="([^"]+)" id="[^"]*" value="([^"]*)"/g)) if (!/^__EVENT(TARGET|ARGUMENT)$/.test(m[1])) args.push('--data-urlencode', `${m[1]}=${m[2].replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"')}`);
-    args.push('--data-urlencode', '__EVENTTARGET=', '--data-urlencode', '__EVENTARGUMENT=', '--data-urlencode', `${post[0]}=${post[1]}`);
+    // the form body goes in a file: the page's view state is longer than a Windows command line allows
+    const kv = [];
+    for (const m of html.matchAll(/<input type="hidden" name="([^"]+)" id="[^"]*" value="([^"]*)"/g)) if (!/^__EVENT(TARGET|ARGUMENT)$/.test(m[1])) kv.push([m[1], m[2].replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"')]);
+    kv.push(['__EVENTTARGET', ''], ['__EVENTARGUMENT', ''], post);
+    fs.writeFileSync(body, kv.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&'));
+    args.push('--data-binary', '@' + body);
   }
   execFileSync('curl.exe', args, { windowsHide: true });
-  fs.rmSync(jar, { force: true });
+  fs.rmSync(jar, { force: true }); fs.rmSync(body, { force: true });
   fs.renameSync(part, f); // a run stopped mid-download leaves no partial page behind
   return fs.readFileSync(f, 'utf8');
 }
@@ -405,7 +409,7 @@ function siteKind(title, county) {
     if ((m = t.match(/^(State Senator|State Representative), (\d+)(?:st|nd|rd|th) District/i))) return { o: /senator/i.test(m[1]) ? 'u' : 'l', office: m[1], d: m[2], primary, mag, sp };
     const ok = Object.keys(OURS).find(x => x.toUpperCase() === t.toUpperCase()); if (ok) return { o: OURS[ok], office: ok, d: null, primary, mag, sp };
     if ((m = t.match(/^(Judge of the [^,]+?)(?:, (.*))?$/i))) return { o: 'c', office: m[1], d: m[2] || null, primary, mag, sp };
-    if ((m = t.match(/^(Measure \d+)/i))) return { o: 'b', office: 'STATE MEASURE', d: t.replace(/:\s*/, ' - '), mag, sp };
+    if ((m = t.match(/^(Measure \d+)(?![-\d])/i))) return { o: 'b', office: 'STATE MEASURE', d: t.replace(/:\s*/, ' - '), mag, sp };
   }
   // local measures carry the county's measure number, "26-249 City of Portland: ..."
   if (/^\d{2}-\d+\b/.test(t)) return { o: 'b', office: 'LOCAL MEASURE', d: t, mag, sp };
@@ -419,15 +423,27 @@ for (const [eid, date, type] of SITE_ELECTIONS) {
   const label = `Oregon SoS election results site, ${MONTH[+mm - 1]} ${+date.slice(8)}, ${yy} ${type} Election (unofficial)`;
   const hasAbstract = ABSTRACTS.some(a => a.y === yy && (a.kind === type || (type === 'Special' && a.el === `${MONTH[+mm - 1]} Special`)));
   const races = new Map(); // race id (or title) -> { k, jur: Set, cands: Map(name -> {party, votes}), w }
+  const swIds = new Set(); // race ids read from this election's statewide pages
+  const elChecks = [];
   const take = (c, county, url) => {
-    const k = siteKind(c.title, county);
+    // a county page ("CTYALL") lists every contest on that county's ballot, the state ones included: a contest read from
+    // the statewide pages is not taken again; a state contest (federal, statewide, legislative, judicial, state measure)
+    // of an election with an abstract is the abstract's; other state contests (no statewide page lists them, e.g. the
+    // 2026 May Primary's judges) are typed as state contests and summed over the counties
+    if (county && swIds.has(c.raceid)) return;
+    const ks = county && siteKind(c.title, null), state = ks && (/^[fulxc]$/.test(ks.o) || ks.office === 'STATE MEASURE');
+    if (state && hasAbstract) return;
+    const k = state ? ks : siteKind(c.title, county);
+    if (!county) swIds.add(c.raceid);
     // a contest the abstract already carries (the county pages list the District Attorney / County Judge again)
-    if (county && hasAbstract && /^(District Attorney|County Judge)$|^.* County (District Attorney|Judge)$/i.test(k.office) ) return;
+    if (county && hasAbstract && /^(District Attorney|County Judge)$|^.* County,? (District Attorney|Judge)$/i.test(k.office) ) return;
     const where = `${yy} ${el.slice(5)} ${c.title}${county ? ' (' + county + ')' : ''}`;
-    if (c.total != null) checks.push({ what: `${where}: candidates summed vs the page's total votes`, ours: c.cands.reduce((a, x) => a + num(x[2] || '0'), 0), official: c.total });
+    if (c.total != null) elChecks.push({ what: `${where}: candidates summed vs the page's total votes`, ours: c.cands.reduce((a, x) => a + num(x[2] || '0'), 0), official: c.total });
     const key = c.raceid || c.title;
     let r = races.get(key); if (!r) races.set(key, r = { k, jur: new Set(), cands: new Map(), w: 0, url });
     if (county) r.jur.add(county);
+    // a county office on a statewide page names its county in the title ("DISTRICT ATTORNEY, CURRY COUNTY")
+    else if (k.o === 'k') { const jm = c.title.match(/,\s*([^,]+?) County$/i); if (jm) r.jur.add(jm[1]); }
     if (c.ext) siteNotes.add(JSON.stringify({ y: Y, text: `${el}, ${c.title}: the SoS results site lists every candidate with 0 votes and points to ${c.ext} for the ranked-choice results.` }));
     for (const [name, party, v] of c.cands) {
       const votes = num(v || '0');
@@ -440,13 +456,24 @@ for (const [eid, date, type] of SITE_ELECTIONS) {
       const url = `${SITE}ResultsSW.aspx?type=${type2}&map=CTY${q}`;
       const pages = [sitePage(date, url, type2)];
       if (type2 === 'HOUSE' && /btnHouse4/.test(pages[0])) pages.push(sitePage(date, url, 'HOUSE-31-60', ['ctl00$MainContent$btnHouse4', '31 - 60']));
-      for (const h of pages) for (const c of siteContests(h)) take(c, null, url);
+      for (const h of pages) {
+        const cs = siteContests(h);
+        // for an election with no House contests the site's House page lists House contests of many elections at once
+        // (the same page whatever the eid: one title under several race ids, generals and party primaries mixed, no
+        // election named); those cannot be placed in an election, so that page is not read for this one
+        const ids = new Map(); for (const c of cs) (ids.get(c.title.toUpperCase()) || ids.set(c.title.toUpperCase(), new Set()).get(c.title.toUpperCase())).add(c.raceid);
+        if ([...ids.values()].some(s => s.size > 1)) { console.log(`OR ${el}: ${type2} page lists ${cs.length} contests of several elections (same page for every election without ${type2} contests); not read`); continue; }
+        for (const c of cs) take(c, null, url);
+      }
     }
   }
   for (const [code, county] of Object.entries(SITE_COUNTIES)) {
     const url = `${SITE}ResultsSW.aspx?type=CTYALL&cty=${code}&map=CTY${q}`;
     for (const c of siteContests(sitePage(date, url, 'county-' + code))) take(c, county, url);
   }
+  // the primaries' pages print "total votes 0" under every contest (no total is stated there): no check for those
+  if (elChecks.some(x => x.official)) checks.push(...elChecks);
+  else if (elChecks.length) console.log(`OR ${el}: the site prints "total votes 0" for all ${elChecks.length} contest boxes; no total to check against`);
   if (!races.size) continue;
   (sources[yy] = sources[yy] || []).push({ url: eid == null ? SITE : `${SITE}Default.aspx?eid=${eid}`, label });
   for (const r of races.values()) {

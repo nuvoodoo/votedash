@@ -406,25 +406,25 @@ function build() {
         top: contributors.slice(0, 10).map(c => [c[0], c[1]]), contributors, payees, reports: R.length,
         src: { url: SC + 'SearchFilingPublic.aspx', label: `Wyoming Secretary of State campaign finance (WYCFIS), ${a.name}, ${cy} election year cycle` },
       };
-      filers.push(f);
+      f.rec = filers.length; filers.push(f);
 
       // checks
       if (rc.length === 1) {
-        checks.push({ who: W, what: `${tag}: itemized contributions (filed + amendment adds − amendment deletes) = SOS "Candidates who Received the Largest Total Contributions" ${cy} cycle`, ours: money(netC), official: money(rc[0].c) });
-        if (R.length) checks.push({ who: W, what: `${tag}: Σ Official reports' Total of all Contributions + Total Amended Contributions = SOS cycle total contributions`, ours: money(raisedReports), official: money(rc[0].c) });
+        checks.push({ who: W, rec: f.rec, what: `${tag}: itemized contributions (filed + amendment adds − amendment deletes) = SOS "Candidates who Received the Largest Total Contributions" ${cy} cycle`, ours: money(netC), official: money(rc[0].c) });
+        if (R.length) checks.push({ who: W, rec: f.rec, what: `${tag}: Σ Official reports' Total of all Contributions + Total Amended Contributions = SOS cycle total contributions`, ours: money(raisedReports), official: money(rc[0].c) });
       }
       if (sp.length === 1) {
-        checks.push({ who: W, what: `${tag}: itemized expenditures (filed + amendment adds − amendment deletes) = SOS "Who Spent the Most?" ${cy} cycle`, ours: money(netE), official: money(sp[0].c) });
-        if (R.length) checks.push({ who: W, what: `${tag}: Σ Official reports' Total Expenditures + Total Amended Expenditure = SOS "Who Spent the Most?"`, ours: money(sum('exp') + sum('amE')), official: money(sp[0].c) });
+        checks.push({ who: W, rec: f.rec, what: `${tag}: itemized expenditures (filed + amendment adds − amendment deletes) = SOS "Who Spent the Most?" ${cy} cycle`, ours: money(netE), official: money(sp[0].c) });
+        if (R.length) checks.push({ who: W, rec: f.rec, what: `${tag}: Σ Official reports' Total Expenditures + Total Amended Expenditure = SOS "Who Spent the Most?"`, ours: money(sum('exp') + sum('amE')), official: money(sp[0].c) });
       }
       for (let i = 0; i < R.length; i++) {
         const r = R[i];
         if (r.cf && r.cfLast) {
           const v = r.cfLast.c + (r.total ? r.total.c : 0) + (r.amTotal ? r.amTotal.c : 0);
-          checks.push({ who: W, what: `${tag}: ${r.period} (filed ${r.filed}) carried forward from last report + report total + amendment total = total carried forward`, ours: money(v), official: money(r.cf.c) });
+          checks.push({ who: W, rec: f.rec, what: `${tag}: ${r.period} (filed ${r.filed}) carried forward from last report + report total + amendment total = total carried forward`, ours: money(v), official: money(r.cf.c) });
         }
         const prev = i ? R[i - 1] : lastReport.get(a.k);
-        if (prev && r.cfLast && prev.cf) checks.push({ who: W, what: `${tag}: ${r.period} carried forward from last report = ${prev.period} total carried forward`, ours: money(prev.cf.c), official: money(r.cfLast.c) });
+        if (prev && r.cfLast && prev.cf) checks.push({ who: W, rec: f.rec, what: `${tag}: ${r.period} carried forward from last report = ${prev.period} total carried forward`, ours: money(prev.cf.c), official: money(r.cfLast.c) });
       }
       if (!checks.some(c => c.who === W && c.what.startsWith(tag))) notes.push(`${tag}: no agency-stated figure to check against`);
     }
