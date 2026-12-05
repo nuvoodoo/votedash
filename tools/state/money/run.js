@@ -19,6 +19,8 @@ const zlib = require('zlib');
 for (const f of fs.existsSync(DATA) ? fs.readdirSync(DATA).filter(f => /^[A-Z]{2}\.json(\.gz)?$/.test(f)) : []) {
   const raw = fs.readFileSync(path.join(DATA, f));
   const s = JSON.parse((f.endsWith('.gz') ? zlib.gunzipSync(raw) : raw).toString('utf8'));
+  // a state with more filers than one JSON string holds ships its filers in {XX}.1.json.gz, {XX}.2.json.gz, ... beside {XX}.json.gz
+  for (const p of fs.readdirSync(DATA).filter(p => p.startsWith(f.slice(0, 2) + '.') && /^[A-Z]{2}\.\d+\.json\.gz$/.test(p)).sort((a, b) => parseInt(a.split('.')[1]) - parseInt(b.split('.')[1]))) for (const x of JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(DATA, p))).toString('utf8')).filers) s.filers.push(x);
   // every field an importer writes passes through (nothing the state publishes is dropped here); the standard ones are normalized
   const filers = s.filers.map(x => ({ ...x, id: x.id && ids.has(x.id) ? x.id : null, name: x.name, office: x.office || null, district: x.district || null, party: x.party || null,
     committee: x.committee || null, cycle: x.cycle || s.cycle || null, from: x.from || null, to: x.to || null, raised: x.raised ?? null, spent: x.spent ?? null, cash: x.cash ?? null,
