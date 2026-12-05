@@ -304,10 +304,61 @@ function build() {
   const byPeriod = new Map();
   for (const r of reps.filter(r => r.read && r.from && r.to)) {
     const k = r.ckey + '|' + r.from + '|' + r.to, o = byPeriod.get(k);
-    if (o) { const later = (new Date(r.filed || r.orig) > new Date(o.filed || o.orig)) ? r : o; const earlier = later === r ? o : r; earlier.dup = true; notes.push(`${r.listName} ${r.from}..${r.to}: filed twice (${o.orig}, ${r.orig}); kept the one filed ${later.filed || later.orig}`); byPeriod.set(k, later); }
+    if (o) { const later = (new Date(r.filed || r.orig) > new Date(o.filed || o.orig)) ? r : o; const earlier = later === r ? o : r; earlier.dup = true; earlier.by = later; notes.push(`${r.listName} ${r.from}..${r.to}: filed twice (${o.orig}, ${r.orig}); kept the one filed ${later.filed || later.orig}`); byPeriod.set(k, later); }
     else byPeriod.set(k, r);
   }
   const live = reps.filter(r => !r.dup);
+
+  // itemized rows of the paper reports: RAW/KS/transcribed/items/{pdf id}.json (Schedules A contributions, B in-kind, C expenditures,
+  // D other transactions/loans, read from the rendered scan by several transcribers, so row shapes differ: objects, or arrays
+  // described by "columns"). Each report counts once: rows go to the report whose cover page starts at or before the row's page.
+  const shortId = u => String(u).split('/').pop().replace(/\.pdf$/i, '').replace(/^cy\d+_cm\d+_/i, '');
+  const IT = {}, ITD = path.join(TRD, 'items');
+  for (const f of fs.existsSync(ITD) && !process.env.KS_NOTRANS ? fs.readdirSync(ITD).filter(f => f.endsWith('.json')) : []) { const j = JSON.parse(fs.readFileSync(path.join(ITD, f), 'utf8')); IT[shortId(j.id)] = j; }
+  const SCH = { A: 'scheduleA', B: 'scheduleB', C: 'scheduleC', D: 'scheduleD' };
+  const placeOf = a => { if (!a) return ''; const s = String(a).replace(/\s+/g, ' ').trim(); const m = /,\s*([^,\/]+?),?\s+([A-Za-z]{2})\.?\s+\d{5}(?:-\d{4})?\s*$/.exec(s); return m ? `${m[1].trim()}, ${m[2].toUpperCase()}` : s; };
+  const pcents = v => { if (typeof v === 'number') return Math.round(v * 100); if (typeof v === 'string') { const t = v.replace(/[$,\s]/g, ''); if (/^\(?-?\d+(\.\d+)?\)?$/.test(t)) return cents(t); } return null; };
+  function normRow(r, cols) {
+    const o = Array.isArray(r) ? Object.fromEntries(r.map((v, i) => [cols && cols[i] !== undefined ? cols[i] : 'c' + i, v])) : r;
+    const key = k => Object.keys(o).find(x => x === k || x.startsWith(k + ' '));
+    const g = (...ks) => { for (const k of ks) { const kk = key(k); if (kk && o[kk] != null && o[kk] !== '') return o[kk]; } return null; };
+    const nm = [g('first_name'), g('last_name')].filter(Boolean).join(' '), nm2 = [g('first_name_2'), g('last_name_2')].filter(Boolean).join(' ');
+    const naa = g('name_and_address');
+    const name = (nm ? nm + (nm2 ? ' & ' + nm2 : '') : g('name', 'payee', 'vendor', 'n', 'paymentMadeTo')) || naa || '';
+    const addr = [g('address', 'a'), g('city'), g('state'), g('zip')].filter(Boolean).join(', ');
+    const raw = g('amount', 'amt', 'value', 'balance');
+    let amt = pcents(raw), note = g('note');
+    if (amt == null && o.amount_best != null) amt = pcents(o.amount_best);
+    if (amt == null && raw != null) note = [note, `amount as printed: ${raw}`].filter(Boolean).join('; ');
+    return { page: g('page', 'pg', 'pdf_page'), date: g('date', 'd', 'datePaid') || '', name: String(name).trim(), place: placeOf(addr), occ: g('occupation', 'o') || '', type: g('type', 'method', 'payment_method', 'type_of_payment', 'm', 'paymentInfo') || '',
+      what: g('purpose', 'p', 'description', 'desc', 'nature', 'stationCallLetters') || '', amt, note: note || '' };
+  }
+  // attach rows: first live report to claim a (pdf, page) gets it; the dup (superseded) ones only for the reconcile count
+  const byPdf = new Map(), claimed = new Set();
+  for (const r of [...live, ...reps.filter(r => r.dup)]) { if (!r.paper || !r.pdf) continue; const id = shortId(r.pdf); if (!IT[id]) continue; if (!byPdf.has(id)) byPdf.set(id, []); byPdf.get(id).push(r); }
+  for (const [id, rl] of byPdf) {
+    const j = IT[id], docs = rl.filter(r => r.page != null).sort((a, b) => a.page - b.page);
+    const first = rl.find(r => !r.dup) || rl[0];
+    // the report that owns a given pdf page
+    const owner = pg => { const c = pg == null ? null : docs.filter(r => r.page <= pg).pop(); return c || docs[0] || first; };
+    const own = new Map();
+    for (const r of rl) { const k = id + '|' + (r.page ?? ''); if (claimed.has(k) && !r.dup) continue; claimed.add(k); own.set(r, true); }
+    for (const [s, sk] of Object.entries(SCH)) j[sk].forEach(row => {
+      const n = normRow(row, (j.columns || {})[sk]); n.sch = s;
+      let t = owner(n.page); if (!own.has(t)) t = [...own.keys()].find(x => !x.dup) || [...own.keys()][0];
+      if (!t) return;
+      (t.P ||= { id, A: [], B: [], C: [], D: [], sums: [], notes: [], unreadable: [], pages: [] })[s].push(n);
+    });
+    for (const [i, t] of [...own.keys()].entries()) {
+      const P = t.P ||= { id, A: [], B: [], C: [], D: [], sums: [], notes: [], unreadable: [], pages: [] };
+      // sums, notes, unreadable cells and page kinds belong to the report whose pages they describe (all to the only report when there is one)
+      const lo = t.page ?? 0, nx = [...own.keys()].filter(x => x.page != null && x.page > lo).map(x => x.page).sort((a, b) => a - b)[0] ?? Infinity;
+      const inR = pg => own.size === 1 || pg == null || (pg >= (i === 0 ? 0 : lo) && pg < nx);
+      P.pages = (j.pages || []).filter(p => inR(p.page));
+      P.unreadable = (j.unreadable || j.unread || []).filter(u => inR(u.page));
+      if (i === 0) { P.sums = j.sums || []; P.notes = j.notes || []; }
+    }
+  }
 
   // index candidates per cycle
   const idx = IDX.flatMap(indexPage);
@@ -348,6 +399,12 @@ function build() {
     if (!fc.has(k)) fc.set(k, { c, ckey: r.ckey, office: r.office, district: r.district, listName: r.listName, reps: [] });
     fc.get(k).reps.push(r);
   }
+  // superseded (earlier of the same period filed twice): kept on the filer record of the filing that replaced it, never summed
+  for (const r of reps.filter(r => r.dup)) {
+    let by = r.by; while (by.dup && by.by) by = by.by;
+    const c = cycleOf(by); const g = c && fc.get(by.ckey + '|' + c.key);
+    if (g) (g.sup ||= []).push({ r, by });
+  }
   // index-only candidates (no Receipts & Expenditures report in the viewer)
   for (const ic of idx) {
     if (ic.office >= 1 && ic.office <= 5 ? !complete(ic.office, null, ic.cycle) : !complete(ic.office, ic.district, ic.cycle)) continue;
@@ -356,6 +413,8 @@ function build() {
   }
 
   const filers = [], checks = [];
+  let recN = 0;
+  const paperPub = { A: 0, B: 0, C: 0, D: 0 }, paperSup = { A: 0, B: 0, C: 0, D: 0 };
   const all = [...fc.values()].sort((a, b) => a.c.from.localeCompare(b.c.from));
   // every report of a candidate, in period order (for the cash chain across cycles)
   const byCand = new Map();
@@ -410,7 +469,17 @@ function build() {
       name, office, district: g.district, party: id ? link[0].party : null, committee: null, id, cycle: g.c.label,
       from: read.length ? read.map(r => r.from).sort()[0] : null, to: read.length ? read.map(r => r.to).sort().slice(-1)[0] : null,
       raised: null, spent: null, cash: null, top: [], contributors: [],
-      reports: rs.map(r => r.read ? { from: r.from, to: r.to, begin: usd(r.l1), receipts: usd(r.l2), spent: usd(r.l4), end: usd(r.l5), inkind: usd(r.l6), amended: r.amended || undefined, termination: r.termination || undefined, filed: r.paper ? 'paper (cover totals read from the scanned filing)' : r.filed, pdf: r.paper ? r.pdf : undefined, page: r.paper ? r.page : undefined } : { filed: r.orig, paper: true, pdf: r.pdf, unread: r.other ? undefined : true, other: r.other || undefined }),
+      rec: 'KS' + (recN++),
+      reports: rs.map(r => { const e = r.read ? { from: r.from, to: r.to, begin: usd(r.l1), receipts: usd(r.l2), spent: usd(r.l4), end: usd(r.l5), inkind: usd(r.l6), amended: r.amended || undefined, termination: r.termination || undefined, filed: r.paper ? 'paper (cover totals read from the scanned filing)' : r.filed, pdf: r.paper ? r.pdf : undefined, page: r.paper ? r.page : undefined } : { filed: r.orig, paper: true, pdf: r.pdf, unread: r.other ? undefined : true, other: r.other || undefined };
+        if (r.P) { r.landed = true; e.items = { A: r.P.A.length, B: r.P.B.length, C: r.P.C.length, D: r.P.D.length }; if (r.P.pages.length) e.scanPages = r.P.pages; if (r.P.notes.length) e.notes = r.P.notes; if (r.P.unreadable.length) e.unreadable = r.P.unreadable; }
+        return e; }).concat((g.sup || []).map(({ r, by }) => {
+        const e = { from: r.from, to: r.to, begin: usd(r.l1), receipts: usd(r.l2), spent: usd(r.l4), end: usd(r.l5), inkind: usd(r.l6), amended: r.amended || undefined, termination: r.termination || undefined, filed: r.paper ? 'paper (cover totals read from the scanned filing)' : (r.filed || r.orig), pdf: r.paper ? r.pdf : undefined, page: r.paper ? r.page : undefined,
+          superseded: true, supersededBy: { filed: by.filed || by.orig, pdf: by.paper ? by.pdf : undefined, page: by.paper ? by.page : undefined } };
+        const row = it => [it.name, usd(it.amt), it.place, it.occ || it.what || '', it.date];
+        const rows = {};
+        if (r.P) { r.landed = true; paperSup.A += r.P.A.length; paperSup.B += r.P.B.length; paperSup.C += r.P.C.length; paperSup.D += r.P.D.length; rows.A = r.P.A.map(row); rows.B = r.P.B.map(row); rows.C = r.P.C.map(row); rows.D = r.P.D.map(row); if (r.P.pages.length) e.scanPages = r.P.pages; if (r.P.notes.length) e.notes = r.P.notes; if (r.P.unreadable.length) e.unreadable = r.P.unreadable; }
+        else { if (r.A) rows.A = r.A.items.map(it => [it.name, usd(it.amt), it.place, it.occ, it.date]); if (r.C) rows.C = r.C.items.map(it => [it.name, usd(it.amt), it.place, it.purpose, it.date]); }
+        e.rows = rows; return e; })),
       src: { url: g.c.url, label: `KPDC ${g.c.label} forms & reports (${{ 7: 'House', 6: 'Senate' }[g.office] || 'Statewide'})` },
     };
     if (g.idxOnly) { f.reports = []; f.note = g.idxOnly.aff ? 'Affidavit of exemption filed; no Receipts & Expenditures report' : 'No Receipts & Expenditures report filed'; }
@@ -421,14 +490,24 @@ function build() {
     if (last && last.read) f.cash = usd(last.l5);
     if (unread.length) f.note = `${unread.length} paper-filed report(s) not transcribed; totals omitted`;
     // contributors (Schedule A itemized) and payees (Schedule C)
-    const cm = new Map(), pm = new Map();
+    const cm = new Map(), pm = new Map(), km = new Map(), loans = [];
     for (const r of rs) {
+      if (r.P) {
+        for (const it of r.P.A) { const k = norm(it.name) + '|' + norm(it.place); const e = cm.get(k) || [it.name, 0, 0, it.place, it.occ]; e[1] += it.amt || 0; e[2]++; if (!e[4] && it.occ) e[4] = it.occ; cm.set(k, e); paperPub.A++; }
+        for (const it of r.P.B) { const k = norm(it.name) + '|' + norm(it.place); const e = km.get(k) || [it.name, 0, 0, it.place, []]; e[1] += it.amt || 0; e[2]++; if (it.what && !e[4].includes(it.what)) e[4].push(it.what); km.set(k, e); paperPub.B++; }
+        for (const it of r.P.C) { const k = norm(it.name); const e = pm.get(k) || [it.name, 0, 0, it.what]; e[1] += it.amt || 0; e[2]++; if (!e[3] && it.what) e[3] = it.what; pm.set(k, e); paperPub.C++; }
+        // Schedule D rows (other transactions, loans) are listed one by one: [name, amount or balance, 1, place, nature, date]
+        for (const it of r.P.D) { loans.push([it.name, usd(it.amt), 1, it.place, it.what, it.date]); paperPub.D++; }
+        for (const s of r.P.sums) if (s.ok === false && s.ours !== s.printed) checks.push({ rec: f.rec, who, what: `${r.read ? `${lab} ${r.from}..${r.to}` : `${lab} paper report filed ${r.orig}`} (scanned filing ${r.P.id}): ${s.what}`, ours: s.ours, official: s.printed });
+      }
       for (const it of (r.A && r.A.items) || []) { const k = norm(it.name) + '|' + norm(it.place); const e = cm.get(k) || [it.name, 0, 0, it.place, it.occ]; e[1] += it.amt; e[2]++; if (!e[4] && it.occ) e[4] = it.occ; cm.set(k, e); }
       for (const it of (r.C && r.C.items) || []) { const k = norm(it.name); const e = pm.get(k) || [it.name, 0, 0, it.purpose]; e[1] += it.amt; e[2]++; pm.set(k, e); }
     }
     f.contributors = [...cm.values()].map(e => [e[0], usd(e[1]), e[2], e[3], e[4]]).sort((a, b) => b[1] - a[1]);
     f.top = f.contributors.slice(0, 10).map(e => [e[0], e[1]]);
     if (pm.size) f.payees = [...pm.values()].map(e => [e[0], usd(e[1]), e[2], e[3]]).sort((a, b) => b[1] - a[1]);
+    if (km.size) f.inkind = [...km.values()].map(e => [e[0], usd(e[1]), e[2], e[3], e[4].join('; ')]).sort((a, b) => b[1] - a[1]);
+    if (loans.length) f.loans = loans;
     if (rs.some(r => r.read && !r.paper && !r.A)) f.contributorsPartial = true;
     // checks on every report
     for (const r of read) {
@@ -463,5 +542,16 @@ function build() {
   console.log('reports', reps.length, 'e-filed', reps.filter(r => !r.paper).length, 'paper', reps.filter(r => r.paper).length, 'paper unread', unreadN,
     '| filers', filers.length, 'linked', filers.filter(f => f.id).length, 'officeholders', new Set(filers.filter(f => f.id).map(f => f.id)).size,
     '| contributor rows', filers.reduce((s, f) => s + f.contributors.length, 0), 'payee rows', filers.reduce((s, f) => s + (f.payees || []).length, 0));
+  // reconcile: rows in the transcribed items files vs rows that landed in the built data from paper reports
+  const itemTot = { A: 0, B: 0, C: 0, D: 0 }, why = {};
+  for (const [id, j] of Object.entries(IT)) {
+    const rl = byPdf.get(id) || [];
+    for (const s of Object.keys(SCH)) {
+      const n = j[SCH[s]].length; itemTot[s] += n; if (!n) continue;
+      const landed = rl.reduce((a, r) => a + (r.landed && r.P ? r.P[s].length : 0), 0);
+      if (landed !== n) { const k = !rl.length ? 'no viewer listing for this pdf in the cached crawl' : rl.every(r => r.dup) ? 'superseded duplicate filing' : 'cycle not yet complete / unplaced'; why[k] = (why[k] || 0) + (n - landed); }
+    }
+  }
+  console.log('items files', Object.keys(IT).length, '| rows in items files', JSON.stringify(itemTot), '| landed current', JSON.stringify(paperPub), '| landed superseded', JSON.stringify(paperSup), '| not landed', JSON.stringify(why));
   return out;
 }
