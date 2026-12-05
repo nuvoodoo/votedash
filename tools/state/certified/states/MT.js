@@ -310,7 +310,8 @@ for (const E of ELECTIONS) {
     const q = [...c.cand.values()].every(e => e.party === '') || [...c.cand.values()].every(e => /\b(YES|NO|FOR|AGAINST)\b/i.test(e.name));
     c.k = { ...c.k, o: q ? 'b' : 'k', question: q };
     if (q && raceCounties.get(c.race.toUpperCase()).size === counties.size) {
-      con.delete(ck); const nk = ['b', c.k.office, null, null, '', null].join('|');
+      // the county rows stay as the county-level results of the question (jur = county); the statewide total is added beside them
+      const nk = ['b', c.k.office, null, null, '', null].join('|');
       const t = con.get(nk) || con.set(nk, { ...c, k: { ...c.k, jur: null, local: false }, primary: null, cand: new Map() }).get(nk);
       for (const e of c.cand.values()) { const x = t.cand.get(e.name) || { ...e, votes: 0, county: {} }; x.votes += e.votes; Object.assign(x.county, e.county); t.cand.set(e.name, x); }
     }
@@ -423,7 +424,9 @@ for (const E of ELECTIONS) {
           const jm = c.k.office.toUpperCase().match(/^SHALL (?:CHIEF JUSTICE|JUSTICE|JUDGE) (.+?) OF /);
           if (jm) return H.includes(letters(jm[1]));
           const id = qid(c.k.office); if (!id) return false; const dg = id.replace(/\D/g, '');
-          return dg && HN.includes(dg) && ours.every(e => H.includes(surname(e)));
+          // the 2022 canvass heads the columns YES / NO where the precinct file names the choices FOR / AGAINST
+          const SYN = { FOR: 'YES', AGAINST: 'NO' };
+          return dg && HN.includes(dg) && ours.every(e => H.includes(surname(e)) || H.includes(SYN[surname(e)] || '\0'));
         }
         if (c.k.o === 'f' && c.k.office === 'UNITED STATES REPRESENTATIVE' && c.k.d && !(c.k.d === '1' ? /1ST|DIST(RICT)? ?1\b/ : /2ND|DIST(RICT)? ?2\b/).test(s.head.toUpperCase())) return false;
         const dept = s.head.toUpperCase().match(/DISTRICT (\d+),? DEPT\.? (\d+)/);
@@ -481,6 +484,24 @@ for (const E of ELECTIONS) {
   }
   nCheck[E.el] = nc;
   console.error(`  ${E.el}: ${con.size} contests, ${nc} checks`);
+}
+
+// 2018 General Election statewide ballot questions (LR-128, LR-129, I-185, I-186): the 2018 precinct file has no ballot
+// questions at all; the 2018 Statewide General Election Canvass (pages 14-17) prints each by county with a Total row. Read
+// from that PDF's text by position into transcribed/2018-statewide-canvass-ballot-questions.csv (page, question, county, yes, no).
+{
+  const f = path.join(RAW, st, 'transcribed', '2018-statewide-canvass-ballot-questions.csv'), E = ELECTIONS.find(e => e.el === '2018 General Election');
+  const rows = csv(text(f)).slice(1), src = { url: U + E.sw[0], label: E.sw[2] };
+  const qs = new Map(); for (const r of rows) (qs.get(r[1]) || qs.set(r[1], []).get(r[1])).push(r);
+  for (const [q, rs] of qs) {
+    const tot = rs.find(r => r[2] === 'Total'), cs = rs.filter(r => r[2] !== 'Total'), s = i => cs.reduce((t, r) => t + (+r[i]), 0), pg = rs[0][0];
+    for (const [i, ch] of [[3, 'YES'], [4, 'NO']]) {
+      checks.push({ what: `2018 ${q} ${ch}: sum of the canvass county rows vs its Total row (canvass page ${pg})`, ours: s(i), official: +tot[i] });
+      b.add({ y: 2018, el: E.el, o: 'b', d: null, jur: null, sp: false, primary: null, party: '', votes: +tot[i], name: ch, office: q, src });
+    }
+  }
+  sources[2018].push({ url: U + E.sw[0], label: E.sw[2] + ' (statewide ballot questions, pages 14-17)' });
+  notes.push({ y: 2018, text: 'The 2018 General Election precinct file has no ballot questions; the four statewide questions (LR-128, LR-129, I-185, I-186) are from the 2018 Statewide General Election Canvass, pages 14-17, with the Total row as printed.' });
 }
 
 write(st, { authority: 'Montana Secretary of State, Elections and Voter Services', sources, contests: b.contests(), checks, notes });
