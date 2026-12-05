@@ -235,6 +235,73 @@ for (const r of recounts.values()) if (!r.used) throw new Error('recount not mat
   sources[2024].set('winner listing', { label, url });
 }
 
+// 2026 General Election: Justices of the Peace and town/city/school ballot questions. Not in the Elections Database; the SoS
+// 2026 General Election winner listing (a PDF, the only form published) carries them after the county offices. Read with
+// pdftotext -raw (one record per candidate / answer). No totals are stated, so these carry no checks. Seats per town: the winners the
+// listing marks with a check mark in the town.
+{
+  const url = RC + '2026_general_election_winner_listing.pdf';
+  const el = events.get('327');
+  const lines = execFileSync('pdftotext', ['-raw', '-enc', 'UTF-8', get(ST, url), '-'], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true }).split(/\r?\n/).map(l => l.trim());
+  const label = 'Vermont Secretary of State, 2026 General Election winner listing (PDF)';
+  // drop each page's header and footer
+  // the listing prints a check mark before each winner (alone on its line when the name wraps)
+  const body = [], won = new Set(); let pend = false;
+  for (let l of lines) {
+    if (/^✔/.test(l)) { l = l.replace(/^✔\s*/, ''); pend = true; }
+    if (l && pend) { won.add(body.length); pend = false; }
+    if (/^Office of the Secretary of State \|/.test(l) || /^\d+\/\d+\/\d{4} Page \d+ of \d+$/.test(l) || /^WINNER LISTING$/.test(l) || /^Election Name:/.test(l) || /^Winner Name on Ballot/.test(l) || !l) continue;
+    body.push(l);
+  }
+  const jpAt = body.indexOf('JUSTICE OF THE PEACE'); if (jpAt < 0) throw new Error('2026 winner listing: no JP section');
+  const VOTE = /(?:^|\s)([\d,]+) (\d+\.\d+)%$/;
+
+  const PARTY = /\b(REPUBLICAN|DEMOCRATIC|INDEPENDENT|UNKNOWN|PROGRESSIVE|LIBERTARIAN|DEM\/PROG|DEM\/REP|REP\/DEM)\b/;
+  // JP records: name, party, town, address (first line with a digit), optional phone, votes. A few records carry only name,
+  // town and votes (no party, no address); their town is matched against the towns of the other records.
+  const yesAt = body.findIndex((l, i) => i > jpAt && /^(YES|NO)(\s|$)/.test(l));
+  let k = yesAt; while (k > jpAt && !VOTE.test(body[k - 1])) k--; // the section's last record ends at the last votes line before the first answer
+  const raw = []; let buf = [], start = 0;
+  for (let i = jpAt + 1; i < k; i++) { const l = body[i]; if (!buf.length) start = i; buf.push(l); if (VOTE.test(l)) { buf.win = won.has(start); raw.push(buf); buf = []; } }
+  if (buf.length) throw new Error('2026 JP section ended mid-record: ' + buf.join(' / '));
+  // the PDF wraps a few long town names mid-word ("LONDONDERR Y"): a one- or two-letter tail rejoins its word
+  const fixTown = t => t.replace(/(\S{6,}) ([A-Z]{1,2})$/, '$1$2');
+  const jps = [], bare = [];
+  for (const r of raw) {
+    const m = VOTE.exec(r[r.length - 1]); r[r.length - 1] = r[r.length - 1].replace(VOTE, '').trim(); if (!r[r.length - 1]) r.pop();
+    const ai = r.findIndex((x, i) => i > 0 && (/\d/.test(x) || /^P\.?\s?O\.? BOX/i.test(x)));
+    const head = r.slice(0, ai < 0 ? r.length : ai).join(' ').replace(/-\s+/g, '-').replace(/\s+/g, ' ');
+    const pm = PARTY.exec(head);
+    if (pm) jps.push({ name: head.slice(0, pm.index).trim(), party: pm[1], town: fixTown(head.slice(pm.index + pm[0].length).trim()), votes: num(m[1]), win: r.win });
+    else bare.push({ head, votes: num(m[1]), win: r.win });
+  }
+  const towns = [...new Set(jps.map(r => r.town))].sort((a, b) => b.length - a.length);
+  for (const r of bare) {
+    const t = towns.find(t => r.head.endsWith(' ' + t)); if (!t) throw new Error('2026 JP record without party or known town: ' + r.head);
+    jps.push({ name: r.head.slice(0, -t.length).trim(), party: '', town: t, votes: r.votes, win: r.win });
+  }
+  const cnt = new Map(); for (const r of jps) if (r.win) cnt.set(r.town, (cnt.get(r.town) || 0) + 1);
+  for (const r of jps) {
+    if (!r.name || !r.town) throw new Error('2026 JP record incomplete: ' + JSON.stringify(r));
+    b.add({ y: 2026, el, o: 'k', office: 'Justice of the Peace', jur: r.town, mag: cnt.get(r.town) || 1, name: r.name, party: r.party, votes: r.votes, src: { url, label: `${label}, Justice of the Peace, ${r.town}` } });
+  }
+  // municipal questions: question text, then YES / NO lines (town may wrap onto its own lines), each with votes and percent
+  const qs = body.slice(k); let q = [], ans = null, qn = 0;
+  for (let i = 0; i < qs.length; i++) {
+    const l = qs[i], m = /^(YES|NO)\b\s*(.*)$/.exec(l);
+    if (m && (VOTE.test(l) || /^(YES|NO)$/.test(l))) {
+      // gather up to the votes line
+      let t = l; while (!VOTE.test(t) && i + 1 < qs.length) t += ' ' + qs[++i];
+      const mm = /^(YES|NO)\s+(.+?)\s+([\d,]+) (\d+\.\d+)%$/.exec(t); if (!mm) throw new Error('2026 muni answer unparsed: ' + t);
+      if (q.length) { qn++; ans = { d: q.join(' ').replace(/\s+/g, ' ').trim() }; q = []; }
+      b.add({ y: 2026, el, o: 'b', office: 'Municipal Question', jur: fixTown(mm[2]), d: ans.d, name: mm[1], votes: num(mm[3]), src: { url, label: `${label}, municipal questions, ${mm[2]}` } });
+    } else q.push(l);
+  }
+  if (q.length) throw new Error('2026 muni questions: trailing text without answers');
+  console.log(`VT 2026 winner listing: ${jps.length} JP records in ${cnt.size} towns, ${qn} municipal questions`);
+  sources[2026].set('winner listing', { label, url });
+}
+
 sources[2020].set('canvass', { label: 'Vermont Canvassing Committee, Official Report, United States and Vermont Statewide Offices, General Election, November 3, 2020', url: CANVASS_2020 });
 sources[2020].set('winner listing', { label: 'Vermont Secretary of State, 2020 General Election winner listing (xlsx)', url: WL2020 });
 
@@ -250,3 +317,5 @@ const contests = b.contests();
 }
 
 write(ST, { authority: 'Vermont Secretary of State, Elections Division', sources: Object.fromEntries(Object.entries(sources).map(([y, m]) => [y, [...m.values()]])), contests, checks, notes });
+
+

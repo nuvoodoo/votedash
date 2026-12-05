@@ -11,10 +11,11 @@
 // The agency's bulk Data Download (ExportData/GetExportPublicDownloadData) covers filing years 2014-2025 only and is keyed
 // by filing entity and filing year, not by registration (cycle); it carries no employer/occupation either. The per-
 // registration search above covers every cycle, so all cycles are read from it.
-// Filers: every registration whose office type is the agency's General Assembly (OTGA: State Senator, State
-// Representative) or Statewide (OTSTW) and whose election cycle is 2016 or later; one record per registration, cycle =
-// the registration's election cycle as the agency names it. County offices (OTCOU: probate and assistant judges, state's
-// attorneys, sheriffs, high bailiffs) are not state offices in the agency's own coding and are left to a county import.
+// Filers: EVERY registration the agency lists whose election cycle (or filing year) is 2016 or later, one record per
+// registration, cycle = the registration's election cycle as the agency names it: every candidate registration (General
+// Assembly OTGA, Statewide OTSTW, Federal OTFED, and the local OTLOC and county OTCOU candidacies, marked local: true) from
+// GetCandidateDetails, and every committee registration (PACs, independent expenditure PACs, legislative leadership PACs,
+// public question committees, political party committees) from PublicFilerDetails/GetCommitteeDetails. Nothing is set aside.
 // Checks (per registration with a filed report): monetary contributions and loans summed from the itemized transactions =
 // stated cycle-to-date monetary contributions; in-kind summed = stated cycle-to-date in-kind contributions; monetary and
 // in-kind expenditures likewise; candidate list totals = summary cumulative totals; latest report: beginning balance +
@@ -71,6 +72,8 @@ async function pool(list, fn) {
   return res;
 }
 
+// short forms the roster uses for the full first name a registration is filed under (matched with the same last name, office and town rules)
+const NICK = { DAVE: ['DAVID'], DEBBIE: ['DEBORAH', 'DEBRA'], TOM: ['THOMAS'], MIKE: ['MICHAEL'], JOE: ['JOSEPH'], BECCA: ['REBECCA'], KATE: ['KATHERINE', 'KATHRYN', 'CATHERINE'], SANDY: ['SANDRA'], BOB: ['ROBERT'], BILL: ['WILLIAM'], TEDDY: ['EDWARD', 'THEODORE'], JACK: ['JOHN'], MARTY: ['MARTHA', 'MARTIN'], GINNY: ['VIRGINIA'], TONY: ['ANTHONY'], CHARLIE: ['CHARLES'], KEVIN: ['KEVIN'] };
 // roster links: registration guid -> roster member
 function links(roster, regs) {
   const byGuid = new Map(), notes = [];
@@ -79,7 +82,7 @@ function links(roster, regs) {
   for (const p of roster) {
     const { first, last } = nameKey(p), offs = OFFICE[p.office] || [];
     // first name as filed, or the filed first name beginning with the roster's short form (Phil -> PHILIP)
-    const hits = regs.filter(c => { const f = fold(c.firstName).split(' ')[0]; return offs.includes(c.office) && fold(c.lastName).split(' ').includes(last) && (f === first || (first.length >= 3 && f.startsWith(first))); });
+    const hits = regs.filter(c => { const f = fold(c.firstName).split(' ')[0]; return offs.includes(c.office) && fold(c.lastName).split(' ').includes(last) && (f === first || (first.length >= 3 && f.startsWith(first)) || (NICK[first] || []).includes(f)); });
     const anchors = hits.filter(c => ANCHOR.test(c.electionCycle));
     const towns = new Set(anchors.map(c => fold(c.town)).filter(Boolean));
     // two different towns of residence in the same cycle under one name and office could be two people
@@ -98,9 +101,13 @@ const place = t => [t.city || t.sourceCity, t.stateCode || t.sourceState].filter
 async function main() {
   const roster = JSON.parse(fs.readFileSync(ROSTER, 'utf8'));
   const all = await pages('PublicFilerDetails/GetCandidateDetails', {}, 'candidates');
-  const regs = all.filter(c => /^(OTGA|OTSTW)$/.test(c.officeType) && +String(c.electionCycle).slice(0, 4) >= 2016);
-  console.log(all.length, 'registrations;', regs.length, 'state-office registrations for cycles 2016+');
-  const { byGuid, notes: linkNotes } = links(roster, regs);
+  const inScope = c => +String(c.electionCycle).slice(0, 4) >= 2016 || +c.filingYear >= 2016;
+  const cands = all.filter(inScope).map(c => ({ ...c, kind: 'cand', name: c.filerName, officeLabel: c.office, local: /^(OTLOC|OTCOU)$/.test(c.officeType) || undefined }));
+  const allCom = await pages('PublicFilerDetails/GetCommitteeDetails', {}, 'committees');
+  const comms = allCom.filter(inScope).map(c => ({ ...c, kind: 'comm', name: c.committeeName, officeLabel: [c.filerTypeDesc, c.committeeSubType].filter(Boolean).join(' - ') }));
+  const regs = [...cands, ...comms];
+  console.log(all.length, 'candidate and', allCom.length, 'committee registrations;', cands.length, 'candidate and', comms.length, 'committee registrations for cycles 2016+');
+  const { byGuid, notes: linkNotes } = links(roster, cands.filter(c => /^(OTGA|OTSTW)$/.test(c.officeType)));
 
   const data = await pool(regs, async c => {
     const g = c.registrationGuid;
@@ -123,8 +130,8 @@ async function main() {
   regs.forEach((c, i) => {
     const { sum, reps, con, exp } = data[i], g = c.registrationGuid, p = byGuid.get(g);
     const cyc = String(c.electionCycle).replace(/\s+/g, ' ').trim();
-    const who = p ? p.id : c.filerName, tag = `${c.filerName} (${c.office}, ${cyc})`;
-    const disc = reps.filter(r => r.reportType === 'Campaign Finance Disclosure Report');
+    const who = p ? p.id : c.name, tag = `${c.name} (${c.officeLabel}, ${cyc})`;
+    let disc = reps.filter(r => r.reportType === 'Campaign Finance Disclosure Report'); if (!disc.length) disc = reps.filter(r => r.startDate && r.endDate);
     const latest = sum && sum.filerReportGuid ? reps.find(r => r.filerReportGuid === sum.filerReportGuid) : null;
 
     let mon = 0, ink = 0, emon = 0, eink = 0;
@@ -157,18 +164,21 @@ async function main() {
     nCon += contributors.length; nPay += pay.length;
     const starts = disc.map(r => String(r.startDate || '').slice(0, 10)).filter(Boolean).sort();
     const ends = disc.map(r => String(r.endDate || '').slice(0, 10)).filter(Boolean).sort();
-    filers.push({ rec: g, name: c.filerName, office: c.office, district: p ? p.district || null : null, party: c.party || null,
-      committee: `${c.filerName} (candidate, ${cyc})`, id: p ? p.id : null, cycle: cyc,
+    filers.push({ rec: g, name: c.name, office: c.officeLabel, district: p ? p.district || null : null, party: c.party || null,
+      ...(c.kind === 'comm' ? { type: c.officeLabel } : {}), ...(c.local ? { local: true } : {}),
+      committee: `${c.name} (${c.kind === 'cand' ? 'candidate' : c.officeLabel}, ${cyc})`, id: p ? p.id : null, cycle: cyc,
       from: starts[0] || null, to: latest && latest.endDate ? latest.endDate.slice(0, 10) : (ends[ends.length - 1] || null),
       raised: money(cents(c.totalRaised)), spent: money(cents(c.totalSpent)), cash: sum && sum.filerReportGuid ? money(cents(sum.endBalance)) : null,
       top: contributors.slice(0, 10).map(e => [e[0], e[1]]), contributors, payees: pay,
-      src: { url: `${SITE}/public/cf/candidateprofile?guid=${g}`, label: `Vermont Secretary of State campaign finance, ${c.filerName} (${c.office}, ${cyc})` } });
+      src: { url: `${SITE}/public/cf/candidateprofile?guid=${g}`, label: `Vermont Secretary of State campaign finance, ${c.name} (${c.officeLabel}, ${cyc})` } });
   });
 
   const notes = [
     'The agency publishes no legislative district for a candidate registration; district is filled only for registrations linked to a current officeholder.',
     'Officeholder links: office + first and last name, anchored on the 2024 and 2026 general election registrations; earlier cycles linked only with the same town of residence.',
     'Contributors exclude the agency\'s "Under Threshold - Name Withheld" lump lines (still counted in raised). Loans are listed under the lender. The agency publishes no employer or occupation.',
+    'Every registration in the agency\'s candidate and committee lists for cycles 2016 and later ships: state, federal, county and local candidates (local and county candidacies marked local), PACs, independent expenditure PACs, legislative leadership PACs, public question committees and political party committees.',
+    'Officeholder roster names are matched to filed first names also through common short forms (Dave/David, Mike/Michael, Tom/Thomas and the like), with the same last name, office and town rules.',
     'cash = ending balance on the registration\'s latest filed report; null when no report is filed.',
   ];
   if (linkNotes.length) console.log('not linked:', linkNotes.join('; '));
