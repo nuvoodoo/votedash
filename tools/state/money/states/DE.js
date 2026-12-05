@@ -1,6 +1,8 @@
 'use strict';
 // Delaware — Department of Elections, Campaign Finance Reporting System (CFRS), cfrs.elections.delaware.gov.
-//  * "View Filed Reports" (candidate committees, State Office): every filed report since 2015 with its PDF; the PDF's
+//  * "View Filed Reports" (every committee type: candidate committees for state, county, municipal and school board
+//    offices, political action committees, political committees, third-party advertisers): every filed report since 2015
+//    with its PDF; the PDF's
 //    "Statement of Account Balance" states the period's beginning balance, Schedule A receipts, in-kind, loans,
 //    reimbursements, receipt subtotal, expenditures and ending balance.
 //  * "View Contributions" and "View Expenditures" searches + CSV export: itemized receipts (with the filing period they
@@ -44,8 +46,15 @@ const range = y => [`01%2F01%2F${y}`, y === LAST_YEAR ? encodeURIComponent(TODAY
 // The CSV exports are never quoted (commas inside values are written as double spaces) and names carry stray "
 // characters, so rows are split on commas; the header ends with a comma the rows do not have.
 function table(f) {
-  const lines = L.text(f).split(/\r?\n/).filter(Boolean).map(l => l.split(','));
-  const h = lines[0].map(s => s.trim()); if (h[h.length - 1] === '') h.pop();
+  const raw = L.text(f).split(/\r?\n/).filter(Boolean).map(l => l.split(','));
+  const h = raw[0].map(s => s.trim()); if (h[h.length - 1] === '') h.pop();
+  // a field that contains a line break (an address typed over two lines) spreads one record over several lines
+  const lines = [raw[0]];
+  for (let i = 1; i < raw.length; i++) {
+    let x = raw[i];
+    while (x.length < h.length && i + 1 < raw.length) { const nx = raw[++i]; x = [...x.slice(0, -1), x[x.length - 1] + ' ' + nx[0], ...nx.slice(1)]; }
+    lines.push(x);
+  }
   const rows = []; let bad = 0;
   for (const x of lines.slice(1)) { if (x[x.length - 1] === '' && x.length === h.length + 1) x.pop(); if (x.length !== h.length) { bad++; continue; } rows.push(Object.fromEntries(h.map((k, i) => [k, x[i]]))); }
   if (bad) throw new Error(`${bad} rows with an unexpected field count in ${f}`);
@@ -65,23 +74,23 @@ function expenditures(y) {
   const [a, b] = range(y);
   return table(cached(`expenditures/${y}.csv`, () => {
     fresh(); curl([`${SITE}/Public/ViewExpenses?theme=vista`]);
-    post('OtherSearch', `hdnTP=&ddlPayeeType=&txtPayeeLastName=&txtPayeeFirstName=&txtStreet=&txtTown=&ddlState=&txtZipCode=&txtZipExt=&txtCommitteeID=&ddlExpenCategory=&ddlExpensePurpose=&MemberId=&txtRegistrant=&CommitteeType=01&dtStartDate=${a}&dtEndDate=${b}&txtAmountfrom=&txtAmountto=&hdnFixedAssets=&FilingYear=&FilingPeriodName=&Submit=Search`, 'ViewExpenses');
+    post('OtherSearch', `hdnTP=&ddlPayeeType=&txtPayeeLastName=&txtPayeeFirstName=&txtStreet=&txtTown=&ddlState=&txtZipCode=&txtZipExt=&txtCommitteeID=&ddlExpenCategory=&ddlExpensePurpose=&MemberId=&txtRegistrant=&CommitteeType=&dtStartDate=${a}&dtEndDate=${b}&txtAmountfrom=&txtAmountto=&hdnFixedAssets=&FilingYear=&FilingPeriodName=&Submit=Search`, 'ViewExpenses');
     return curl([`${SITE}/Public/ExportExpensestoCsv?page=1&orderBy=~&filter=~&theme=vista`]);
   }));
 }
 
 // ---- every filed report of a State Office candidate committee filed since 2015 (grid pages of 500)
 function filedReports() {
-  const read = n => { const f = path.join(DIR, 'reports', `so-${n}.html`); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null; };
+  const read = n => { const f = path.join(DIR, 'reports', `all-${n}.html`); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null; };
   const total = h => +(/total:(\d+)/.exec(h) || [])[1];
   const pagesOf = h => Math.ceil(total(h) / 500);
   let h = read(0);
   if (!h || Array.from({ length: pagesOf(h) }, (_, i) => i + 1).some(n => !read(n))) {
     fs.mkdirSync(path.join(DIR, 'reports'), { recursive: true });
     fresh(); curl([`${SITE}/Public/ViewFiledReports?theme=vista`]);
-    h = post('ViewFiledReports', `hdnIsAdmin=&hdnViewCurrent=&hdnFilingPeriodName=&hdnTP=&txtCommitteeID=&MemberId=0&txtCommitteeName=&hdnCommitteeName=&hdnReportName=&FilingPeriodName=&ReportName=&dtStartDate=01%2F01%2F${FIRST_YEAR}&dtEndDate=${encodeURIComponent(TODAY)}&dtCloseStartDate=&dtCloseEndDate=&ddlElectiontype=&ddljurisdiction=&CommitteeType=01&ddlOffice=SO&ddlCounty=&ddlOfficeSought=&hdnddlOffice=SO&hdnddlCounty=&hdnddlOfficeSought=&hdnddljurisdiction=&btnSearch=Search`).toString();
-    fs.writeFileSync(path.join(DIR, 'reports', 'so-0.html'), h);
-    for (let n = 1; n <= pagesOf(h); n++) fs.writeFileSync(path.join(DIR, 'reports', `so-${n}.html`), curl([`${SITE}/Public/_ViewFiledReports?Grid-page=${n}&Grid-size=500&theme=vista`]));
+    h = post('ViewFiledReports', `hdnIsAdmin=&hdnViewCurrent=&hdnFilingPeriodName=&hdnTP=&txtCommitteeID=&MemberId=0&txtCommitteeName=&hdnCommitteeName=&hdnReportName=&FilingPeriodName=&ReportName=&dtStartDate=01%2F01%2F${FIRST_YEAR}&dtEndDate=${encodeURIComponent(TODAY)}&dtCloseStartDate=&dtCloseEndDate=&ddlElectiontype=&ddljurisdiction=&CommitteeType=&ddlOffice=&ddlCounty=&ddlOfficeSought=&hdnddlOffice=&hdnddlCounty=&hdnddlOfficeSought=&hdnddljurisdiction=&btnSearch=Search`).toString();
+    fs.writeFileSync(path.join(DIR, 'reports', 'all-0.html'), h);
+    for (let n = 1; n <= pagesOf(h); n++) fs.writeFileSync(path.join(DIR, 'reports', `all-${n}.html`), curl([`${SITE}/Public/_ViewFiledReports?Grid-page=${n}&Grid-size=500&theme=vista`]));
   }
   const out = [];
   for (let n = 1; n <= pagesOf(h); n++) {
@@ -91,7 +100,7 @@ function filedReports() {
       if (td.length < 9) continue;
       const dl = /downloadReport\(&#39;([^&]+)&#39;,&#39;(\d+)&#39;,&#39;(\d+)&#39;\)/.exec(td[1]);
       const clean = s => s.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim();
-      out.push({ period: clean(td[0]), method: clean(td[1]), cfid: clean(td[2]), committee: clean(td[3]), filed: iso(clean(td[5])), year: +clean(td[6]), office: clean(td[7]), status: clean(td[8]), file: dl && dl[1], member: dl && dl[2], cal: dl && dl[3] });
+      out.push({ period: clean(td[0]), method: clean(td[1]), cfid: clean(td[2]), committee: clean(td[3]), ctype: clean(td[4]), filed: iso(clean(td[5])), year: +clean(td[6]), office: clean(td[7]), status: clean(td[8]), file: dl && dl[1], member: dl && dl[2], cal: dl && dl[3] });
     }
   }
   if (out.length !== total(h)) throw new Error(`filed reports grid rows ${out.length} vs total ${total(h)}`);
@@ -100,16 +109,25 @@ function filedReports() {
 
 const reportUrl = r => `${SITE}/Public/FiledReports?FileName=${encodeURIComponent(r.file)}&CommitteeID=${r.member}&FilingCalendarID=${r.cal}`;
 function readReport(r) {
-  let f;
-  try { f = cached(path.join('pdf', r.file), () => curl([reportUrl(r)])); } catch (e) { return { bad: 'report file could not be downloaded' }; }
-  let t; try { t = L.pdf(f, 1, 4); } catch (e) { return { bad: 'report file is not a readable PDF' }; }
+  // DE_prefetch.js caches each report's first four pages as text (txt/{file}.txt)
+  const tf = path.join(DIR, 'txt', r.file + '.txt');
+  let t;
+  if (fs.existsSync(tf)) t = fs.readFileSync(tf, 'utf8');
+  else {
+    let f;
+    try { f = cached(path.join('pdf', r.file), () => curl([reportUrl(r)])); } catch (e) { return { bad: 'report file could not be downloaded' }; }
+    try { t = L.pdf(f, 1, 4); } catch (e) { return { bad: 'report file is not a readable PDF' }; }
+  }
   const per = /REPORTING PERIOD START\s*:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s+REPORTING PERIOD END\s*:\s*(\d{1,2}\/\d{1,2}\/\d{4})/.exec(t.replace(/\s+/g, ' '));
   const i = t.indexOf('STATEMENT OF ACCOUNT BALANCE');
   if (!per || i < 0) return { bad: 'report has no machine-readable statement of account balance (scanned or different form)' };
-  const seg = t.slice(i, t.indexOf('Page ', i));
-  const amt = [...seg.matchAll(/\$\s?(-?[\d,]+\.\d\d)|\(\$?([\d,]+\.\d\d)\)/g)].map(m => m[1] != null ? cents(m[1]) : -cents(m[2]));
-  if (amt.length < 12) return { bad: `statement of account balance has ${amt.length} amounts` };
-  const [begin, A, B, C, D, E, F, G, H, I, J, end] = amt;
+  // DE_stmt.py matched each amount to its labelled row by position (pdftotext puts the amount column out of line order);
+  // an amount the form leaves "N/A" (nothing on that schedule) is zero
+  let sm; try { sm = JSON.parse(fs.readFileSync(path.join(DIR, 'stmt', r.file + '.json'), 'utf8')); } catch (e) { return { bad: 'statement of account balance not read' }; }
+  if (sm.bad) return { bad: 'statement of account balance: ' + sm.bad };
+  const gone = ['begin', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'end'].filter(k => sm[k] == null);
+  if (gone.length) return { bad: 'statement of account balance prints no amount for ' + gone.join(', ') };
+  const { begin, A, B, C, D, E, F, G, H, I, J, end } = sm;
   const lines = t.split(/\r?\n/);
   const k = lines.findIndex(l => /CANDIDATE SIGNATURE/.test(l));
   let cand = ''; for (let j = k - 1; j >= 0 && !cand; j--) if (lines[j].trim()) cand = lines[j].trim();
@@ -142,7 +160,7 @@ function main() {
   console.log(grid.length, 'filed reports');
   // latest filing per committee + report (FilingCalendarID): most recent filed date; same-day refilings by print time
   const byKey = new Map(); for (const r of grid) { if (!r.file) continue; const k = r.cfid + '|' + r.cal; const a = byKey.get(k) || []; a.push(r); byKey.set(k, a); }
-  const reps = [];
+  const reps = [], notes = [];
   let n = 0;
   for (const [, a] of byKey) {
     const maxd = a.map(r => r.filed).sort().pop();
@@ -157,29 +175,41 @@ function main() {
   // itemized rows
   const con = new Map(), exp = new Map();
   for (let y = FIRST_YEAR; y <= LAST_YEAR; y++) {
-    for (const x of contributions(y)) { if (!x.CF_ID.startsWith('01')) continue; const a = con.get(x.CF_ID) || []; a.push(x); con.set(x.CF_ID, a); }
+    for (const x of contributions(y)) { const a = con.get(x.CF_ID) || []; a.push(x); con.set(x.CF_ID, a); }
     for (const x of expenditures(y)) { const id = x['CF ID']; const a = exp.get(id) || []; a.push(x); exp.set(id, a); }
+  }
+
+  // third-party advertisers: the contributions export carries none of their receipts, so Schedule A of each report PDF is
+  // read instead (DE_scha.js -> raw/DE/scha/{file}.json) and enters as the same itemized rows
+  for (const r of reps) {
+    if (!/third|3rd/i.test(r.ctype)) continue;
+    let s; try { s = JSON.parse(fs.readFileSync(path.join(DIR, 'scha', r.file + '.json'), 'utf8')); } catch (e) { continue; }
+    if (s.bad) { notes.push(`${r.committee} (${r.cfid}), ${r.period}: Schedule A not read (${s.bad}); ${reportUrl(r)}`); continue; }
+    const one = nm => { const h = nm.length / 2; return nm.length % 2 === 0 && nm.slice(0, h).trim() === nm.slice(h).trim() ? nm.slice(0, h).trim() : nm; };
+    const rows = s.rows.map(x => ({ name: one(sp(x.name)), place: sp(x.addr), amt: x.amt })).concat(s.small ? [{ name: 'Total of Contributions not exceeding $100', place: '', amt: s.small }] : []);
+    for (const x of rows) { const a = con.get(r.cfid) || []; a.push({ CF_ID: r.cfid, 'Filing Period': r.period, 'Contribution Type': 'Check', 'Contribution Amount': String(x.amt / 100), 'Contributor Name': x.name, 'Contributor City': x.place, 'Contributor State': '', 'Contributor Type': '', 'Employer Name': '', 'Employer Occupation': '' }); con.set(r.cfid, a); }
   }
 
   // one filer record per committee per election cycle
   const groups = new Map();
   for (const r of reps) { const k = r.cfid + '|' + cycleOf(r.year); const g = groups.get(k) || []; g.push(r); groups.set(k, g); }
   for (const r of noFile) { const k = r.cfid + '|' + cycleOf(r.year); if (!groups.has(k)) groups.set(k, []); }
-  const filers = [], checks = [], notes = [];
+  const filers = [], checks = [];
   for (const [k, g] of groups) {
     const [cfid, cyc] = k.split('|');
     const any = g[0] || noFile.find(r => r.cfid === cfid && String(cycleOf(r.year)) === cyc);
-    const m = /State Office - (.+?)(?: - District (\d+))?$/.exec(any.office) || [];
-    const office = m[1] || any.office, district = m[2] ? String(+m[2]) : null;
+    const m = /^State Office - (.+?)(?: - District (\d+))?$/.exec(any.office) || [];
+    const office = m[1] || any.office || any.ctype, district = m[2] ? String(+m[2]) : null;
     const read = g.filter(r => !r.bad).sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
     const unread = g.filter(r => r.bad);
     const cand = (read.find(r => r.cand) || {}).cand || '';
     const name = cand || any.committee;
-    const id = link(office, district, [any.committee, cand]);
+    const id = m[1] ? link(office, district, [any.committee, cand]) : null;
     const who = id || name;
     const label = `${cyc} cycle`;
     for (const r of unread) notes.push(`${any.committee} (${cfid}), ${r.period}: ${r.bad}; ${reportUrl(r)}`);
     let prev = null;
+    const c0 = checks.length;
     for (const r of read) {
       const tag = `${label}, ${r.period} (${r.from}..${r.to})`;
       checks.push({ who, what: `${tag}: beginning + receipts − expenditures = ending balance`, ours: usd(r.begin + r.E - r.J), official: usd(r.end) });
@@ -191,6 +221,7 @@ function main() {
       checks.push({ who, what: `${tag}: itemized in-kind receipts = Schedule C-1 total`, ours: usd(items.filter(x => x['Contribution Type'] === 'In-Kind').reduce((s, x) => s + cents(x['Contribution Amount']), 0)), official: usd(r.B) });
       prev = r;
     }
+    for (const c of checks.slice(c0)) c.rec = k;
     // contributors: every itemized receipt reported on this cycle's reports (by filing period), as filed
     const periods = new Set(g.map(r => tokens(r.period)));
     const items = (con.get(cfid) || []).filter(x => periods.has(tokens(x['Filing Period'])));
@@ -216,7 +247,7 @@ function main() {
     const complete = read.length && !unread.length;
     const last = read[read.length - 1];
     filers.push({
-      name, office, district, party: null, committee: any.committee, cfid, id, cycle: label,
+      rec: k, name, office, district, party: null, committee: any.committee, ctype: any.ctype, cfid, id, cycle: label,
       from: read.length ? read[0].from : null, to: last ? last.to : null,
       raised: complete ? usd(read.reduce((s, r) => s + r.E, 0)) : null, spent: complete ? usd(read.reduce((s, r) => s + r.J, 0)) : null, cash: last && complete ? usd(last.end) : null,
       reports: g.length, unreadable: unread.length || undefined,
@@ -239,4 +270,5 @@ function main() {
   });
 }
 
-main();
+module.exports = { contributions, expenditures, FIRST_YEAR, LAST_YEAR };
+if (require.main === module) main();
