@@ -1,5 +1,5 @@
 'use strict';
-// Louisiana — Board of Ethics / Ethics Administration Program, campaign finance (www.ethics.la.gov/CampaignFinanceSearch).
+// Louisiana - Board of Ethics / Ethics Administration Program, campaign finance (www.ethics.la.gov/CampaignFinanceSearch).
 //  * Advanced Search of Campaign Finance E-Filers (SearchByNameAdv.aspx -> SearchResultsAdv.aspx): every electronic filer,
 //    one row per filer, election date and office as filed. Clicking a name posts back and redirects to the filer's page
 //    (ViewEFiler.aspx?FilerID=...), which lists every report: form, report type, Election Date (the agency's grouping of
@@ -208,6 +208,11 @@ function parseFiler(id) {
 const pdfUrl = n => `${SITE}ShowEFormPDF.aspx?Save=PDF&ReportID=${n}`;
 const pdfFile = n => path.join(DIR, 'pdf', Math.floor(n / 1000) + '', n + '.pdf');
 const isPdf = f => { const b = Buffer.alloc(5); const fd = fs.openSync(f, 'r'); fs.readSync(fd, b, 0, 5, 0); fs.closeSync(fd); return b.toString() === '%PDF-'; };
+// periodic reports with itemized schedules: F102 candidate, F202 committee, F300 proposition/recall, F305 other person;
+// the special-report forms (103, 104, 203, 204, 301, 306, 307) repeat activity the next periodic report carries.
+// Only F102 and F202 are read for a Summary Page; F300/F305 ship their itemized contributors and payees.
+const PERIODIC = ['F102', 'F202', 'F300', 'F305'];
+const SUMMARY = ['F102', 'F202'];
 const LINES = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18'];
 function parseSummary(n) {
   let t;
@@ -231,11 +236,32 @@ function parseSummary(n) {
   return out;
 }
 
+// Committee's Report (Form 202) Summary Page, lines 1-20 (3a/3b on the newer form). The page's amounts are read in the
+// order the agency's pdf lays them out (pdftotext -raw): receipts 1-8, disbursements 9-16, financial summary 17-20.
+function parseSummary202(n) {
+  let t;
+  try { t = execFileSync('pdftotext', ['-raw', '-l', '12', pdfFile(n), '-'], { encoding: 'utf8', maxBuffer: 1 << 28, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); }
+  catch (e) { return { err: 'pdftotext failed' }; }
+  const bar = /\*(\d+)\*/.exec(t) || /Report Number:\s*(\d+)/.exec(t);
+  if (!bar || bar[1] !== String(n)) return { err: 'report number on pdf ' + (bar && bar[1]) };
+  const a = t.search(/SUMMARY PAGE\s*\n\s*RECEIPTS/); if (a < 0) return { err: 'no summary page' };
+  const b = t.indexOf('SUMMARY PAGE (continued)', a);
+  const seg = t.slice(a, b > 0 ? b : undefined);
+  const amts = [...seg.matchAll(/\$\s*(\(?-?\s*[\d,]*\.\d\d\)?)/g)].map(m => cents(m[1]));
+  const split3 = /\n\s*3a\./.test(seg) && /\n\s*3b\./.test(seg);
+  const want = split3 ? 21 : 20;
+  if (amts.length !== want) return { err: `summary page: ${amts.length} amounts, expected ${want}` };
+  const v = split3 ? [amts[0], amts[1], amts[2] + amts[3], ...amts.slice(4)] : amts;
+  const out = {};
+  for (let i = 1; i <= 20; i++) out['l' + i] = v[i - 1];
+  return out;
+}
+
 // ---------- stage 4: itemized rows of the downloadable files (quoted CSV, fields may hold line breaks)
 async function streamCsv(file, onRow) {
   const s = fs.createReadStream(file, { encoding: 'latin1', highWaterMark: 1 << 20 });
   let head = null, row = [], cur = '', q = 0, prev = '';
-  const end = () => { row.push(cur); cur = ''; if (!head) head = row.map(x => x.replace(/^ï»¿/, '').trim()); else if (row.length > 1 || row[0] !== '') onRow(Object.fromEntries(head.map((k, i) => [k, row[i] == null ? '' : row[i]]))); row = []; };
+  const end = () => { row.push(cur); cur = ''; if (!head) head = row.map(x => x.replace(/^\xEF\xBB\xBF/, '').trim()); else if (row.length > 1 || row[0] !== '') onRow(Object.fromEntries(head.map((k, i) => [k, row[i] == null ? '' : row[i]]))); row = []; };
   // q: 0 outside quotes, 1 inside, 2 just saw a quote inside quotes (closing quote or the first of a doubled one)
   for await (const chunk of s) {
     for (let i = 0; i < chunk.length; i++) {
@@ -282,8 +308,11 @@ async function main() {
     if (e.cls.some(c => c.cls === 'local')) return { cls: 'local', filed: e.texts[e.cls.findIndex(c => c.cls === 'local')] };
     return { cls: 'ambiguous', filed: e.texts[0] };
   };
-  // every filer the search lists, state and local offices alike
-  const ids = [...fe.keys()];
+  // every filer the agency lists (its e-filer list: candidates of every office, PACs, party and other committees, other
+  // persons), plus any filer id a search row resolved to
+  const lh = fs.readFileSync(path.join(DIR, 'filer-list.html'), 'latin1');
+  const listIds = JSON.parse(/"itemData":(\[[^\]]*\])/.exec(lh)[1]).map(x => x.value.trim());
+  const ids = [...new Set([...listIds, ...fe.keys()])];
   console.log(rows.length, 'search rows;', ids.length, 'filers');
 
   // filer pages
@@ -309,11 +338,11 @@ async function main() {
   const unknown = { cls: 'state', office: null, chamber: null, seat: null, filed: null };
   const scope = [];
   for (const F of filers) {
-    const els = fe.get(F.id);
+    const els = fe.get(F.id) || new Map();
     const loc = localEls(F);
     const dated = [...els.values(), ...[...loc.values()].filter(e => !els.has(e.el))].filter(e => /^\d{4}-/.test(e.el)).sort((a, b) => a.el.localeCompare(b.el));
     for (const r of F.reports) {
-      if (r.form !== 'F102' || r.sup) continue;
+      if (!PERIODIC.includes(r.form) || r.sup) continue;
       let cyc, d;
       if (/^\d{4}-\d\d-\d\d$/.test(r.el)) {
         if (r.el < FROM) continue;
@@ -335,12 +364,14 @@ async function main() {
     }
   }
   console.log(scope.length, 'Form 102 reports in scope');
-  failed = await fetchMany(scope.map(s => ({ url: pdfUrl(s.r.n), file: pdfFile(+s.r.n), check: isPdf })), 4);
+  const sscope = scope.filter(s => SUMMARY.includes(s.r.form));
+  console.log(sscope.length, 'reports with a Summary Page');
+  failed = await fetchMany(sscope.map(s => ({ url: pdfUrl(s.r.n), file: pdfFile(+s.r.n), check: isPdf })), 32);
   for (const j of failed) notes.push(`Report pdf not served by the agency: ${j.url}`);
   const sumFile = path.join(DIR, 'summaries.json');
   const sums = fs.existsSync(sumFile) ? JSON.parse(fs.readFileSync(sumFile, 'utf8')) : {};
   let parsed = 0;
-  for (const s of scope) { if (sums[s.r.n] && !sums[s.r.n].err) continue; if (!fs.existsSync(pdfFile(+s.r.n))) continue; sums[s.r.n] = parseSummary(+s.r.n); if (++parsed % 500 === 0) { console.log('parsed', parsed); fs.writeFileSync(sumFile, JSON.stringify(sums)); } }
+  for (const s of sscope) { if (sums[s.r.n] && !sums[s.r.n].err) continue; if (!fs.existsSync(pdfFile(+s.r.n))) continue; sums[s.r.n] = s.r.form === 'F202' ? parseSummary202(+s.r.n) : parseSummary(+s.r.n); if (++parsed % 500 === 0) { console.log('parsed', parsed); fs.writeFileSync(sumFile, JSON.stringify(sums)); } }
   fs.writeFileSync(sumFile, JSON.stringify(sums));
 
   // itemized rows of the reports in scope
@@ -366,16 +397,35 @@ async function main() {
     const { F, cyc, d } = g;
     const id = link.get(F.id) || null;
     const who = id || F.name;
-    const reps = g.list.map(s => ({ ...s.r, S: sums[s.r.n] || { err: 'pdf not available' } })).sort((a, b) => (a.from || '').localeCompare(b.from || '') || a.n - b.n);
+    const reps = g.list.map(s => ({ ...s.r, S: SUMMARY.includes(s.r.form) ? sums[s.r.n] || { err: 'pdf not available' } : { skip: true } })).sort((a, b) => (a.from || '').localeCompare(b.from || '') || a.n - b.n);
     let raised = 0, spent = 0, contrib = 0, ok = 0, cash = null;
     for (const r of reps) {
       const S = r.S, tag = `${cyc} LA-${r.n} (${r.type} ${r.from}..${r.to})`;
+      if (S.skip) continue;
       if (S.err) { notes.push(`${F.name} ${tag}: summary page not read (${S.err})`); continue; }
-      ok++; raised += S.l8; spent += S.l13; contrib += S.l4; cash = S.l18;
+      const is2 = r.form === 'F202';
+      ok++; raised += S.l8; spent += is2 ? S.l16 : S.l13; contrib += S.l4; cash = is2 ? S.l20 : S.l18;
       const it = items.get('LA-' + r.n) || { con: [], exp: [], loan: [] };
       const sum = (a, f) => a.filter(f).reduce((t, x) => t + cents(x.ContributionAmt || x.ExpenditureAmt || x.LoanAmt), 0);
-      const chk = (what, ours, official) => checks.push({ who, cycle: cyc, what: `${tag}: ${what}`, ours, official });
+      const chk = (what, ours, official) => checks.push({ who, rec: F.id + '|' + cyc, cycle: cyc, what: `${tag}: ${what}`, ours, official });
       const T = v => String(v || '').trim();
+      if (is2) {
+        chk('line 4 total contributions = lines 1+2+3', usd(S.l1 + S.l2 + S.l3), usd(S.l4));
+        chk('line 8 total receipts = lines 4+5+6+7', usd(S.l4 + S.l5 + S.l6 + S.l7), usd(S.l8));
+        chk('line 12 total expenditures = lines 9+10+11', usd(S.l9 + S.l10 + S.l11), usd(S.l12));
+        chk('line 16 total disbursements = lines 12+13+14+15', usd(S.l12 + S.l13 + S.l14 + S.l15), usd(S.l16));
+        chk('line 18 receipts less in-kind = line 8 - line 2', usd(S.l8 - S.l2), usd(S.l18));
+        chk('line 19 disbursements less in-kind = line 16 - line 10', usd(S.l16 - S.l10), usd(S.l19));
+        chk('funds at close (line 20) = beginning + receipts - disbursements', usd(S.l17 + S.l18 - S.l19), usd(S.l20));
+        chk('itemized Schedule A-1 contributions = line 1', usd(sum(it.con, x => T(x.ContributionType) === 'CONTRIB')), usd(S.l1));
+        chk('itemized Schedule A-2 in-kind = line 2', usd(sum(it.con, x => T(x.ContributionType) === 'IN-KIND')), usd(S.l2));
+        chk('itemized Schedule A-3 other receipts = line 5', usd(sum(it.con, x => T(x.ContributionType) === 'OTHER')), usd(S.l5));
+        chk('itemized Schedule E-1 expenditures = line 9', usd(sum(it.exp, x => T(x.Schedule) === 'E-1')), usd(S.l9));
+        chk('itemized Schedule E-2 in-kind expenditures = line 10', usd(sum(it.exp, x => T(x.Schedule) === 'E-2')), usd(S.l10));
+        chk('itemized Schedule E-3 contributions to candidates = line 11', usd(sum(it.exp, x => T(x.Schedule) === 'E-3')), usd(S.l11));
+        chk('itemized Schedule E-4 other disbursements = line 13', usd(sum(it.exp, x => T(x.Schedule) === 'E-4')), usd(S.l13));
+        continue;
+      }
       chk('line 4 total contributions = lines 1+2+3', usd(S.l1 + S.l2 + S.l3), usd(S.l4));
       chk('line 8 total receipts = lines 4+5+6+7', usd(S.l4 + S.l5 + S.l6 + S.l7), usd(S.l8));
       chk('line 13 total disbursements = lines 9+10+11+12', usd(S.l9 + S.l10 + S.l11 + S.l12), usd(S.l13));
@@ -404,7 +454,7 @@ async function main() {
     const payees = [...pm.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => [e[0], usd(e[1]), e[2], [...e[3].entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '']);
     const good = reps.filter(r => !r.S.err);
     out.push({
-      name: F.name, office: d.office, officeFiled: d.filed, district: d.seat || null, party: null, committee: null, id, cycle: cyc,
+      rec: F.id + '|' + cyc, name: F.name, type: F.kind || null, office: d.office, officeFiled: d.filed, district: d.seat || null, party: null, committee: F.kind === 'Candidate' ? null : F.name, local: d.local || undefined, id, cycle: cyc,
       from: reps[0].from, to: reps[reps.length - 1].to,
       raised: good.length ? usd(raised) : null, spent: good.length ? usd(spent) : null, cash: good.length ? usd(cash) : null, contributions: good.length ? usd(contrib) : null,
       top: contributors.filter(x => x[1] > 0).slice(0, 10).map(x => [x[0], x[1]]), contributors, payees,
@@ -414,11 +464,12 @@ async function main() {
   }
   // continuity: line 14 (beginning) = the previous report's line 18 when the periods abut
   for (const [fid, list] of byFiler) {
-    const reps = list.map(s => ({ ...s.r, S: sums[s.r.n] || {}, cyc: s.cyc })).filter(r => !r.S.err && r.from && r.to).sort((a, b) => a.from.localeCompare(b.from) || a.n - b.n);
+    const reps = list.filter(s => SUMMARY.includes(s.r.form)).map(s => ({ ...s.r, S: sums[s.r.n] || {}, cyc: s.cyc })).filter(r => !r.S.err && r.from && r.to).sort((a, b) => a.from.localeCompare(b.from) || a.n - b.n);
     for (let i = 1; i < reps.length; i++) {
       const p = reps[i - 1], c = reps[i];
-      if (nextDay(p.to) !== c.from) continue;
-      checks.push({ who: link.get(fid) || list[0].F.name, cycle: c.cyc, what: `${c.cyc} LA-${c.n} beginning funds (line 14) = LA-${p.n} funds at close (line 18)`, ours: usd(p.S.l18), official: usd(c.S.l14) });
+      if (nextDay(p.to) !== c.from || p.form !== c.form) continue;
+      const is2 = c.form === 'F202', lb = is2 ? 17 : 14, le = is2 ? 20 : 18;
+      checks.push({ who: link.get(fid) || list[0].F.name, rec: fid + '|' + c.cyc, cycle: c.cyc, what: `${c.cyc} LA-${c.n} beginning funds (line ${lb}) = LA-${p.n} funds at close (line ${le})`, ours: usd(p.S['l' + le]), official: usd(c.S['l' + lb]) });
     }
   }
   for (const n of notes.slice(0, 20)) console.log('note:', n);
