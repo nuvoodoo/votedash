@@ -44,7 +44,7 @@ function resultsPage(f) {
   const out = []; let lines = [], title = null, d = null;
   for (const m of t.replace(/<script[\s\S]*?<\/script>/gi, '').matchAll(/<h([2-5])[^>]*>([\s\S]*?)<\/h\1>|<table([^>]*)>([\s\S]*?)<\/table>/gi)) {
     if (m[2] != null) { for (const l of m[2].split(/<br\s*\/?>/i).map(html).filter(Boolean)) lines.push(l); continue; }
-    if (/noBorders/i.test(m[3])) continue;
+    if (/noBorders|Election Results Header/i.test(m[3])) continue;
     let mag = null, yesno = false, party = null, nd; const tl = [];
     for (const l of lines) {
       let mm;
@@ -63,7 +63,8 @@ function resultsPage(f) {
       if (!cells.length || cells.some(x => /^(Total|Name)$/i.test(x))) continue;
       const name = cells.find(x => x !== ''); if (name == null) continue;
       const tot = num(cells[cells.length - 2]);
-      if (/^totals?$/i.test(name)) c.total = tot; else c.rows.push([name, tot]);
+      const party = cells.filter(x => x !== '').slice(1).find(x => /^[A-Za-z]/.test(x) && !/^(NR|N\/A)$/.test(x)) || '';
+      if (/^totals?$/i.test(name)) c.total = tot; else c.rows.push([name, tot, party]);
     }
     if (c.rows.length) out.push(c);
   }
@@ -209,9 +210,49 @@ for (const e of E) {
     const mag = base.mag || 1;
     [...c.rows.values()].forEach((r, i) => {
       const name = c.q ? (c.labels ? c.labels[i] : ['FOR', 'AGAINST', 'OPTION 3'][+r.n.slice(1)]) : r.n;
-      b.add({ y: e.y, el, o: c.o, office: c.office, d: c.d, jur: c.jur, primary: c.primary, mag, name, party: r.p, votes: tot(r), writein: r.wi, src: { url: SBE + e.data + 'index.html', label: `${el} - results by county (CSV)` } });
+      // sp: the 2024 Prince George's County Council At-Large seat on the November 2024 ballot is the one the board lists as the
+      // "Prince George's Special General Election" (elections.maryland.gov/elections/archive/2024/special_primary/index.html)
+      b.add({ y: e.y, el, o: c.o, office: c.office, d: c.d, jur: c.jur, sp: e.y === 2024 && e.g === 'G' && c.jur === "Prince George's County" && /COUNCIL.*AT LARGE/i.test(c.office), primary: c.primary, mag, name, party: r.p, votes: tot(r), writein: r.wi, src: { url: SBE + e.data + 'index.html', label: `${el} - results by county (CSV)` } });
     });
   }
+}
+
+// ---- special elections (the board's special-election pages; SBE lists no others 2016-2026). Each page is the board's official
+// results page for the district / county; every row ships, the Totals row of each contest is checked.
+const PG = "Prince George's County";
+for (const s of [
+  { y: 2020, el: '2020 Special 7th Congressional Primary Election', page: 'archive/2020/results/special_primary/gen_results_2020_7_009X.html', primary: true },
+  { y: 2020, el: '2020 Special 7th Congressional General Election', page: 'archive/2020/results/special_general/gen_results_2020_3_009X.html' },
+  { y: 2024, el: "2024 Prince George's Special Primary Election", page: 'archive/2024/special_primary/primary_results/gen_results_2024_by_county_17.html', primary: true, jur: PG },
+  { y: 2025, el: "2025 Prince George's Special Primary Election", page: 'archive/2025/SP_Primary_Results/gen_results_2025_by_county_17.html', primary: true, jur: PG },
+  { y: 2025, el: "2025 Prince George's Special General Election", page: 'archive/2025/SG_General_Results/gen_results_2025_by_county_17.html', jur: PG },
+]) {
+  const url = SBE + s.page, pg = resultsPage(get(st, url, `specials/${s.y}-${s.page.replace(/[^A-Za-z0-9.]+/g, '_')}`));
+  if (!/^Official /i.test(pg.h1)) throw new Error('special page not official: ' + pg.h1);
+  (sources[s.y] = sources[s.y] || []).push({ label: pg.h1.replace(/^Official /i, 'Official '), url });
+  for (const c of pg.contests) {
+    if (!c.title) continue; // the page's own header table (links, last-updated line)
+    const cl = classify(c.title.replace(/^.* for /i, '')), party = c.party && /^non/i.test(c.party) ? 'nonpartisan' : c.party;
+    let all = 0;
+    for (const [n, v, p] of c.rows) {
+      all += v;
+      b.add({ y: s.y, el: s.el, o: s.jur ? 'k' : cl.o, office: cl.office, d: c.d ? dist(c.d) : null, jur: s.jur, sp: true, primary: s.primary ? party : null, mag: c.mag || 1, name: n, party: p, votes: v, writein: WI.test(n), src: { url, label: pg.h1 } });
+    }
+    if (c.total != null) check(`${s.el} ${c.title}${c.d ? ' District ' + c.d : ''}${party ? ' (' + party + ')' : ''} contest total`, all, c.total);
+  }
+}
+// 2022 Prince George's County Council District 8 special primary (Jan 4, 2022): the board's PDF "Official Primary Election
+// Results" (elections.maryland.gov/elections/archive/2022_special/PG_Special_Primary_Results.pdf), a text PDF whose own header reads
+// "UNOFFICIAL RESULTS" (run 01/14/22); transcribed to transcribed/PG22_special_primary_D8.csv. The special general's results are only
+// on a county-hosted PDF the county server refuses to serve (see need/MD.json).
+{
+  const url = SBE + 'archive/2022_special/PG_Special_Primary_Results.pdf', el = "2022 Prince George's Special Primary Election (District 8)";
+  const t = table(require('path').join(__dirname, '../../../../../votedash-certified-raw/MD/transcribed/PG22_special_primary_D8.csv').replace(/\\/g, '/'));
+  let all = 0, tot = null;
+  for (const x of t.rows) { const n = t.col(x, 'name'), v = num(t.col(x, 'total')); if (n === 'Total') { tot = v; continue; } all += v; b.add({ y: 2022, el, status: 'unofficial', o: 'k', office: 'COUNTY COUNCIL', d: '8', jur: PG, sp: true, primary: 'Democratic', mag: 1, name: n, party: t.col(x, 'party'), votes: v, src: { url, label: 'Special Primary Election, Summary by Canvass, Prince George\'s (PDF)' } }); }
+  check(`${el} COUNTY COUNCIL District 8 (Democratic) total, scan's printed total`, all, tot);
+  (sources[2022] = sources[2022] || []).push({ label: 'Prince George\'s special primary results, District 8 (PDF; header reads UNOFFICIAL RESULTS, transcribed)', url });
+  notes.push({ y: 2022, text: 'Read from the board\'s Special Primary Election results PDF for Prince George\'s County, Council District 8 (Jan 4, 2022); the document\'s header reads "UNOFFICIAL RESULTS" and its statistics block shows 4 of 5 precincts counted.' });
 }
 
 // a page row name against a contest's rows (exact key; "?" wildcard; running-mate / "Trump/ Pence" forms by the first name's
