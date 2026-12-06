@@ -995,8 +995,6 @@ dl.facts.sm{margin:0 0 8px}dl.facts.sm dd{font-size:24px}
 /* state government pages */
 .pc.pO{background:var(--muted)}.fO,.ch-key .fO{fill:var(--muted);background:var(--muted)}svg.seats circle.fv{fill:none;stroke:var(--muted);stroke-dasharray:2 2}.ch-key .fv{background:transparent;border:1px dashed var(--muted)}
 .ch-grid.st-ch{grid-template-columns:1fr 1fr;gap:40px}.ch-grid.st-ch.one{grid-template-columns:minmax(0,640px)}@media (max-width:760px){.ch-grid.st-ch{grid-template-columns:1fr}}
-.st-roster td:first-child,.st-roster th:first-child{white-space:nowrap;width:1%;color:var(--muted)}
-.st-roster td.muted{color:var(--muted)}
 ul.names.cols3{columns:3 260px;column-gap:28px}ul.names.cols3 li{break-inside:avoid;padding:3px 0}ul.names small{color:var(--muted)}
 .st-ph{grid-template-columns:minmax(0,1fr) 340px}
 @media (max-width:1040px){.st-ph{grid-template-columns:1fr}}

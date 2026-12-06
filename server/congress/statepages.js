@@ -88,9 +88,10 @@ function hub(st, delegationHtml = '', billsHtml = '') {
   const gov = exec.find(p => p.role === 'governor');
   const legWord = st === 'DC' ? 'Council' : chambers.length === 1 ? 'Legislature' : 'Legislature';
   const offWord = st === 'DC' ? 'Elected officials' : 'Statewide officials';
-  const roster = ch => `<div class="tbl"><table class="mtable st-roster"><thead><tr><th>District</th><th>Member</th><th>Party</th></tr></thead><tbody>${
-    [...ch.members].sort((a, b) => String(a.district).localeCompare(String(b.district), 'en', { numeric: true })).map(p => `<tr><td>${esc(p.district || '')}</td><td><a href="${shref(p)}">${esc(p.name)}</a></td><td>${schip(p)} ${esc(partyWord(p))}</td></tr>`).join('')}${
-    ch.vacancies.map(v => `<tr><td>${esc(v.district)}</td><td class="muted">Vacant${v.until ? `, filled by ${date(v.until)}` : ''}</td><td></td></tr>`).join('')}</tbody></table></div>`;
+  // same card grid as the congressional delegation's House members (pages.delegation)
+  const roster = ch => `<ul class="cards">${
+    [...ch.members].sort((a, b) => String(a.district).localeCompare(String(b.district), 'en', { numeric: true })).map(p => `<li>${stateLink(p)}</li>`).join('')}${
+    ch.vacancies.map(v => `<li><span class="who"><span><b>Vacant</b><small>${esc(distLabel({ district: v.district }))}${v.until ? `, filled by ${date(v.until)}` : ''}</small></span></span></li>`).join('')}</ul>`;
   const body = `<div class="wrap st-hub">
   <h1>${esc(name)}</h1>
   <p class="lede">${gov ? `${esc(officeTitle(gov))} ${esc(gov.name)}, ` : ''}${chambers.map(ch => `the ${ch.seats}-seat ${esc(ch.name)}`).join(' and ')}${cong.length ? `${chambers.length ? ', and ' : ''}${cong.length} members of Congress` : ''}.</p>
