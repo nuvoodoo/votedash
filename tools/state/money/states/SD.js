@@ -158,9 +158,10 @@ const cycleLabel = c => `${c}–${String(c + 1).slice(2)}`;
 // in tools/state/money/scan/BRIEF.md): the summary figures and every itemized row as printed.
 const TDIR = path.join(L.local(ST, ''), 'transcribed');
 const sumOf = items => r2(items.reduce((a, x) => a + (x.amount || 0), 0));
+const BADT = new Set();
 function TRANS(doc) {
   const f = path.join(TDIR, doc + '.json'); if (!fs.existsSync(f)) return null;
-  const T = JSON.parse(fs.readFileSync(f, 'utf8'));
+  let T; try { T = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { BADT.add(doc); return null; } // a transcription still being written
   const tables = (T.tables || []).map(t => {
     // a pre-printed line with nothing written on it but its printed name (an expenditure category left blank or 0.00) is not an item
     let items = (t.items || []).filter(x => x.amount || ((x.amount != null || x.name) && (x.date || x.address)));
@@ -291,9 +292,9 @@ const NOTE = label => /loan/i.test(label) ? 'loans' : /establishing|administerin
     }
     const load = r => Object.assign(r, !r.scanned ? parse(r.doc) : (TRANS(r.doc) || { begin: null, income: null, expenses: null, end: null, tables: [], untranscribed: true }));
     for (const r of byKey.values()) load(r);
-    // a paper amendment names the report it amends (in its kind or on its cover). It either restates that report (it begins from
-    // the report's beginning balance, or states every summary figure: it replaces the report, unless the report was filed again
-    // later) or reports activity after it (it begins from the report's ending balance: it follows the report as a report of its own)
+    // a paper amendment names the report it amends (in its kind or on its cover). One that begins from the report's ending balance
+    // (not its beginning balance) reports activity after it and follows it as a report of its own; any other restates the report
+    // and replaces it (the later filing is used), unless the report was filed again later
     const addenda = [], tail = new Map(), eq = (x, y) => x != null && y != null && Math.abs(x - y) < 0.005;
     for (const a of amend.sort((x, y) => x.filed.localeCompare(y.filed))) {
       const T = TRANS(a.doc); if (!T || !hasContent(T)) continue;
@@ -313,9 +314,7 @@ const NOTE = label => /loan/i.test(label) ? 'loans' : /establishing|administerin
       }
       const o = byKey.get(key), last = tail.get(key) || o;
       if (o && o.at > a.at) continue;
-      const full = [T.begin, T.income, T.expenses, T.end].every(v => v != null);
-      const how = !o ? 'report' : eq(T.begin, last.end) && !eq(T.begin, o.begin) ? 'addendum' : eq(T.begin, o.begin) || o.untranscribed || full ? 'restates' : null;
-      if (!how) { unresolved.push([cm.name, a.doc, a.type, T.header.report, `amendment begins ${T.begin}; ${key} begins ${o.begin}, ends ${last.end}`]); continue; }
+      const how = !o ? 'report' : eq(T.begin, last.end) && !eq(T.begin, o.begin) ? 'addendum' : 'restates';
       extra.splice(extra.findIndex(x => x.doc === a.doc), 1);
       nAmended++;
       if (how === 'addendum') {
@@ -422,10 +421,11 @@ const NOTE = label => /loan/i.test(label) ? 'loans' : /establishing|administerin
     }
   }
   const nPaper = all.reduce((a, cm) => a + paper(cm).length, 0);
-  const nT = all.reduce((a, cm) => a + paper(cm).filter(f => fs.existsSync(path.join(TDIR, f.doc + '.json'))).length, 0);
+  const nT = all.reduce((a, cm) => a + paper(cm).filter(f => fs.existsSync(path.join(TDIR, f.doc + '.json')) && !BADT.has(f.doc)).length, 0);
   notes.push(`${nPaper} filings of these committees are paper or scanned-image uploads ("Uploaded/Paper Filings"), each listed on its filer record with its link. ${nT} of them are transcribed from the page images; their figures and itemized rows are included.`);
   console.log(JSON.stringify({ committees: all.length, records: filers.length, linked: new Set(filers.filter(f => f.id).map(f => f.id)).size, nonCandidate: filers.filter(f => f.type).length, items: nItems, attached: nAttached, loose: nLoose, amended: nAmended, transcribed: nT, paper: nPaper, unrouted: unrouted.length, unresolvedAmendments: unresolved.length }));
   if (unresolved.length) console.log(unresolved);
+  if (BADT.size) console.log('UNREADABLE transcriptions (not used):', [...BADT].join(' '));
   if (unrouted.length) console.log(unrouted.slice(0, 20));
   L.write(ST, {
     authority: 'South Dakota Secretary of State, Campaign Finance',
