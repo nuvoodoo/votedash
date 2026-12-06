@@ -8,12 +8,13 @@ const OUT = path.join(RAW, 'img');
 fs.mkdirSync(OUT, { recursive: true });
 const list = JSON.parse(fs.readFileSync(path.join(RAW, 'image-only-reports.json'), 'utf8'));
 const did = x => (/DID=(\d+)/.exec(x.img) || [])[1];
-const todo = [...new Set(list.map(did).filter(Boolean))].filter(d => !fs.existsSync(path.join(OUT, d + '.pdf')));
+const kind = new Map(list.filter(did).map(x => [did(x), /^ViewDocumentEmail/.test(x.img) ? 'ViewDocumentEmail' : 'ViewDocumentImage']));
+const todo = [...kind.keys()].filter(d => !fs.existsSync(path.join(OUT, d + '.pdf')));
 const stop = Date.now() + (+process.argv[2] || 9) * 60000;
 let ok = 0, bad = 0, i = 0;
 const errs = [];
 async function one(d) {
-  const r = await fetch(`https://cf.ncsbe.gov/CFOrgLkup/ViewDocumentImage/?DID=${d}`);
+  const r = await fetch(`https://cf.ncsbe.gov/CFOrgLkup/${kind.get(d)}/?DID=${d}`);
   if (r.status === 403 || r.status === 429) throw Object.assign(new Error('blocked ' + r.status), { fatal: true });
   const b = Buffer.from(await r.arrayBuffer());
   if (r.status !== 200 || b.slice(0, 4).toString() !== '%PDF') { errs.push([d, r.status, r.headers.get('content-type'), b.length]); bad++; return; }

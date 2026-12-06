@@ -31,7 +31,7 @@ for (const f of fs.existsSync(DATA) ? fs.readdirSync(DATA).filter(f => /^[A-Z]{2
   // (top contributors, contributors, payees, in-kind, loans, debts, reports, filing ids, source, discrepancies, ...) as the filer's own gzip member at
   // f.at = [offset, length], read one at a time on the filer's page. A stated zero is kept; only null and empty lists are left out.
   // the detail is split into files under 80 MB ({ST}.detail.gz, {ST}.detail.1.gz, ...; GitHub refuses files over 100 MB): f.at = [offset, length, part]
-  const PART_MAX = 80 * 1024 * 1024, files = [[]]; let off = 0;
+  const PART_MAX = 45 * 1024 * 1024, files = [[]]; let off = 0;
   const INDEX = new Set(['id', 'name', 'office', 'district', 'party', 'committee', 'cycle', 'from', 'to', 'raised', 'spent', 'cash', 'type', 'local']);
   const COUNTS = { contributors: 'nc', payees: 'np', issues: 'ni' };
   for (const x of filers) {
