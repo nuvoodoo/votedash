@@ -28,7 +28,7 @@ const DIR = path.join(L.RAW, ST);
 const FROM = '2016-01-01';
 fs.mkdirSync(DIR, { recursive: true });
 
-const ent = s => String(s).replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
+const ent = s => String(s ?? '').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
 const iso = d => { const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(String(d).trim()); return m ? `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}` : null; };
 const cents = v => { const s = String(v).replace(/[$,\s"]/g, ''); const neg = /^\(.*\)$/.test(s) || s.startsWith('-'); const n = Math.round(Number(s.replace(/[()\-]/g, '')) * 100); if (!Number.isFinite(n)) throw new Error('bad amount ' + v); return neg ? -n : n; };
 const usd = c => c / 100;

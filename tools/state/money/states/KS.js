@@ -470,10 +470,10 @@ function build() {
       from: read.length ? read.map(r => r.from).sort()[0] : null, to: read.length ? read.map(r => r.to).sort().slice(-1)[0] : null,
       raised: null, spent: null, cash: null, top: [], contributors: [],
       rec: 'KS' + (recN++),
-      reports: rs.map(r => { const e = r.read ? { from: r.from, to: r.to, begin: usd(r.l1), receipts: usd(r.l2), spent: usd(r.l4), end: usd(r.l5), inkind: usd(r.l6), amended: r.amended || undefined, termination: r.termination || undefined, filed: r.paper ? 'paper (cover totals read from the scanned filing)' : r.filed, pdf: r.paper ? r.pdf : undefined, page: r.paper ? r.page : undefined } : { filed: r.orig, paper: true, pdf: r.pdf, unread: r.other ? undefined : true, other: r.other || undefined };
+      reports: rs.map(r => { const e = r.read ? { from: r.from, to: r.to, begin: usd(r.l1), receipts: usd(r.l2), spent: usd(r.l4), end: usd(r.l5), inkind: usd(r.l6), amended: r.amended || undefined, termination: r.termination || undefined, filed: r.paper ? r.orig || r.filed : r.filed, paper: r.paper || undefined, pdf: r.paper ? r.pdf : undefined, page: r.paper ? r.page : undefined } : { filed: r.orig, paper: true, pdf: r.pdf, unread: r.other ? undefined : true, other: r.other || undefined };
         if (r.P) { r.landed = true; e.items = { A: r.P.A.length, B: r.P.B.length, C: r.P.C.length, D: r.P.D.length }; if (r.P.pages.length) e.scanPages = r.P.pages; if (r.P.notes.length) e.notes = r.P.notes; if (r.P.unreadable.length) e.unreadable = r.P.unreadable; }
         return e; }).concat((g.sup || []).map(({ r, by }) => {
-        const e = { from: r.from, to: r.to, begin: usd(r.l1), receipts: usd(r.l2), spent: usd(r.l4), end: usd(r.l5), inkind: usd(r.l6), amended: r.amended || undefined, termination: r.termination || undefined, filed: r.paper ? 'paper (cover totals read from the scanned filing)' : (r.filed || r.orig), pdf: r.paper ? r.pdf : undefined, page: r.paper ? r.page : undefined,
+        const e = { from: r.from, to: r.to, begin: usd(r.l1), receipts: usd(r.l2), spent: usd(r.l4), end: usd(r.l5), inkind: usd(r.l6), amended: r.amended || undefined, termination: r.termination || undefined, filed: r.filed || r.orig, paper: r.paper || undefined, pdf: r.paper ? r.pdf : undefined, page: r.paper ? r.page : undefined,
           superseded: true, supersededBy: { filed: by.filed || by.orig, pdf: by.paper ? by.pdf : undefined, page: by.paper ? by.page : undefined } };
         const row = it => [it.name, usd(it.amt), it.place, it.occ || it.what || '', it.date];
         const rows = {};
@@ -482,7 +482,7 @@ function build() {
         e.rows = rows; return e; })),
       src: { url: g.c.url, label: `KPDC ${g.c.label} forms & reports (${{ 7: 'House', 6: 'Senate' }[g.office] || 'Statewide'})` },
     };
-    if (g.idxOnly) { f.reports = []; f.note = g.idxOnly.aff ? 'Affidavit of exemption filed; no Receipts & Expenditures report' : 'No Receipts & Expenditures report filed'; }
+    if (g.idxOnly) { f.reports = []; f.statement = g.idxOnly.aff ? 'Affidavit of exemption filed; no Receipts & Expenditures report' : 'No Receipts & Expenditures report filed'; }
     if (rs.length && !unread.length) {
       f.raised = usd(read.reduce((s, r) => s + (r.inside && r.inside.repeats ? 0 : r.l2), 0)); f.spent = usd(read.reduce((s, r) => s + (r.inside && r.inside.repeats ? 0 : r.l4), 0));
     }

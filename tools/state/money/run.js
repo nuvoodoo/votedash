@@ -24,19 +24,28 @@ for (const f of fs.existsSync(DATA) ? fs.readdirSync(DATA).filter(f => /^[A-Z]{2
   // every field an importer writes passes through (nothing the state publishes is dropped here); the standard ones are normalized
   const filers = s.filers.map(x => ({ ...x, id: x.id && ids.has(x.id) ? x.id : null, name: x.name, office: x.office || null, district: x.district || null, party: x.party || null,
     committee: x.committee || null, cycle: x.cycle || s.cycle || null, from: x.from || null, to: x.to || null, raised: x.raised ?? null, spent: x.spent ?? null, cash: x.cash ?? null,
-    top: x.top || null, type: x.type || null, local: x.local || null, kinds: x.kinds || null, contributors: x.contributors || null, payees: x.payees || null, inkind: x.inkind || null, issues: x.issues || null, src: x.src || null }));
+    top: x.top || null, type: x.type || null, local: x.local || null, kinds: x.kinds || null, contributors: x.contributors || null, payees: x.payees || null, inkind: x.inkind ?? null, issues: x.issues || null, src: x.src || null }));
   filers.sort((a, b) => (b.to || '').localeCompare(a.to || '') || (b.raised || 0) - (a.raised || 0));
   filers.forEach((x, i) => { if (x.id) (people[x.id] ||= { st: s.state, f: [] }).f.push(i); });
-  // {ST}.json: every filer's totals (light, loaded per page); {ST}.detail.gz: each filer's full contributor and payee lists as its own
-  // gzip member at f.at = [offset, length], read one at a time
-  const parts = []; let off = 0;
-  // the discrepancy list goes in the detail too (one filer can carry hundreds); ni = how many
-  // itemized lists (contributors, payees, in-kind, loans, debts, discrepancies) go in the detail; n* = how many of each
-  const LISTS = { contributors: 'nc', payees: 'np', inkind: 'nk', loans: 'nl', debts: 'nd', issues: 'ni' };
+  // {ST}.json: the fields the listing pages use (light, loaded per page); {ST}.detail.gz: every other field the importer wrote
+  // (top contributors, contributors, payees, in-kind, loans, debts, reports, filing ids, source, discrepancies, ...) as the filer's own gzip member at
+  // f.at = [offset, length], read one at a time on the filer's page. A stated zero is kept; only null and empty lists are left out.
+  // the detail is split into files under 80 MB ({ST}.detail.gz, {ST}.detail.1.gz, ...; GitHub refuses files over 100 MB): f.at = [offset, length, part]
+  const PART_MAX = 80 * 1024 * 1024, files = [[]]; let off = 0;
+  const INDEX = new Set(['id', 'name', 'office', 'district', 'party', 'committee', 'cycle', 'from', 'to', 'raised', 'spent', 'cash', 'type', 'local']);
+  const COUNTS = { contributors: 'nc', payees: 'np', issues: 'ni' };
   for (const x of filers) {
-    if (Object.keys(LISTS).some(k => x[k])) { const d = {}; for (const k in LISTS) d[k] = x[k] || null; const z = zlib.gzipSync(JSON.stringify(d)); x.at = [off, z.length]; off += z.length; parts.push(z); }
-    for (const [k, n] of Object.entries(LISTS)) { x[n] = x[k] ? x[k].length : null; delete x[k]; } }
-  put(path.join(DIR, s.state + '.detail.gz'), Buffer.concat(parts));
+    const d = {};
+    for (const k of Object.keys(x)) { const v = x[k]; if (INDEX.has(k)) { if (v == null) delete x[k]; continue; } delete x[k]; if (v != null && !(Array.isArray(v) && !v.length)) d[k] = v; }
+    for (const [k, n] of Object.entries(COUNTS)) if (Array.isArray(d[k])) x[n] = d[k].length;
+    if (Object.keys(d).length) {
+      const z = zlib.gzipSync(JSON.stringify(d));
+      if (off && off + z.length > PART_MAX) { files.push([]); off = 0; }
+      x.at = files.length > 1 ? [off, z.length, files.length - 1] : [off, z.length]; off += z.length; files[files.length - 1].push(z);
+    } }
+  const partName = i => s.state + (i ? `.detail.${i}.gz` : '.detail.gz');
+  files.forEach((p, i) => put(path.join(DIR, partName(i)), Buffer.concat(p)));
+  for (const f of fs.readdirSync(DIR)) { const m = new RegExp(`^${s.state}\\.detail\\.(\\d+)\\.gz$`).exec(f); if (m && +m[1] >= files.length) fs.rmSync(path.join(DIR, f)); }
   put(path.join(DIR, s.state + '.json'), JSON.stringify(filers));
   states[s.state] = { authority: s.authority, cycle: s.cycle || null, sources: s.sources || [], notes: s.notes || [], n: filers.length };
   log.push(`${s.state}: ${filers.length} filer records, ${filers.filter(x => x.id).length} linked to officeholders, ${filers.filter(x => x.ni).length} with discrepancies`);
