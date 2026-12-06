@@ -38,7 +38,7 @@ const titleCase = n => String(n).replace(/\s+/g, ' ').trim().toLowerCase().repla
 const nm = n => { const s = String(n || '').trim(); return s === s.toUpperCase() ? titleCase(s) : s; };
 const day = iso => { const d = new Date(String(iso) + 'T12:00:00Z'); return iso && !isNaN(d) ? d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : ''; };
 const num = n => Number(n).toLocaleString('en-US');
-const officeOf = (st, f) => /^(upper|lower|legislature)$/.test(f.office || '') ? ST.chamberName(st, f.office) : nm(f.office || '');
+const officeOf = (st, f) => /^(upper|lower|legislature)$/.test(f.office || '') ? ST.chamberName(st, f.office) : nm(f.office || f.type || '');
 const KIND = { individual: 'Individuals', committee: 'PACs and committees', party: 'Party committees', self: 'The candidate', other: 'Other' };
 const period = f => [f.cycle ? esc(f.cycle) : '', f.from && f.to ? `${day(f.from)} to ${day(f.to)}` : ''].filter(Boolean).join(', ');
 const facts = f => [['Raised', f.raised], ['Spent', f.spent], ['Cash on hand', f.cash]].filter(([, v]) => v != null);
