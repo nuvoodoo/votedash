@@ -17,6 +17,7 @@ const SE = require('./congress/stateelections');
 const SPO = require('./congress/statepolls');
 const SH = require('./congress/statehow');
 const SF = require('./congress/statefinance');
+const HL = require('./health');
 
 const PORT = process.env.PORT || 8080;
 // when this server process started: a deploy or restart, reported in /api/data-status
@@ -57,7 +58,7 @@ const server = http.createServer((req, res) => {
     if (p.length > 1 && p.endsWith('/') && !p.startsWith('/2026')) { res.writeHead(301, { Location: p.slice(0, -1) + url.search }); return res.end(); }
     if (p === '/healthz') return send(req, res, 200, Buffer.from('ok'), 'text/plain', 'no-store');
     if (p === '/readyz') return draining ? send(req, res, 503, Buffer.from('draining'), 'text/plain', 'no-store') : send(req, res, 200, Buffer.from('ok'), 'text/plain', 'no-store');
-    if (p === '/api/data-status') { let last = null; try { last = JSON.parse(fs.readFileSync(path.join(process.env.CONGRESS_HOME || '/nonexistent', 'last-run.json'), 'utf8')); } catch {} return send(req, res, 200, Buffer.from(JSON.stringify({ dataDir: D.dataDir === path.join(__dirname, 'congress/data') ? 'bundled' : 'disk', built: D.meta.built, started: STARTED, running: nightlyRunning, last, live: { updated: LV.L.updated, sources: LV.L.sources } })), 'application/json', 'no-store'); }
+    if (p === '/api/data-status') { let last = null; try { last = JSON.parse(fs.readFileSync(path.join(process.env.CONGRESS_HOME || '/nonexistent', 'last-run.json'), 'utf8')); } catch {} return send(req, res, 200, Buffer.from(JSON.stringify({ dataDir: D.dataDir === path.join(__dirname, 'congress/data') ? 'bundled' : 'disk', built: D.meta.built, started: STARTED, running: nightlyRunning, last, live: { updated: LV.L.updated, sources: LV.L.sources }, health: HL.status() })), 'application/json', 'no-store'); }
     if (p === '/api/rebuild' && req.method === 'POST') { if (!process.env.REBUILD_TOKEN || req.headers.authorization !== 'Bearer ' + process.env.REBUILD_TOKEN) return send(req, res, 403, Buffer.from('forbidden'), 'text/plain', 'no-store'); runNightly(); return send(req, res, 202, Buffer.from('started'), 'text/plain', 'no-store'); }
     if (p === '/2026') { res.writeHead(301, { Location: '/2026/' }); return res.end(); }
     // the dashboard's South Bay board became its LA County board
@@ -130,7 +131,7 @@ const server = http.createServer((req, res) => {
     console.error(req.url, e);
     send(req, res, 500, Buffer.from('Server error'), 'text/plain', 'no-store');
   }
-}).listen(PORT, () => { console.log('VoteDash Congress on', PORT, 'data', D.dataDir); if (process.env.LIVE !== '0') LV.start(); if (process.env.CONGRESS_HOME) { nightlyTimer(); firstStateBills(); } });
+}).listen(PORT, () => { console.log('VoteDash Congress on', PORT, 'data', D.dataDir); HL.start(); if (process.env.LIVE !== '0') LV.start(); if (process.env.CONGRESS_HOME) { nightlyTimer(); firstStateBills(); } });
 
 // nightly rebuild at 3:30 a.m. Eastern, in a child process; reload the data when it succeeds
 let nightlyRunning = false, lastNightly = null;
