@@ -82,9 +82,7 @@ function caucusAttr(p) {
 }
 
 // ---- layout ----
-const NAV = [['/find', 'Your Reps'], ['/members', 'Members'], ['/committees', 'Committees'], ['/leadership', 'Leaders'], ['/schedule', 'Schedule'], ['/tracker', 'Bills'], ['/votes', 'Votes'], ['/money', 'Money'], ['/incoming', 'Incoming'], ['/how-congress-works', 'How It Works']];
-// top level: Congress or State; the second row belongs to the section (state pages pass their own as `sub`)
-const subnav = (active, sub) => (sub || NAV.map(([h, l]) => [h, l, active === h])).map(([h, l, on]) => `<a href="${h}"${on ? ' aria-current="page"' : ''}>${esc(l)}</a>`).join('');
+const NAV = [['/find', 'Reps'], ['/members', 'Members'], ['/committees', 'Committees'], ['/leadership', 'Leaders'], ['/schedule', 'Schedule'], ['/tracker', 'Bills'], ['/votes', 'Votes'], ['/money', 'Money'], ['/incoming', 'Incoming'], ['/2026-post-mortem', '2026 Results'], ['/how-congress-works', 'How It Works']];
 
 // Icons: Lucide (ISC license), inline, stroke = currentColor
 const ICONS = {
@@ -121,8 +119,7 @@ const DT_ICON = [[/lost|losing|failed|defeated/i, 'x', 'ic-bad'], [/won|went its
 // a stat box whose value is a percentage gets a thin meter under it
 const factMeters = blk => blk.replace(/(<div(?: class="[^"]*")?>)(<dt>[\s\S]*?<\/dt>)<dd>(\d{1,3}(?:\.\d+)?)%<\/dd>(?!<dd class="mt">)/g, (m, open, dt, v) => `${open}${dt}<dd>${v}%</dd><dd class="mt"><span class="mt-one" role="presentation"><i style="width:${Math.min(100, +v)}%"></i></span></dd>`);
 const dtIcons = body => body.replace(/<dl class="facts[^"]*">[\s\S]*?<\/dl>/g, blk => factMeters(blk).replace(/<dt>([^<]{2,80})<\/dt>/g, (m, t) => { const r = DT_ICON.find(([re]) => re.test(t)); const T = t[0].toUpperCase() + t.slice(1); return r ? `<dt>${icon(r[1], r[2] || '')}<span>${T}</span></dt>` : `<dt>${T}</dt>`; }));
-function layout({ title: t, desc, path: p, body, active, sub, jsonld, scripts = '', noindex, image }) {
-  const isState = active === '/states';
+function layout({ title: t, desc, path: p, body, active, jsonld, scripts = '', noindex, image }) {
   // off-site links open in a new tab
   body = body.replace(/<a ([^>]*?)href="(https?:\/\/(?!votedash\.net)[^"]+)"([^>]*)>/g, (m, pre, url, post) => {
     if (/\btarget=/.test(pre + post)) return m;
@@ -146,14 +143,14 @@ ${jsonld ? `<script type="application/ld+json">${JSON.stringify(jsonld).replace(
 <a class="skip" href="#main">Skip to content</a>
 <header class="mast"><div class="wrap mast-in">
   <a class="logo" href="/" aria-label="VoteDash home">Vote<span>Dash</span></a>
-  <nav class="nav top" aria-label="Government"><a href="/members"${isState ? '' : ' aria-current="true"'}>Congress</a><a href="/states"${isState ? ' aria-current="true"' : ''}>State</a></nav>
-  <form class="qs" action="/search" role="search"><label for="qs" class="vh">Search</label><input id="qs" name="q" type="search" placeholder="Name, ZIP or bill" autocomplete="off" data-suggest><button type="submit">Search</button></form>
-</div><nav class="secnav" aria-label="${isState ? 'State' : 'Congress'}"><div class="wrap">${subnav(active, sub)}</div></nav></header>
+  <nav class="nav" aria-label="Sections">${NAV.map(([h, l]) => `<a href="${h}"${active === h ? ' aria-current="page"' : ''}>${l}</a>`).join('')}</nav>
+  <form class="qs" action="/search" role="search"><label for="qs" class="vh">Search Congress</label><input id="qs" name="q" type="search" placeholder="Name, ZIP or bill" autocomplete="off" data-suggest><button type="submit">Search</button></form>
+</div></header>
 <main id="main">${body}</main>
 <footer class="foot"><div class="wrap foot-in">
-  <div><a class="logo" href="/">Vote<span>Dash</span></a><p>Every member of the 119th Congress and the members-elect of the 120th: how they vote, who funds them and what is on their record. Plus the governors, statewide officials and legislators of every state.</p></div>
-  <div><h2>Sources</h2><p>Members and committees: congress-legislators project. Votes and voting scores: Voteview, UCLA. Campaign finance: Federal Election Commission. Bills: Congress.gov. Speeches: Congressional Record via GovInfo. Lobbying: LDA.gov. Election results: MIT Election Data and Science Lab and civicAPI. Portraits: Government Publishing Office. State officials, committees, bills and votes: Open States and each state's official websites. State portraits: official state government websites. State election results: MIT Election Data and Science Lab. State legislative districts: U.S. Census Bureau.</p></div>
-  <div><h2>Elsewhere</h2><p><a href="/2026-post-mortem">2026 results</a><br><a href="/2026/">2026 election night</a><br><a href="/about">How VoteDash works</a><br><a href="/bibliography">Bibliography</a></p></div>
+  <div><a class="logo" href="/">Vote<span>Dash</span></a><p>Every member of the 119th Congress and the members-elect of the 120th: how they vote, who funds them and what is on their record.</p></div>
+  <div><h2>Sources</h2><p>Members and committees: congress-legislators project. Votes and voting scores: Voteview, UCLA. Campaign finance: Federal Election Commission. Bills: Congress.gov. Speeches: Congressional Record via GovInfo. Lobbying: LDA.gov. Election results: MIT Election Data and Science Lab and civicAPI. Portraits: Government Publishing Office.</p></div>
+  <div><h2>Elsewhere</h2><p><a href="/2026/">2026 midterm results</a><br><a href="/about">How VoteDash works</a><br><a href="/bibliography">Bibliography</a></p></div>
 </div><div class="wrap fine">Data updated ${date(D.meta.built.slice(0, 10))}.</div></footer>
 <script src="/c/site.js?v=${vOf('site.js')}" defer></script>${scripts}
 </body></html>`;

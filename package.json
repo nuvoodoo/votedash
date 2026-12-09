@@ -13,8 +13,6 @@
     "build:congress": "node tools/congress/build.js"
   },
   "dependencies": {
-    "@resvg/resvg-js": "^2.6.2",
-    "hyparquet": "^1.34.1",
-    "js-yaml": "^4.3.2"
+    "@resvg/resvg-js": "^2.6.2"
   }
 }

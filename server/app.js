@@ -10,13 +10,6 @@ const P = require('./congress/pages');
 const LV = require('./congress/live');
 const CV = require('./congress/civics');
 const BM = require('./congress/billmap');
-const SP = require('./congress/statepages');
-const STD = require('./congress/state');
-const SBP = require('./congress/statebillpages');
-const SE = require('./congress/stateelections');
-const SPO = require('./congress/statepolls');
-const SH = require('./congress/statehow');
-const SF = require('./congress/statefinance');
 
 const PORT = process.env.PORT || 8080;
 // when this server process started: a deploy or restart, reported in /api/data-status
@@ -112,12 +105,7 @@ const server = http.createServer((req, res) => {
       if (b && b.redirect) { res.writeHead(302, { Location: b.redirect }); return res.end(); }
       return b ? html(req, res, b) : html(req, res, P.notFound(), 404);
     }
-    if (p === '/states') return html(req, res, SP.states());
-    if ((m = p.match(/^\/state\/([a-z]{2})(?:\/(committees|committee\/[\w-]+|bills|votes|tracker|elections|bill\/[^/]+\/[a-z0-9-]+|vote\/[0-9a-f-]{36}|[a-z0-9-]+))?\/?$/))) {
-      const st = m[1].toUpperCase(), rest = m[2] || '';
-      const b = !rest ? SP.hub(st, P.delegation(st), SBP.hubSection(st) + SF.hubSection(st) + SPO.hubSection(st)) : rest === 'committees' ? SP.committeeList(st) : rest.startsWith('committee/') ? SP.committee(st, rest.slice(10)) : rest === 'bills' ? SBP.bills(st, url.searchParams) : rest === 'votes' ? SBP.votes(st, url.searchParams) : rest === 'tracker' ? SBP.tracker(st, url.searchParams) : rest === 'how-it-works' ? SH.page(st) : rest === 'elections' ? SE.page(st, url.searchParams) : rest === 'money' ? SF.page(st, url.searchParams) : rest.startsWith('money/') ? SF.filer(st, rest.slice(6)) : rest.startsWith('bill/') ? SBP.bill(st, ...rest.slice(5).split('/').map(decodeURIComponent)) : rest.startsWith('vote/') ? SBP.vote(st, rest.slice(5)) : SP.person(st, rest, SBP.record(STD.S.bySlug.get(st + '/' + rest)) + SE.record(STD.S.bySlug.get(st + '/' + rest)) + SF.record(STD.S.bySlug.get(st + '/' + rest)) + SPO.record(STD.S.bySlug.get(st + '/' + rest)));
-      return b ? html(req, res, b) : html(req, res, P.notFound(), 404);
-    }
+    if ((m = p.match(/^\/state\/([a-z]{2})$/))) { const b = P.stateP(m[1].toUpperCase()); return b ? html(req, res, b) : html(req, res, P.notFound(), 404); }
     if ((m = p.match(/^\/vote\/([HS]\d+|HQ\d{4}-\d+)$/))) { const rc = D.rcByK.get(m[1]); return rc ? html(req, res, P.vote(rc)) : html(req, res, P.notFound(), 404); }
     if ((m = p.match(/^\/bill\/([a-z]+\d+)$/))) { const b = P.bill(m[1]); return b ? html(req, res, b) : html(req, res, P.notFound(), 404); }
     if ((m = p.match(/^\/f\/([\w-]+)(\/recipients)?$/)) && !D.fundersBySlug.get(m[1])) { const f = movedFunder(m[1]); return f ? moved(res, `/f/${f.slug}${m[2] || ''}${url.search}`) : html(req, res, P.notFound(), 404); }
@@ -130,7 +118,7 @@ const server = http.createServer((req, res) => {
     console.error(req.url, e);
     send(req, res, 500, Buffer.from('Server error'), 'text/plain', 'no-store');
   }
-}).listen(PORT, () => { console.log('VoteDash Congress on', PORT, 'data', D.dataDir); if (process.env.LIVE !== '0') LV.start(); if (process.env.CONGRESS_HOME) { nightlyTimer(); firstStateBills(); } });
+}).listen(PORT, () => { console.log('VoteDash Congress on', PORT, 'data', D.dataDir); if (process.env.LIVE !== '0') LV.start(); if (process.env.CONGRESS_HOME) nightlyTimer(); });
 
 // nightly rebuild at 3:30 a.m. Eastern, in a child process; reload the data when it succeeds
 let nightlyRunning = false, lastNightly = null;
@@ -140,7 +128,7 @@ function runNightly() {
   const child = fork(path.join(__dirname, '../tools/congress/nightly.js'), [], { env: { ...process.env, CONGRESS_HOME: process.env.CONGRESS_HOME }, execArgv: ['--max-old-space-size=900'] });
   child.on('exit', code => {
     nightlyRunning = false; lastNightly = new Date().toISOString();
-    if (code === 0) { try { D.reload(); STD.reload(); SE.load(); SPO.load(); SH.load(); LV.refresh(); console.log('nightly: reloaded data from', D.dataDir); } catch (e) { console.error('nightly reload failed', e); } }
+    if (code === 0) { try { D.reload(); LV.refresh(); console.log('nightly: reloaded data from', D.dataDir); } catch (e) { console.error('nightly reload failed', e); } }
     else console.error('nightly: failed with code', code);
   });
 }
@@ -152,13 +140,6 @@ function nightlyTimer() {
   }, 60e3).unref();
 }
 let lastRunDay = null;
-// state bills are built monthly by the nightly run; on a disk that has none yet, build them now in the background
-function firstStateBills() {
-  if (fs.existsSync(path.join(process.env.CONGRESS_HOME, 'state-bills', 'index-2of2.json'))) return;
-  const { fork } = require('child_process');
-  const part = n => { if (nightlyRunning) return; const c = fork(path.join(__dirname, '../tools/state/bills.js'), ['--part=' + n + '/2'], { env: process.env, execArgv: ['--max-old-space-size=1000'] }); c.on('exit', code => { console.log('state bills part', n, 'exit', code); if (code === 0 && n === 1) part(2); }); };
-  setTimeout(() => part(1), 60e3).unref();
-}
 // graceful shutdown: stop taking new traffic, finish what is in flight, then exit
 process.on('SIGTERM', () => {
   if (draining) return; draining = true; console.log('SIGTERM: draining');
