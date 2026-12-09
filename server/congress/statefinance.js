@@ -15,19 +15,45 @@ const money = n => n == null || n === '' ? '' : typeof n !== 'number' ? esc(n) :
 const { S } = ST;
 
 let F = { people: {}, states: {} }, DIR = null;
-const cache = new Map();
+// whole state files, parsed: CA alone (36 MB of JSON) is about 140 MB of heap and a quarter second or more of blocked event loop,
+// so only the last two states asked for are kept; state hubs and officeholder pages use `slim` instead
+const FULL = 2, cache = new Map();
+// per state, kept for the life of the process once its file has been parsed: the hub's top fundraisers and every officeholder's filer records
+const slim = new Map();
+// rendered /money and /money/{n} pages, newest kept, at most PAGES_MAX characters in all
+const PAGES_MAX = 32e6, PAGE_MAX = 2e6, pages = new Map(); let pagesSize = 0;
+// rendered pages name officeholders, so they are dropped when the nightly reload replaces them
+let seen = null;
+const fresh = () => { if (S.byId !== seen) { seen = S.byId; pages.clear(); pagesSize = 0; for (const v of slim.values()) v.hub = null; } };
+function cached(key, make) {
+  fresh();
+  if (pages.has(key)) { const v = pages.get(key); pages.delete(key); pages.set(key, v); return v; }
+  const v = make(); if (v == null || v.length > PAGE_MAX) return v;
+  pages.set(key, v); pagesSize += v.length;
+  while (pagesSize > PAGES_MAX) { const [k, o] = pages.entries().next().value; pages.delete(k); pagesSize -= o.length; }
+  return v;
+}
 // state-finance.json and its state-finance/ folder are read from the same place, the deployed code first: the per-state files hold
 // byte offsets into each other, so a copy of the json on the data disk (refreshed nightly) must never pair with another build's folder
 function load() {
   const f = [path.join(__dirname, 'data', 'state-finance.json'), path.join(D.dataDir, 'state-finance.json')].find(x => fs.existsSync(x) && fs.existsSync(path.join(path.dirname(x), 'state-finance')));
   F = f ? JSON.parse(fs.readFileSync(f, 'utf8')) : { people: {}, states: {} };
-  DIR = f ? path.join(path.dirname(f), 'state-finance') : null; cache.clear();
+  DIR = f ? path.join(path.dirname(f), 'state-finance') : null; cache.clear(); slim.clear(); pages.clear(); pagesSize = 0;
 }
 load();
 function filers(st) {
   if (cache.has(st)) { const v = cache.get(st); cache.delete(st); cache.set(st, v); return v; }
   const f = DIR && path.join(DIR, st + '.json'); if (!f || !fs.existsSync(f)) return null;
-  const v = JSON.parse(fs.readFileSync(f, 'utf8')); cache.set(st, v); if (cache.size > 6) cache.delete(cache.keys().next().value); return v;
+  const v = JSON.parse(fs.readFileSync(f, 'utf8')); cache.set(st, v); if (cache.size > FULL) cache.delete(cache.keys().next().value); return v;
+}
+// the state's hub list and officeholder records, from one parse of its file
+function slimOf(st) {
+  if (slim.has(st)) return slim.get(st);
+  const all = filers(st); if (!all) return null;
+  const latest = new Map(); all.forEach((f, i) => { if (f.id && f.raised != null && !latest.has(f.id)) latest.set(f.id, [f, i]); });
+  const top = [...latest.values()].sort((a, b) => b[0].raised - a[0].raised).slice(0, 10);
+  const rec = new Map(); for (const e of Object.values(F.people)) if (e.st === st) for (const i of e.f) if (all[i]) rec.set(i, all[i]);
+  const v = { top, rec, hub: null }; slim.set(st, v); return v;
 }
 // every field of one filer beyond its totals: its own gzip member in {ST}.detail.gz (or part {ST}.detail.{n}.gz) at f.at = [offset, length, n]
 function detail(st, f) {
@@ -166,24 +192,30 @@ function summary(st, f, i, more, dt) {
 const srcLine = (st, src) => { const s = F.states[st] || {}; return `<p class="poll-src">Reports filed with ${src && src.url ? `<a href="${esc(src.url)}" rel="noopener">${esc(s.authority || 'the state')}</a>` : esc(s.authority || 'the state')}.</p>`; };
 
 function record(p) {
+  return p && F.people[p.id] ? cached('person/' + p.id, () => recordNow(p)) : '';
+}
+function recordNow(p) {
   const e = p && F.people[p.id]; if (!e) return '';
-  const all = filers(e.st); if (!all) return '';
-  const mine = e.f.map(i => [all[i], i]).filter(([f]) => f).map(([f, i]) => [f, i, detail(e.st, f)]);
+  const sl = slimOf(e.st); if (!sl) return '';
+  const mine = e.f.map(i => [sl.rec.get(i), i]).filter(([f]) => f).map(([f, i]) => [f, i, detail(e.st, f)]);
   if (!mine.length) return '';
   return `<section class="sec" id="money"><h2>Campaign money</h2>${mine.map(([f, i, dt]) => summary(e.st, f, i, true, dt)).join('')}${srcLine(e.st, mine[0][2].src)}</section>`;
 }
 
 function hubSection(st) {
   const g = S.byState[st]; if (!g) return '';
-  const all = filers(st); if (!all) return '';
-  const latest = new Map(); all.forEach((f, i) => { if (f.id && f.raised != null && !latest.has(f.id)) latest.set(f.id, [f, i]); });
-  const rows = [...latest.values()].sort((a, b) => b[0].raised - a[0].raised).slice(0, 10);
-  if (!rows.length) return '';
-  return `<section id="money" class="sec"><h2><a href="${base(st)}/money">Campaign money</a></h2><ol class="rank">${rows.map(([f]) => { const p = S.byId.get(f.id); return `<li>${p ? `<a href="${SP.shref(p)}">${esc(p.name)}</a>` : esc(nm(f.name))} <small>${period(f)}</small><b class="amt">${H.money(f.raised)}</b></li>`; }).join('')}</ol><p><a class="more" href="${base(st)}/money">Every filer</a></p></section>`;
+  const sl = slimOf(st); if (!sl) return '';
+  fresh(); if (sl.hub != null) return sl.hub;
+  const rows = sl.top;
+  return sl.hub = !rows.length ? '' : `<section id="money" class="sec"><h2><a href="${base(st)}/money">Campaign money</a></h2><ol class="rank">${rows.map(([f]) => { const p = S.byId.get(f.id); return `<li>${p ? `<a href="${SP.shref(p)}">${esc(p.name)}</a>` : esc(nm(f.name))} <small>${period(f)}</small><b class="amt">${H.money(f.raised)}</b></li>`; }).join('')}</ol><p><a class="more" href="${base(st)}/money">Every filer</a></p></section>`;
 }
 
 // every filer record of the state
 function page(st, q) {
+  if (!D.STATES[st]) return null;
+  return cached(st + '?' + [...q].filter(([k]) => ['cycle', 'q', 'page'].includes(k)).sort().map(x => x.join('=')).join('&'), () => pageNow(st, q));
+}
+function pageNow(st, q) {
   const name = D.STATES[st], all = filers(st); if (!name || !all) return null;
   const cycles = [...new Set(all.map(f => f.cycle).filter(Boolean))].sort((a, b) => b.localeCompare(a));
   const cy = cycles.includes(q.get('cycle')) ? q.get('cycle') : null;
@@ -205,6 +237,10 @@ function page(st, q) {
 
 // one filer record: totals, every contributor and payee
 function filer(st, n) {
+  if (!D.STATES[st] || !/^\d+$/.test(n)) return null;
+  return cached(st + '/' + n, () => filerNow(st, n));
+}
+function filerNow(st, n) {
   const name = D.STATES[st], all = filers(st), f = all && all[+n]; if (!name || !f) return null;
   const p = f.id && S.byId.get(f.id), who = p ? p.name : nm(f.name), dt = detail(st, f);
   const body = `<div class="wrap"><p class="crumb"><a href="${base(st)}">${esc(name)}</a> / <a href="${base(st)}/money">Campaign money</a></p><h1>${p ? `<a href="${SP.shref(p)}">${esc(who)}</a>` : esc(who)}</h1>
