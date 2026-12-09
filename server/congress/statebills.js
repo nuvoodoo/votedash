@@ -1,33 +1,17 @@
 'use strict';
-// State bills and roll calls for the current term (state-bills/{st}.json, built monthly by tools/state/bills.js).
-// A state's file is loaded on first use and a few are kept in memory; a newer file on disk is picked up.
+// State bills and roll calls for the current term, read row by row from state-bills.db (built from the monthly
+// state-bills/{st}.json files by tools/state/sqlite.js). Nothing per state is kept in memory.
 const fs = require('fs');
 const path = require('path');
-const ST = require('./state');
+const Q = require('./statedb');
+const { slugOf } = require('./billstatus');
 
-const KEEP = 3;
-const cache = new Map();
 // on the server the monthly files live beside the nightly data (<home>/state-bills), outside the nightly swap
 const DIR = process.env.STATE_BILLS_DIR || (process.env.CONGRESS_HOME ? path.join(process.env.CONGRESS_HOME, 'state-bills') : path.join(__dirname, 'data', 'state-bills'));
-const fileFor = st => path.join(DIR, st.toLowerCase() + '.json');
-const slugOf = n => n.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+const FILE = path.join(DIR, 'state-bills.db');
+const all = (sql, ...a) => Q.all(FILE, sql, ...a), get = (sql, ...a) => Q.get(FILE, sql, ...a);
 
-function load(st) {
-  const f = fileFor(st);
-  let mtime; try { mtime = fs.statSync(f).mtimeMs; } catch { return null; }
-  const hit = cache.get(st);
-  if (hit && hit.mtime === mtime) { cache.delete(st); cache.set(st, hit); return hit; }
-  const j = JSON.parse(fs.readFileSync(f, 'utf8'));
-  const g = { st, mtime, ym: j.ym, sessions: j.sessions, people: j.people, bills: j.bills, votes: j.votes, byKey: new Map(), voteById: new Map() };
-  j.bills.forEach((b, i) => { b.i = i; b.slug = slugOf(b.n); b.sess = j.sessions[b.s]; g.byKey.set(b.sess.id + '/' + b.slug, b); b.status = status(st, b); });
-  j.votes.forEach((v, i) => { v.i = i; g.voteById.set(v.id, v); });
-  // voters as our officeholders where Open States matched them
-  g.who = g.people.map(k => k[0] === '=' ? { name: k.slice(1) } : ST.S.byId.get(k) || null);
-  cache.set(st, g);
-  while (cache.size > KEEP) cache.delete(cache.keys().next().value);
-  return g;
-}
-// bill and roll-call counts per state, from the importer's index files (no state file is loaded)
+// bill and roll-call counts per state, from the importer's index files
 let idx = { key: null, states: {} };
 function counts(st) {
   let files = []; try { files = fs.readdirSync(DIR).filter(f => /^index.*\.json$/.test(f)); } catch {}
@@ -35,31 +19,76 @@ function counts(st) {
   if (key !== idx.key) { const states = {}; for (const f of files) { try { Object.assign(states, JSON.parse(fs.readFileSync(path.join(DIR, f), 'utf8')).states); } catch {} } idx = { key, states }; }
   return idx.states[st] || { bills: 0, votes: 0 };
 }
-const has = st => counts(st).bills > 0;
+// a state has bills when the importer counted some and they are in the database
+const has = st => counts(st).bills > 0 && !!meta(st);
+// { ym, nb, nv, bicam, haslaw } for the state
+const meta = st => get('SELECT ym, nb, nv, bicam, haslaw FROM meta WHERE st = ?', st) || null;
 
-// where a bill stands, from Open States' action classifications
-function status(st, b) {
-  const cls = new Set(), passed = new Set(); let last = null;
-  for (const a of b.a) { for (const c of a[3]) { cls.add(c); if (c === 'passage') passed.add(a[2]); } if (a[3].length) last = a[3]; }
-  const res = b.k.some(k => /resolution/.test(k));
-  if (cls.has('became-law') || cls.has('executive-signature') || cls.has('veto-override-passage')) return { k: 'law', label: res ? 'Adopted' : 'Signed into law', step: 5 };
-  if (cls.has('executive-veto')) return { k: 'vetoed', label: 'Vetoed', step: 4 };
-  if (cls.has('executive-receipt')) return { k: 'governor', label: st === 'DC' ? 'Sent to the Mayor' : 'Sent to the Governor', step: 4 };
-  const one = b.ch === 'j' || st === 'NE' || st === 'DC';
-  if ((passed.has('u') && passed.has('l')) || passed.has('j') || (one && passed.size)) return { k: 'passed', label: res ? 'Adopted' : 'Passed', step: 3 };
-  if (passed.size) return { k: 'passed-one', label: `Passed the ${ST.chamberName(st, [...passed][0] === 'u' ? 'upper' : 'lower')}`, step: 2 };
-  if (last && last.includes('failure')) return { k: 'failed', label: 'Failed', step: 1 };
-  if (cls.has('referral-committee')) return { k: 'committee', label: 'In committee', step: 1 };
-  return { k: 'introduced', label: 'Introduced', step: 0 };
+const sessionsOf = st => all('SELECT s, used, j FROM sessions WHERE st = ? ORDER BY s', st).map(r => Object.assign(JSON.parse(r.j), { idx: r.s, used: !!r.used }));
+// sessions that have bills
+const sessions = st => sessionsOf(st).filter(s => s.used);
+const billOf = (st, r, ss = sessionsOf(st)) => { const b = JSON.parse(r.j); b.i = r.i; b.slug = slugOf(b.n); b.sess = ss[b.s]; return b; };
+const bill = (st, sid, slug) => { const r = get('SELECT i, j FROM bills WHERE st = ? AND sid = ? AND slug = ? ORDER BY i DESC LIMIT 1', st, sid, slug); return r ? billOf(st, r) : null; };
+// bills by position, in the order given
+function billsAt(st, is) {
+  if (!is.length) return [];
+  const ss = sessionsOf(st), m = new Map(all(`SELECT i, j FROM bills WHERE st = ? AND i IN (SELECT value FROM json_each(?))`, st, JSON.stringify(is)).map(r => [r.i, billOf(st, r, ss)]));
+  return is.map(i => m.get(i)).filter(Boolean);
+}
+// bill number and title by position, for naming roll calls
+function titles(st, is) {
+  const want = [...new Set(is.filter(i => i != null))]; if (!want.length) return new Map();
+  return new Map(all(`SELECT i, json_extract(j, '$.n') n, json_extract(j, '$.t') t FROM bills WHERE st = ? AND i IN (SELECT value FROM json_each(?))`, st, JSON.stringify(want)).map(r => [r.i, { n: r.n, t: r.t }]));
 }
 
-// how one person voted on each roll call: [[vote, option]] newest first
-function votesOf(g, id) {
-  const at = g.people.indexOf(id); if (at < 0) return [];
-  const out = [];
-  for (const v of g.votes) for (const [o, l] of Object.entries(v.p)) if (l.includes(at)) { out.push([v, o]); break; }
-  return out;
+// a filtered list of bills: { total, bills } for one page, in file order (latest action first)
+// f: { sid, ch, status: 'law'|'passed'|'vetoed', at, only: [bill positions], text, exact, offset, limit }
+function list(st, f) {
+  const w = ['st = ?'], a = [st];
+  if (f.only) { w.push('i IN (SELECT value FROM json_each(?))'); a.push(JSON.stringify(f.only)); }
+  if (f.sid) { w.push('sid = ?'); a.push(f.sid); }
+  if (f.status === 'law') w.push(`sk = 'law'`);
+  else if (f.status === 'passed') w.push(`step >= 3 AND sk <> 'vetoed'`);
+  else if (f.status === 'vetoed') w.push(`sk = 'vetoed'`);
+  if (f.at) { w.push('sk = ? AND res = 0'); a.push(f.at); }
+  if (f.ch) { w.push('ch = ?'); a.push(f.ch); }
+  if (f.text && f.text.length) { w.push(Q.terms('srch', f.text)); a.push(...f.text); }
+  const where = w.join(' AND ');
+  const total = get(`SELECT COUNT(*) n FROM bills WHERE ${where}`, ...a).n;
+  // an exact bill number comes first
+  const ex = f.exact != null;
+  const rows = all(`SELECT i, j FROM bills WHERE ${where} ${ex ? 'ORDER BY (nk = ?) DESC, i' : 'ORDER BY i'} LIMIT ? OFFSET ?`, ...a, ...(ex ? [f.exact] : []), f.limit, f.offset);
+  const ss = sessionsOf(st);
+  return { total, bills: rows.map(r => billOf(st, r, ss)) };
 }
-const sponsoredBy = (g, id) => g.bills.filter(b => b.sp.some(s => s[0] === id));
+// counts of this term's bills (resolutions left out) by status, optionally in one session or chamber: [{ sk, step, n }]
+const statusCounts = (st, sid, ch) => all(`SELECT sk, step, COUNT(*) n FROM bills WHERE st = ? AND res = 0${sid ? ' AND sid = ?' : ''}${ch ? ' AND ch = ?' : ''} GROUP BY sk, step`, st, ...(sid ? [sid] : []), ...(ch ? [ch] : []));
+// the latest laws (resolutions left out), latest action first
+const laws = (st, n) => { const ss = sessionsOf(st); return all(`SELECT i, j FROM bills WHERE st = ? AND sk = 'law' AND res = 0 ORDER BY la DESC, i LIMIT ?`, st, n).map(r => billOf(st, r, ss)); };
 
-module.exports = { load, has, counts, votesOf, sponsoredBy, slugOf };
+const voteOf = r => Object.assign(JSON.parse(r.j), { i: r.i });
+const vote = (st, id) => { const r = get('SELECT i, j FROM votes WHERE st = ? AND id = ? ORDER BY i DESC LIMIT 1', st, id); return r ? voteOf(r) : null; };
+function votesAt(st, is) {
+  if (!is.length) return [];
+  const m = new Map(all(`SELECT i, j FROM votes WHERE st = ? AND i IN (SELECT value FROM json_each(?))`, st, JSON.stringify(is)).map(r => [r.i, voteOf(r)]));
+  return is.map(i => m.get(i)).filter(Boolean);
+}
+// roll calls in file order (newest first): { total, votes } for one page; f: { only: [vote positions], ch, failed, offset, limit }
+function votes(st, f) {
+  const w = ['st = ?'], a = [st];
+  if (f.only) { w.push('i IN (SELECT value FROM json_each(?))'); a.push(JSON.stringify(f.only)); }
+  if (f.ch) { w.push('ch = ?'); a.push(f.ch); }
+  if (f.failed) w.push('pass = 0');
+  const where = w.join(' AND ');
+  return { total: get(`SELECT COUNT(*) n FROM votes WHERE ${where}`, ...a).n, votes: all(`SELECT i, j FROM votes WHERE ${where} ORDER BY i LIMIT ? OFFSET ?`, ...a, f.limit, f.offset).map(voteOf) };
+}
+// chambers that held roll calls
+const voteChambers = st => all('SELECT DISTINCT ch FROM votes WHERE st = ? AND ch IS NOT NULL', st).map(r => r.ch);
+// how one person voted: [[vote position, option]] newest first, the vote rows not loaded
+const votesOf = (st, id) => { const r = get('SELECT j FROM pvotes WHERE st = ? AND k = ?', st, id); return r ? JSON.parse(r.j) : []; };
+// the bills a person sponsored or cosponsored: [[bill position, 1 when a primary sponsor]] in file order
+const sponsoredBy = (st, id) => { const r = get('SELECT j FROM pbills WHERE st = ? AND pid = ?', st, id); return r ? JSON.parse(r.j) : []; };
+// the voters on the state's roll calls: Open States person ids, or '=Name' for one not matched
+const people = st => all('SELECT k FROM people WHERE st = ? ORDER BY idx', st).map(r => r.k);
+
+module.exports = { has, counts, meta, sessions, bill, billsAt, titles, list, statusCounts, laws, vote, votesAt, votes, voteChambers, votesOf, sponsoredBy, people, slugOf };

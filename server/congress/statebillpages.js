@@ -28,10 +28,11 @@ function pager(path, page, pages) {
   return `<nav class="pager" aria-label="Pages">${page > 1 ? `<a href="${u(page - 1)}">Newer</a>` : '<span></span>'}<span>Page ${page} of ${pages}</span>${page < pages ? `<a href="${u(page + 1)}">Older</a>` : '<span></span>'}</nav>`;
 }
 const seg = (label, opts, cur, qs, key) => `<div class="seg sm" role="group" aria-label="${label}">${opts.map(([v, l]) => `<a href="${qs(key, v)}" aria-pressed="${(cur || null) === v}">${esc(l)}</a>`).join('')}</div>`;
-const bicameral = g => g.bills.some(b => b.ch === 'u') && g.bills.some(b => b.ch === 'l');
 const sponsorName = (s) => { const p = s[0] && S.byId.get(s[0]); return p ? `<a href="${SP.shref(p)}">${esc(p.name)}</a>` : esc(s[1]); };
 const primaries = b => b.sp.filter(s => s[2]);
-const voteTitle = (g, v) => { const b = v.b != null ? g.bills[v.b] : null; return b ? `${b.n}: ${clip(b.t, 110)}` : clip(v.m, 120) || 'Roll call'; };
+// tt: bill number and title by bill position (SB.titles) for the roll calls shown
+const voteTitle = (tt, v) => { const b = v.b != null ? tt.get(v.b) : null; return b ? `${b.n}: ${clip(b.t, 110)}` : clip(v.m, 120) || 'Roll call'; };
+const titlesFor = (st, vs) => SB.titles(st, vs.map(v => v.b));
 
 // ---------------- progress track ----------------
 function track(st, b) {
@@ -50,52 +51,41 @@ function billRow(st, b, extra = '') {
   const sp = primaries(b)[0];
   return `<li><a href="${billHref(st, b)}"><span class="rr-meta"><span class="st-bs s-${b.status.k}">${esc(b.status.label)}</span> ${esc(b.n)}${b.la ? `, ${date(b.la)}` : ''}</span><b>${esc(clip(b.t, 200))}</b><span class="rr-q">${sp ? `${esc(sp[1])}${primaries(b).length > 1 ? ' and others' : ''}. ` : ''}${esc(clip(b.lad || '', 160))}${extra}</span></a></li>`;
 }
-function voteRow(st, g, v, opt) {
+function voteRow(st, tt, v, opt) {
   const tot = (v.c.yes || 0) + (v.c.no || 0) || 1;
-  return `<li><a href="${base(st)}/vote/${v.id}"><span class="rr-meta">${opt ? `<span class="vc ${optCls(opt)}">${esc(optWord(opt))}</span> ` : ''}${esc(chWord(st, v.ch))}${v.d ? `, ${date(v.d)}` : ''}</span><b>${esc(voteTitle(g, v))}</b><span class="rr-q">${esc(clip(v.m, 140))}. <em class="res ${passed(v) ? 'ok' : 'no'}">${passed(v) ? 'Passed' : 'Failed'}</em> ${tallyOf(v)}</span><span class="bar" aria-hidden="true"><i class="vY" style="width:${((v.c.yes || 0) / tot * 100).toFixed(1)}%"></i><i class="vN" style="width:${((v.c.no || 0) / tot * 100).toFixed(1)}%"></i></span></a></li>`;
+  return `<li><a href="${base(st)}/vote/${v.id}"><span class="rr-meta">${opt ? `<span class="vc ${optCls(opt)}">${esc(optWord(opt))}</span> ` : ''}${esc(chWord(st, v.ch))}${v.d ? `, ${date(v.d)}` : ''}</span><b>${esc(voteTitle(tt, v))}</b><span class="rr-q">${esc(clip(v.m, 140))}. <em class="res ${passed(v) ? 'ok' : 'no'}">${passed(v) ? 'Passed' : 'Failed'}</em> ${tallyOf(v)}</span><span class="bar" aria-hidden="true"><i class="vY" style="width:${((v.c.yes || 0) / tot * 100).toFixed(1)}%"></i><i class="vN" style="width:${((v.c.no || 0) / tot * 100).toFixed(1)}%"></i></span></a></li>`;
 }
 
-const isRes = b => b.k.some(k => /resolution/.test(k));
 const STAGES = { introduced: 'Introduced', committee: 'In committee', 'passed-one': 'Passed one chamber', passed: 'Passed the legislature', governor: 'Awaiting the Governor', law: 'Became law', failed: 'Failed a floor vote', vetoed: 'Vetoed' };
 function bills(st, q) {
-  const g = SB.load(st); if (!g) return null;
+  const m = SB.meta(st); if (!m) return null;
   const path = `${base(st)}/bills`, qs = qsFor(path, q), page = Math.max(1, +q.get('page') || 1);
   const sess = q.get('session'), status = q.get('status'), ch = q.get('chamber'), text = (q.get('q') || '').trim(), spSlug = q.get('sponsor');
   const sponsor = spSlug && S.bySlug.get(st + '/' + spSlug);
-  let list = g.bills;
-  if (sponsor) list = list.filter(b => b.sp.some(s => s[0] === sponsor.id));
-  if (sess) list = list.filter(b => b.sess.id === sess);
-  if (status === 'law') list = list.filter(b => b.status.k === 'law');
-  else if (status === 'passed') list = list.filter(b => b.status.step >= 3 && b.status.k !== 'vetoed');
-  else if (status === 'vetoed') list = list.filter(b => b.status.k === 'vetoed');
-  const at = q.get('at'); if (at && STAGES[at]) list = list.filter(b => b.status.k === at && !isRes(b));
-  if (ch === 'u' || ch === 'l') list = list.filter(b => b.ch === ch);
-  if (text) {
-    const terms = D.norm(text).split(' ').filter(Boolean), num = text.toLowerCase().replace(/[^a-z0-9]/g, '');
-    list = list.filter(b => { const k = D.norm(b.n + ' ' + b.n.replace(/\s+/g, '') + ' ' + b.t); return terms.every(t => k.includes(t)); });
-    // an exact bill number comes first
-    const exact = b => b.n.toLowerCase().replace(/[^a-z0-9]/g, '') === num;
-    list = [...list.filter(exact), ...list.filter(b => !exact(b))];
-  }
-  const per = 40, pages = Math.ceil(list.length / per);
-  const sessions = g.sessions.filter(s => g.bills.some(b => b.sess === s));
+  const at = q.get('at');
+  const per = 40;
+  // terms of the search, and the bill number an exact match comes first for
+  const r = SB.list(st, { only: sponsor ? SB.sponsoredBy(st, sponsor.id).map(x => x[0]) : null, sid: sess || null, status: ['law', 'passed', 'vetoed'].includes(status) ? status : null,
+    at: at && STAGES[at] ? at : null, ch: ch === 'u' || ch === 'l' ? ch : null, text: text ? D.norm(text).split(' ').filter(Boolean) : null,
+    exact: text ? text.toLowerCase().replace(/[^a-z0-9]/g, '') : null, offset: (page - 1) * per, limit: per });
+  const pages = Math.ceil(r.total / per);
+  const sessions = SB.sessions(st);
   const name = D.STATES[st];
   const body = `<div class="wrap narrow"><p class="crumb"><a href="${base(st)}">${esc(name)}</a></p><h1>${sponsor ? `Bills sponsored by ${esc(sponsor.name)}` : at && STAGES[at] ? `${esc(name)} bills: ${esc(STAGES[at].toLowerCase())}` : `${esc(name)} bills`}</h1>
   <form class="st-find" action="${path}" method="get" role="search">${[...q].filter(([k]) => !['q', 'page'].includes(k)).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('')}<label class="vh" for="bq">Search bills</label><input id="bq" name="q" type="search" value="${esc(text)}" placeholder="Bill number or words in the title"><button class="btn">Search</button></form>
   <div class="filters">${sessions.length > 1 ? seg('Session', [[null, 'All Sessions'], ...sessions.map(s => [s.id, s.name.replace(/ Regular Session$/, '')])], sess, qs, 'session') : ''}
   ${seg('Status', [[null, 'All Bills'], ['passed', 'Passed'], ['law', 'Became Law'], ['vetoed', 'Vetoed']], status, qs, 'status')}
-  ${bicameral(g) ? seg('Chamber', [[null, 'Both Chambers'], ['u', chamberName(st, 'upper')], ['l', chamberName(st, 'lower')]], ch, qs, 'chamber') : ''}</div>
-  <p class="sub">${list.length.toLocaleString('en-US')} bill${list.length === 1 ? '' : 's'}, latest action first.${sponsor ? ` <a href="${path}">All ${esc(name)} bills</a>` : ''}</p>
-  ${list.length ? `<ol class="rolls st-blist">${list.slice((page - 1) * per, page * per).map(b => billRow(st, b)).join('')}</ol>` : ''}${pager(qs('page', null), page, pages)}</div>`;
-  return layout({ title: sponsor ? `Bills sponsored by ${sponsor.name}` : `${name} bills`, desc: `Every bill in the ${name} ${chamberName(st, bicameral(g) ? 'legislature' : 'legislature')} this term: status, sponsors, actions and roll call votes.`, path, body, active: '/states', sub: SP.sub(st, 'bills') });
+  ${m.bicam ? seg('Chamber', [[null, 'Both Chambers'], ['u', chamberName(st, 'upper')], ['l', chamberName(st, 'lower')]], ch, qs, 'chamber') : ''}</div>
+  <p class="sub">${r.total.toLocaleString('en-US')} bill${r.total === 1 ? '' : 's'}, latest action first.${sponsor ? ` <a href="${path}">All ${esc(name)} bills</a>` : ''}</p>
+  ${r.total ? `<ol class="rolls st-blist">${r.bills.map(b => billRow(st, b)).join('')}</ol>` : ''}${pager(qs('page', null), page, pages)}</div>`;
+  return layout({ title: sponsor ? `Bills sponsored by ${sponsor.name}` : `${name} bills`, desc: `Every bill in the ${name} ${chamberName(st, 'legislature')} this term: status, sponsors, actions and roll call votes.`, path, body, active: '/states', sub: SP.sub(st, 'bills') });
 }
 
 function bill(st, sessId, slug) {
-  const g = SB.load(st); if (!g) return null;
-  const b = g.byKey.get(sessId + '/' + slug); if (!b) return null;
+  const b = SB.bill(st, sessId, slug); if (!b) return null;
   const prim = primaries(b), co = b.sp.filter(s => !s[2]);
   const primPeople = prim.map(s => [s, s[0] && S.byId.get(s[0])]);
-  const votes = b.v.map(i => g.votes[i]);
+  const votes = SB.votesAt(st, b.v), tt = titlesFor(st, votes);
   const acts = [...b.a].reverse();
   const os = `https://openstates.org/${st.toLowerCase()}/bills/${encodeURIComponent(b.sess.id)}/${encodeURIComponent(b.n.replace(/\s+/g, ''))}/`;
   const body = `<div class="wrap narrow"><p class="crumb"><a href="${base(st)}">${esc(D.STATES[st])}</a> <a href="${base(st)}/bills?session=${encodeURIComponent(b.sess.id)}">${esc(b.sess.name)}</a></p>
@@ -106,35 +96,38 @@ function bill(st, sessId, slug) {
   ${b.abs ? `<h2>Summary</h2><p>${esc(b.abs)}</p>` : ''}
   ${prim.length ? `<h2>Sponsor${prim.length === 1 ? '' : 's'}</h2><ul class="cards">${primPeople.map(([s, p]) => `<li>${p ? SP.stateLink(p) : `<span class="who"><span><b>${esc(s[1])}</b></span></span>`}</li>`).join('')}</ul>` : ''}
   ${co.length ? `<h2>Cosponsors <span class="cnt">${co.length}</span></h2><ul class="names cols3">${co.map(s => `<li>${sponsorName(s)}</li>`).join('')}</ul>` : ''}
-  ${votes.length ? `<h2>Roll call votes</h2><ol class="rolls">${votes.map(v => voteRow(st, g, v)).join('')}</ol>` : ''}
+  ${votes.length ? `<h2>Roll call votes</h2><ol class="rolls">${votes.map(v => voteRow(st, tt, v)).join('')}</ol>` : ''}
   ${acts.length ? `<h2>Actions</h2><div class="tbl"><table class="st-acts"><thead><tr><th>Date</th><th>Where</th><th>Action</th></tr></thead><tbody>${acts.map(a => `<tr><td>${a[0] ? date(a[0]) : ''}</td><td>${esc(chWord(st, a[2]))}</td><td>${esc(a[1])}</td></tr>`).join('')}</tbody></table></div>` : ''}
   <p><a class="btn" href="${esc(os)}" rel="noopener">${esc(b.n)} on Open States</a></p></div>`;
   return layout({ title: `${D.STATES[st]} ${b.n}: ${clip(b.t, 90)}`, desc: clip(`${D.STATES[st]} ${b.n} (${b.sess.name}), ${b.t}. ${b.status.label}. Sponsors, actions and roll call votes.`, 300), path: billHref(st, b), body, active: '/states', sub: SP.sub(st, 'bills') });
 }
 
 function votes(st, q) {
-  const g = SB.load(st); if (!g) return null;
+  if (!SB.meta(st)) return null;
   const path = `${base(st)}/votes`, qs = qsFor(path, q), page = Math.max(1, +q.get('page') || 1);
   const ch = q.get('chamber'), mSlug = q.get('member');
   const member = mSlug && S.bySlug.get(st + '/' + mSlug);
-  let list = member ? SB.votesOf(g, member.id) : g.votes.map(v => [v, null]);
-  if (ch === 'u' || ch === 'l') list = list.filter(([v]) => v.ch === ch);
-  if (q.get('result') === 'fail') list = list.filter(([v]) => !passed(v));
-  const per = 40, pages = Math.ceil(list.length / per);
+  const mine = member ? new Map(SB.votesOf(st, member.id)) : null;
+  const per = 40;
+  const r = SB.votes(st, { only: mine ? [...mine.keys()] : null, ch: ch === 'u' || ch === 'l' ? ch : null, failed: q.get('result') === 'fail', offset: (page - 1) * per, limit: per });
+  const list = r.votes.map(v => [v, mine ? mine.get(v.i) : null]), total = r.total, pages = Math.ceil(total / per), tt = titlesFor(st, r.votes);
   const name = D.STATES[st];
-  const chambers = [...new Set(g.votes.map(v => v.ch))].filter(c => c === 'u' || c === 'l');
+  const chambers = SB.voteChambers(st).filter(c => c === 'u' || c === 'l');
   const body = `<div class="wrap narrow"><p class="crumb"><a href="${base(st)}">${esc(name)}</a>${member ? ` <a href="${SP.shref(member)}">${esc(member.name)}</a>` : ''}</p><h1>${member ? `How ${esc(member.name)} voted` : `${esc(name)} roll call votes`}</h1>
   <div class="filters">${!member && chambers.length > 1 ? seg('Chamber', [[null, 'Both Chambers'], ['u', chamberName(st, 'upper')], ['l', chamberName(st, 'lower')]], ch, qs, 'chamber') : ''}
   ${seg('Result', [[null, 'All Votes'], ['fail', 'Failed']], q.get('result'), qs, 'result')}</div>
-  <p class="sub">${list.length.toLocaleString('en-US')} roll call${list.length === 1 ? '' : 's'} this term, newest first.${member ? ` <a href="${path}">All ${esc(name)} roll calls</a>` : ''}</p>
-  ${list.length ? `<ol class="rolls">${list.slice((page - 1) * per, page * per).map(([v, o]) => voteRow(st, g, v, o)).join('')}</ol>` : ''}${pager(qs('page', null), page, pages)}</div>`;
+  <p class="sub">${total.toLocaleString('en-US')} roll call${total === 1 ? '' : 's'} this term, newest first.${member ? ` <a href="${path}">All ${esc(name)} roll calls</a>` : ''}</p>
+  ${total ? `<ol class="rolls">${list.map(([v, o]) => voteRow(st, tt, v, o)).join('')}</ol>` : ''}${pager(qs('page', null), page, pages)}</div>`;
   return layout({ title: member ? `How ${member.name} voted` : `${name} roll call votes`, desc: member ? `Every roll call vote ${member.name} cast in the ${name} legislature this term.` : `Every recorded roll call vote in the ${name} legislature this term, with results and how each member voted.`, path, body, active: '/states', sub: SP.sub(st, 'votes') });
 }
 
 function vote(st, id) {
-  const g = SB.load(st); if (!g) return null;
-  const v = g.voteById.get(id); if (!v) return null;
-  const b = v.b != null ? g.bills[v.b] : null;
+  const v = SB.vote(st, id); if (!v) return null;
+  const b = v.b != null ? SB.billsAt(st, [v.b])[0] || null : null;
+  const tt = new Map(b ? [[v.b, b]] : []);
+  // the voters: our officeholders where Open States matched them
+  const people = SB.people(st);
+  const g = { people, who: people.map(k => k[0] === '=' ? { name: k.slice(1) } : S.byId.get(k) || null) };
   const opts = Object.keys(v.p).sort((a, c) => optRank(a) - optRank(c));
   const party = w => w && w.party ? (w.party === 'D' || w.party === 'R' || w.party === 'I' ? w.party : 'O') : '?';
   const parties = ['D', 'R', 'I', 'O', '?'].filter(pt => opts.some(o => v.p[o].some(i => party(g.who[i]) === pt)));
@@ -143,34 +136,35 @@ function vote(st, id) {
   const nameOf = i => { const w = g.who[i]; return w && w.slug ? `<a href="${SP.shref(w)}">${esc(w.name)}</a>${w.district ? ` <small>${esc(w.party || '')}${w.district ? ', ' + esc(w.district) : ''}</small>` : ''}` : esc(w ? w.name : (g.people[i] || '').replace(/^=/, '')); };
   const sortName = i => { const w = g.who[i]; return (w && (w.last || w.name)) || g.people[i] || ''; };
   const body = `<div class="wrap"><p class="crumb"><a href="${base(st)}">${esc(D.STATES[st])}</a> <a href="${base(st)}/votes">Roll call votes</a></p>
-  <h1>${esc(voteTitle(g, v))}</h1>
+  <h1>${esc(voteTitle(tt, v))}</h1>
   <p class="lede">${esc(v.m)}. ${esc(chWord(st, v.ch))}${v.d ? `, ${date(v.d, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}` : ''}.</p>
   <p class="verdict"><b class="res ${passed(v) ? 'ok' : 'no'}">${passed(v) ? 'Passed' : 'Failed'}</b> <span>${esc(counts)}.</span></p>
   <div class="cols"><div class="col-main">
   ${opts.length ? `<h2>How every member voted</h2><div class="vgroups">${opts.map(o => `<details${o === 'yes' || o === 'no' ? ' open' : ''}><summary>${esc(optWord(o))} <span class="cnt">${v.p[o].length}</span></summary><ul class="names cols3">${[...v.p[o]].sort((a, c) => sortName(a).localeCompare(sortName(c))).map(i => `<li>${nameOf(i)}</li>`).join('')}</ul></details>`).join('')}</div>` : '<p class="sub">The legislature published totals only for this vote.</p>'}
   </div><aside class="col-side">${opts.length && parties.length ? `<div class="tbl"><table><thead><tr><th>Party</th>${opts.map(o => `<th class="n">${esc(optWord(o))}</th>`).join('')}</tr></thead><tbody>${parties.map(pt => `<tr><td>${pt === 'D' || pt === 'R' || pt === 'I' ? `<span class="pc p${pt}">${pt}</span> ` : ''}${esc(ptName(pt))}</td>${opts.map(o => `<td class="n">${v.p[o].filter(i => party(g.who[i]) === pt).length}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : ''}
   ${b ? `<h2>The bill</h2><p><a href="${billHref(st, b)}">${esc(b.n)}</a>: ${esc(clip(b.t, 300))}</p><p class="sub">${esc(b.status.label)}${b.la ? `. Latest action ${date(b.la)}: ${esc(b.lad || '')}` : ''}</p>` : ''}</aside></div></div>`;
-  return layout({ title: `${voteTitle(g, v)}: ${D.STATES[st]} ${chWord(st, v.ch)} vote`, desc: clip(`${D.STATES[st]} ${chWord(st, v.ch)} roll call${v.d ? ' on ' + date(v.d) : ''}: ${v.m}, ${passed(v) ? 'passed' : 'failed'} ${tallyOf(v)}. How every member voted.`, 300), path: `${base(st)}/vote/${v.id}`, body, active: '/states', sub: SP.sub(st, 'votes') });
+  return layout({ title: `${voteTitle(tt, v)}: ${D.STATES[st]} ${chWord(st, v.ch)} vote`, desc: clip(`${D.STATES[st]} ${chWord(st, v.ch)} roll call${v.d ? ' on ' + date(v.d) : ''}: ${v.m}, ${passed(v) ? 'passed' : 'failed'} ${tallyOf(v)}. How every member voted.`, 300), path: `${base(st)}/vote/${v.id}`, body, active: '/states', sub: SP.sub(st, 'votes') });
 }
 
 // ---------------- a legislator's record ----------------
 function record(p) {
   if (!p || p.kind !== 'leg') return '';
-  const g = SB.load(p.state); if (!g) return '';
+  if (!SB.meta(p.state)) return '';
   const st = p.state, out = [];
-  const spon = SB.sponsoredBy(g, p.id);
-  const prim = spon.filter(b => b.sp.some(s => s[0] === p.id && s[2]));
+  const spon = SB.sponsoredBy(st, p.id);
+  const prim = spon.filter(x => x[1]).map(x => x[0]);
   if (spon.length) {
-    const law = prim.filter(b => b.status.k === 'law').length;
+    const law = prim.length ? SB.list(st, { only: prim, status: 'law', offset: 0, limit: 0 }).total : 0;
     out.push(`<section class="sec" id="bills"><h2>Bills</h2><p class="sub">Sponsored ${prim.length.toLocaleString('en-US')} bill${prim.length === 1 ? '' : 's'} this term${law ? `, ${law} signed into law or adopted` : ''}, and cosponsored ${(spon.length - prim.length).toLocaleString('en-US')}.</p>
-    ${prim.length ? `<ol class="rolls st-blist">${prim.slice(0, 8).map(b => billRow(st, b)).join('')}</ol>` : ''}
+    ${prim.length ? `<ol class="rolls st-blist">${SB.billsAt(st, prim.slice(0, 8)).map(b => billRow(st, b)).join('')}</ol>` : ''}
     <p><a class="more" href="${base(st)}/bills?sponsor=${p.slug}">All ${spon.length.toLocaleString('en-US')} bills</a></p></section>`);
   }
-  const vs = SB.votesOf(g, p.id);
+  const vs = SB.votesOf(st, p.id);
   if (vs.length) {
     const missed = vs.filter(([, o]) => MISSED.has(o)).length;
+    const opt = new Map(vs.slice(0, 10)), top = SB.votesAt(st, [...opt.keys()]), tt = titlesFor(st, top);
     out.push(`<section class="sec" id="votes"><h2>Votes</h2><p class="sub">${vs.length.toLocaleString('en-US')} recorded roll calls this term${missed ? `; absent or not voting on ${missed.toLocaleString('en-US')} (${Math.round(missed / vs.length * 100) || '<1'}%)` : ', with none missed'}.</p>
-    <ul class="vlist">${vs.slice(0, 10).map(([v, o]) => `<li><span class="vc ${optCls(o)}">${esc(optWord(o))}</span><a href="${base(st)}/vote/${v.id}"><b>${esc(voteTitle(g, v))}</b><small>${esc(clip(v.m, 120))}, ${v.d ? date(v.d) : ''}. ${passed(v) ? 'Passed' : 'Failed'} ${tallyOf(v)}</small></a></li>`).join('')}</ul>
+    <ul class="vlist">${top.map(v => [v, opt.get(v.i)]).map(([v, o]) => `<li><span class="vc ${optCls(o)}">${esc(optWord(o))}</span><a href="${base(st)}/vote/${v.id}"><b>${esc(voteTitle(tt, v))}</b><small>${esc(clip(v.m, 120))}, ${v.d ? date(v.d) : ''}. ${passed(v) ? 'Passed' : 'Failed'} ${tallyOf(v)}</small></a></li>`).join('')}</ul>
     <p><a class="more" href="${base(st)}/votes?member=${p.slug}">All ${vs.length.toLocaleString('en-US')} votes</a></p></section>`);
   }
   return out.join('');
@@ -178,22 +172,23 @@ function record(p) {
 
 // ---------------- bill tracker: how far this term's bills have gone ----------------
 function tracker(st, q) {
-  const g = SB.load(st); if (!g) return null;
+  const m = SB.meta(st); if (!m) return null;
   const name = D.STATES[st], exec = st === 'DC' ? 'Mayor' : 'Governor';
-  const one = !bicameral(g);
-  const sessions = g.sessions.filter(s => g.bills.some(b => b.sess === s));
+  const one = !m.bicam;
+  const sessions = SB.sessions(st);
   const sess = sessions.some(s => s.id === q.get('session')) ? q.get('session') : null;
   const ch = !one && (q.get('chamber') === 'u' || q.get('chamber') === 'l') ? q.get('chamber') : null;
-  const list = g.bills.filter(b => !isRes(b) && (!sess || b.sess.id === sess) && (!ch || b.ch === ch));
+  // this term's bills (resolutions left out) by where they stand
+  const cs = SB.statusCounts(st, sess, ch), list = { length: cs.reduce((a, r) => a + r.n, 0) };
   if (!list.length && !sess && !ch) return null;
   const steps = [
     ['introduced', 0, 'Introduced'], ['committee', 1, 'Committee'],
     ...(one ? [] : [['passed-one', 2, 'One chamber']]),
     ['passed', 3, one ? 'Passed' : 'Both chambers'],
     // a legislature whose feed never records what the executive did with a bill (Puerto Rico) stops at passage
-    ...(g.bills.some(b => b.status.k === 'law') ? [['governor', 4, exec], ['law', 5, 'Law']] : [])];
-  const at = {}; for (const b of list) at[b.status.k] = (at[b.status.k] || 0) + 1;
-  const reached = steps.map(([, n]) => list.filter(b => b.status.step >= n).length);
+    ...(m.haslaw ? [['governor', 4, exec], ['law', 5, 'Law']] : [])];
+  const at = {}; for (const r of cs) at[r.sk] = (at[r.sk] || 0) + r.n;
+  const reached = steps.map(([, n]) => cs.filter(r => r.step >= n).reduce((a, r) => a + r.n, 0));
   const total = list.length || 1;
   const link = (k, extra = {}) => { const u = new URLSearchParams(); if (sess) u.set('session', sess); if (ch) u.set('chamber', ch); u.set('at', k); for (const [a, v] of Object.entries(extra)) u.set(a, v); return `${base(st)}/bills?${u}`; };
   const qs = qsFor(`${base(st)}/tracker`, q);
@@ -238,14 +233,14 @@ function tracker(st, q) {
 
 // ---------------- hub: recent laws ----------------
 function hubSection(st) {
-  const g = SB.load(st); if (!g) return '';
-  const laws = g.bills.filter(b => b.status.k === 'law' && !b.k.some(k => /resolution/.test(k))).sort((a, c) => (c.la || '').localeCompare(a.la || '')).slice(0, 6);
-  const recent = g.votes.slice(0, 4);
+  const m = SB.meta(st); if (!m) return '';
+  const laws = SB.laws(st, 6);
+  const recent = SB.votes(st, { offset: 0, limit: 4 }).votes, tt = titlesFor(st, recent);
   if (!laws.length && !recent.length) return '';
   return `<section id="bills" class="sec"><h2><a href="${base(st)}/bills">Legislation</a></h2>
   ${laws.length ? `<h3>Recently signed into law</h3><ol class="rolls st-blist">${laws.map(b => billRow(st, b)).join('')}</ol>` : ''}
-  ${recent.length ? `<h3>Latest roll call votes</h3><ol class="rolls">${recent.map(v => voteRow(st, g, v)).join('')}</ol>` : ''}
-  <p><a class="more" href="${base(st)}/bills">All ${g.bills.length.toLocaleString('en-US')} bills this term</a> <a class="more" href="${base(st)}/votes">All ${g.votes.length.toLocaleString('en-US')} roll calls</a></p></section>`;
+  ${recent.length ? `<h3>Latest roll call votes</h3><ol class="rolls">${recent.map(v => voteRow(st, tt, v)).join('')}</ol>` : ''}
+  <p><a class="more" href="${base(st)}/bills">All ${m.nb.toLocaleString('en-US')} bills this term</a> <a class="more" href="${base(st)}/votes">All ${m.nv.toLocaleString('en-US')} roll calls</a></p></section>`;
 }
 
 module.exports = { bills, bill, votes, vote, record, hubSection, tracker };

@@ -9,28 +9,28 @@ const D = require('./data');
 const H = require('./html');
 const ST = require('./state');
 const SP = require('./statepages');
+const Q = require('./statedb');
 const { esc, layout } = H;
 const { S, chamberName } = ST;
 
-const E = { states: {}, byPerson: {}, dir: null };
-const cache = new Map();
+const E = { states: {}, byPerson: {}, db: null };
+// state-elections.json and state-elections.db (built from its state-elections/ folder by tools/state/sqlite.js) come from the
+// same place, the data disk first: the officeholder matches in the json are positions in that build's race lists
 function load() {
-  const f = [path.join(D.dataDir, 'state-elections.json'), path.join(__dirname, 'data', 'state-elections.json')].find(x => fs.existsSync(x));
+  const f = [path.join(D.dataDir, 'state-elections.json'), path.join(__dirname, 'data', 'state-elections.json')].find(x => fs.existsSync(x) && fs.existsSync(path.join(path.dirname(x), 'state-elections.db')));
   const j = f ? JSON.parse(fs.readFileSync(f, 'utf8')) : {};
   E.states = j.states || {}; E.byPerson = j.byPerson || {};
-  E.dir = f ? path.join(path.dirname(f), 'state-elections') : null;
-  cache.clear();
+  E.db = f ? path.join(path.dirname(f), 'state-elections.db') : null;
 }
 load();
-// one state's contests, with who each matched candidate is; the last 8 states read are kept in memory
-function races(st) {
-  if (cache.has(st)) { const v = cache.get(st); cache.delete(st); cache.set(st, v); return v; }
-  const f = E.dir && path.join(E.dir, st + '.json');
-  if (!f || !fs.existsSync(f)) return null;
-  const list = JSON.parse(fs.readFileSync(f, 'utf8')), who = new Map();
+const raceOf = r => JSON.parse(r.j);
+// contests by position: Map position -> contest
+const racesAt = (st, is) => new Map(is.length && E.db ? Q.all(E.db, 'SELECT i, j FROM races WHERE st = ? AND i IN (SELECT value FROM json_each(?))', st, JSON.stringify(is)).map(r => [r.i, raceOf(r)]) : []);
+// who each matched candidate of the state is: 'race:candidate' -> officeholder
+function whoIn(st) {
+  const who = new Map();
   for (const [id, hits] of Object.entries(E.byPerson)) { const p = S.byId.get(id); if (!p || p.state !== st) continue; for (const [i, ci] of hits) who.set(i + ':' + ci, p); }
-  const v = { list, who }; cache.set(st, v); if (cache.size > 8) cache.delete(cache.keys().next().value);
-  return v;
+  return who;
 }
 
 const base = st => `/state/${st.toLowerCase()}`;
@@ -53,9 +53,9 @@ const SECTIONS = [['x', 'Statewide offices'], ['u', null], ['l', null], ['j', nu
 // ---------------- officeholder section ----------------
 function record(p) {
   const hits = p && E.byPerson[p.id]; if (!hits || !hits.length) return '';
-  const R = races(p.state); if (!R) return '';
-  const st = p.state;
-  const rows = hits.map(([i, ci]) => [R.list[i], i, ci]).filter(([r]) => r).sort((a, b) => b[0].y - a[0].y);
+  if (!E.db) return '';
+  const st = p.state, R = racesAt(st, [...new Set(hits.map(h => h[0]))]);
+  const rows = hits.map(([i, ci]) => [R.get(i), i, ci]).filter(([r]) => r).sort((a, b) => b[0].y - a[0].y);
   return `<section class="sec" id="elections"><h2>Elections</h2>
   <div class="tbl"><table class="st-el"><thead><tr><th>Election</th><th>Office</th><th>Result</th><th class="n">Votes</th><th class="n">Share</th><th>Opponents</th></tr></thead><tbody>${rows.map(([r, i, ci]) => {
     const me = r.c[ci], others = r.c.filter((_, k) => k !== ci), decided = r.c.some(c => c[3]);
@@ -65,14 +65,13 @@ function record(p) {
 
 // ---------------- state results page ----------------
 function page(st, q) {
-  const name = D.STATES[st], meta = E.states[st], R = races(st); if (!name || !meta || !R || !R.list.length) return null;
-  const list = R.list;
-  const years = [...new Set(list.map(r => r.y))].sort((a, b) => b - a);
+  const name = D.STATES[st], meta = E.states[st]; if (!name || !meta || !E.db) return null;
+  const years = Q.all(E.db, 'SELECT DISTINCT y FROM races WHERE st = ?', st).map(r => r.y).sort((a, b) => b - a); if (!years.length) return null;
   const y = years.includes(+q.get('year')) ? +q.get('year') : years[0];
-  const inYear = list.map((r, i) => [r, i]).filter(([r]) => r.y === y);
-  const els = [...new Set(inYear.map(([r]) => elName(r)))].sort();
+  const els = Q.all(E.db, 'SELECT DISTINCT el FROM races WHERE st = ? AND y = ?', st, y).map(r => r.el).sort();
   const el = els.includes(q.get('el')) ? q.get('el') : (els.find(e => /general/i.test(e)) || els[0]);
-  const rows = inYear.filter(([r]) => elName(r) === el);
+  const rows = Q.all(E.db, 'SELECT i, j FROM races WHERE st = ? AND y = ? AND el = ? ORDER BY i', st, y, el).map(r => [raceOf(r), r.i]);
+  const R = { who: whoIn(st) };
   const qs = (k, v) => { const u = new URLSearchParams(q); if (v == null) u.delete(k); else u.set(k, v); if (k === 'year') u.delete('el'); const s = u.toString(); return `${base(st)}/elections${s ? '?' + s : ''}`; };
   const cand = (r, i, c) => { const p = R.who.get(i + ':' + r.c.indexOf(c)); return `${chip(c[1])} ${p ? `<a href="${SP.shref(p)}">${esc(p.name)}</a>` : esc(titleCase(c[0]))} <small>${num(c[2])} · ${pct(c[2], r.tot)}</small>`; };
   const raceRow = ([r, i]) => {
@@ -102,5 +101,5 @@ function page(st, q) {
   return layout({ title: `${name} elections, ${y}`, desc: `${name} ${y} election results from the state's official files: statewide offices, the legislature, judicial, local races and ballot questions, with vote counts and shares.`, path: `${base(st)}/elections`, body, active: '/states', sub: SP.sub(st, 'elections') });
 }
 
-const has = st => !!(E.states[st] && fs.existsSync(path.join(E.dir || '', st + '.json')));
+const has = st => !!(E.states[st] && E.db && Q.get(E.db, 'SELECT 1 x FROM races WHERE st = ? LIMIT 1', st));
 module.exports = { load, record, page, has };

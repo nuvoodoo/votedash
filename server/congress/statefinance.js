@@ -9,26 +9,27 @@ const D = require('./data');
 const H = require('./html');
 const ST = require('./state');
 const SP = require('./statepages');
+const Q = require('./statedb');
 const { esc, layout } = H;
 // amounts as filed, to the cent ($1,250.50; whole dollars without cents); the hub's top-ten list keeps the short form ($1K)
 const money = n => n == null || n === '' ? '' : typeof n !== 'number' ? esc(n) : (n < 0 ? '-' : '') + '$' + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 });
 const { S } = ST;
 
-let F = { people: {}, states: {} }, DIR = null;
-const cache = new Map();
-// state-finance.json and its state-finance/ folder are read from the same place, the deployed code first: the per-state files hold
-// byte offsets into each other, so a copy of the json on the data disk (refreshed nightly) must never pair with another build's folder
+let F = { people: {}, states: {} }, DIR = null, DB = null;
+// state-finance.json, its state-finance/ folder and state-finance.db (built from that folder by tools/state/sqlite.js) are read
+// from the same place, the deployed code first: the per-state files hold byte offsets into each other, so a copy of the json on
+// the data disk (refreshed nightly) must never pair with another build's folder
 function load() {
-  const f = [path.join(__dirname, 'data', 'state-finance.json'), path.join(D.dataDir, 'state-finance.json')].find(x => fs.existsSync(x) && fs.existsSync(path.join(path.dirname(x), 'state-finance')));
+  const f = [path.join(__dirname, 'data', 'state-finance.json'), path.join(D.dataDir, 'state-finance.json')].find(x => fs.existsSync(x) && fs.existsSync(path.join(path.dirname(x), 'state-finance')) && fs.existsSync(path.join(path.dirname(x), 'state-finance.db')));
   F = f ? JSON.parse(fs.readFileSync(f, 'utf8')) : { people: {}, states: {} };
-  DIR = f ? path.join(path.dirname(f), 'state-finance') : null; cache.clear();
+  DIR = f ? path.join(path.dirname(f), 'state-finance') : null;
+  DB = f ? path.join(path.dirname(f), 'state-finance.db') : null;
 }
 load();
-function filers(st) {
-  if (cache.has(st)) { const v = cache.get(st); cache.delete(st); cache.set(st, v); return v; }
-  const f = DIR && path.join(DIR, st + '.json'); if (!f || !fs.existsSync(f)) return null;
-  const v = JSON.parse(fs.readFileSync(f, 'utf8')); cache.set(st, v); if (cache.size > 6) cache.delete(cache.keys().next().value); return v;
-}
+// filer records are read from the database one page at a time
+const rowOf = r => r ? JSON.parse(r.j) : null;
+const filerAt = (st, i) => DB && Number.isInteger(i) && i >= 0 ? rowOf(Q.get(DB, 'SELECT j FROM filers WHERE st = ? AND i = ?', st, i)) : null;
+const hasFilers = st => !!(DB && Q.get(DB, 'SELECT 1 x FROM filers WHERE st = ? LIMIT 1', st));
 // every field of one filer beyond its totals: its own gzip member in {ST}.detail.gz (or part {ST}.detail.{n}.gz) at f.at = [offset, length, n]
 function detail(st, f) {
   if (!f.at || !DIR) return {};
@@ -167,37 +168,41 @@ const srcLine = (st, src) => { const s = F.states[st] || {}; return `<p class="p
 
 function record(p) {
   const e = p && F.people[p.id]; if (!e) return '';
-  const all = filers(e.st); if (!all) return '';
-  const mine = e.f.map(i => [all[i], i]).filter(([f]) => f).map(([f, i]) => [f, i, detail(e.st, f)]);
+  const mine = e.f.map(i => [filerAt(e.st, i), i]).filter(([f]) => f).map(([f, i]) => [f, i, detail(e.st, f)]);
   if (!mine.length) return '';
   return `<section class="sec" id="money"><h2>Campaign money</h2>${mine.map(([f, i, dt]) => summary(e.st, f, i, true, dt)).join('')}${srcLine(e.st, mine[0][2].src)}</section>`;
 }
 
 function hubSection(st) {
   const g = S.byState[st]; if (!g) return '';
-  const all = filers(st); if (!all) return '';
-  const latest = new Map(); all.forEach((f, i) => { if (f.id && f.raised != null && !latest.has(f.id)) latest.set(f.id, [f, i]); });
-  const rows = [...latest.values()].sort((a, b) => b[0].raised - a[0].raised).slice(0, 10);
+  if (!DB) return '';
+  // each officeholder's latest record with a total (the first in file order), the ten largest
+  const rows = Q.all(DB, `SELECT f.j FROM filers f JOIN (SELECT pid, MIN(i) mi FROM filers WHERE st = ? AND pid IS NOT NULL AND raised IS NOT NULL GROUP BY pid) m ON f.st = ? AND f.i = m.mi ORDER BY f.raised DESC, f.i LIMIT 10`, st, st).map(r => [rowOf(r)]);
   if (!rows.length) return '';
   return `<section id="money" class="sec"><h2><a href="${base(st)}/money">Campaign money</a></h2><ol class="rank">${rows.map(([f]) => { const p = S.byId.get(f.id); return `<li>${p ? `<a href="${SP.shref(p)}">${esc(p.name)}</a>` : esc(nm(f.name))} <small>${period(f)}</small><b class="amt">${H.money(f.raised)}</b></li>`; }).join('')}</ol><p><a class="more" href="${base(st)}/money">Every filer</a></p></section>`;
 }
 
 // every filer record of the state
 function page(st, q) {
-  const name = D.STATES[st], all = filers(st); if (!name || !all) return null;
-  const cycles = [...new Set(all.map(f => f.cycle).filter(Boolean))].sort((a, b) => b.localeCompare(a));
+  const name = D.STATES[st]; if (!name || !hasFilers(st)) return null;
+  const cycles = Q.all(DB, 'SELECT DISTINCT cycle FROM filers WHERE st = ? AND cycle IS NOT NULL', st).map(r => r.cycle).filter(Boolean).sort((a, b) => b.localeCompare(a));
   const cy = cycles.includes(q.get('cycle')) ? q.get('cycle') : null;
   const text = (q.get('q') || '').trim(), terms = D.norm(text).split(' ').filter(Boolean);
-  const rows = all.map((f, i) => [f, i]).filter(([f]) => (!cy || f.cycle === cy) && (!terms.length || (k => terms.every(t => k.includes(t)))(D.norm([f.name, f.committee, f.id && S.byId.get(f.id) ? S.byId.get(f.id).name : '', officeOf(st, f), f.district].filter(Boolean).join(' ')))));
+  // a term matches a filer's name, committee, office or district (srch), or the name of the officeholder it belongs to
+  const w = ['st = ?'], a = [st];
+  if (cy) { w.push('cycle = ?'); a.push(cy); }
+  for (const t of terms) { w.push('(instr(srch, ?) > 0 OR pid IN (SELECT value FROM json_each(?)))'); a.push(t, JSON.stringify(S.people.filter(p => D.norm(p.name).includes(t)).map(p => p.id))); }
+  const where = w.join(' AND '), count = Q.get(DB, `SELECT COUNT(*) n FROM filers WHERE ${where}`, ...a).n;
   const path = `${base(st)}/money`;
   const qs = (k, v) => { const p = new URLSearchParams(q); if (v == null) p.delete(k); else p.set(k, v); if (k !== 'page') p.delete('page'); const s = p.toString(); return path + (s ? '?' + s : ''); };
-  const per = 100, pages = Math.max(1, Math.ceil(rows.length / per)), pg = Math.min(Math.max(1, +q.get('page') || 1), pages);
+  const per = 100, pages = Math.max(1, Math.ceil(count / per)), pg = Math.min(Math.max(1, +q.get('page') || 1), pages);
+  const rows = Q.all(DB, `SELECT i, j FROM filers WHERE ${where} ORDER BY i LIMIT ? OFFSET ?`, ...a, per, (pg - 1) * per).map(r => [rowOf(r), r.i]);
   const pager = pages > 1 ? `<nav class="pager" aria-label="Pages">${pg > 1 ? `<a href="${qs('page', pg - 1 > 1 ? pg - 1 : null)}">Previous</a>` : '<span></span>'}<span>Page ${num(pg)} of ${num(pages)}</span>${pg < pages ? `<a href="${qs('page', pg + 1)}">Next</a>` : '<span></span>'}</nav>` : '';
   const body = `<div class="wrap"><p class="crumb"><a href="${base(st)}">${esc(name)}</a></p><h1>${esc(name)} campaign money</h1>
   <form class="st-find" action="${path}" method="get" role="search">${cy ? `<input type="hidden" name="cycle" value="${esc(cy)}">` : ''}<label class="vh" for="mq">Search filers</label><input id="mq" name="q" type="search" value="${esc(text)}" placeholder="Candidate, committee, office or district"><button class="btn">Search</button></form>
   ${cycles.length > 1 ? `<div class="filters"><div class="seg sm" role="group" aria-label="Cycle"><a href="${qs('cycle', null)}" aria-pressed="${!cy}">All</a>${cycles.map(c => `<a href="${qs('cycle', c)}" aria-pressed="${c === cy}">${esc(c)}</a>`).join('')}</div></div>` : ''}
-  <p class="sub">${num(rows.length)} filer record${rows.length === 1 ? '' : 's'}, latest first.</p>
-  ${rows.length ? `<div class="tbl"><table class="mtable"><thead><tr><th>Filer</th><th>Office</th><th>Period</th><th class="n">Raised</th><th class="n">Spent</th><th class="n">Cash on hand</th></tr></thead><tbody>${rows.slice((pg - 1) * per, pg * per).map(([f, i]) => { const p = f.id && S.byId.get(f.id);
+  <p class="sub">${num(count)} filer record${count === 1 ? '' : 's'}, latest first.</p>
+  ${count ? `<div class="tbl"><table class="mtable"><thead><tr><th>Filer</th><th>Office</th><th>Period</th><th class="n">Raised</th><th class="n">Spent</th><th class="n">Cash on hand</th></tr></thead><tbody>${rows.map(([f, i]) => { const p = f.id && S.byId.get(f.id);
     return `<tr><td><a href="${base(st)}/money/${i}">${esc(p ? p.name : nm(f.name))}</a>${f.ni ? ' <small>discrepancy</small>' : ''}</td><td>${esc(officeOf(st, f))}${f.district ? ' ' + esc(f.district) : ''}</td><td>${period(f)}</td><td class="n">${f.raised != null ? money(f.raised) : ''}</td><td class="n">${f.spent != null ? money(f.spent) : ''}</td><td class="n">${f.cash != null ? money(f.cash) : ''}</td></tr>`; }).join('')}</tbody></table></div>` : ''}${pager}
   ${srcLine(st)}${(F.states[st].sources || []).length ? `<p class="sub">Data: ${F.states[st].sources.map(x => `<a href="${esc(x.url)}" rel="noopener">${esc(x.label)}</a>`).join(', ')}.</p>` : ''}</div>`;
   return layout({ title: `${name} campaign money`, desc: `Every campaign committee's receipts, spending and cash on hand in ${name}, from the state's campaign finance disclosures.`, path: `${base(st)}/money`, body, active: '/states', sub: SP.sub(st, 'money') });
@@ -205,7 +210,7 @@ function page(st, q) {
 
 // one filer record: totals, every contributor and payee
 function filer(st, n) {
-  const name = D.STATES[st], all = filers(st), f = all && all[+n]; if (!name || !f) return null;
+  const name = D.STATES[st], f = /^\d+$/.test(n) ? filerAt(st, +n) : null; if (!name || !f) return null;
   const p = f.id && S.byId.get(f.id), who = p ? p.name : nm(f.name), dt = detail(st, f);
   const body = `<div class="wrap"><p class="crumb"><a href="${base(st)}">${esc(name)}</a> / <a href="${base(st)}/money">Campaign money</a></p><h1>${p ? `<a href="${SP.shref(p)}">${esc(who)}</a>` : esc(who)}</h1>
   <p class="sub">${esc(officeOf(st, f))}${f.district ? ' ' + esc(f.district) : ''}${f.party ? ` · ${esc(f.party)}` : ''}</p>

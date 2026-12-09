@@ -7,12 +7,7 @@ const D = require('./data');
 
 const districtKey = require('./district-key');
 
-const LOWER = { CA: 'Assembly', NV: 'Assembly', NY: 'Assembly', WI: 'Assembly', NJ: 'General Assembly', MD: 'House of Delegates', VA: 'House of Delegates', WV: 'House of Delegates' };
-function chamberName(st, role) {
-  if (st === 'DC') return 'Council';
-  if (role === 'legislature') return 'Legislature';
-  return role === 'upper' ? 'Senate' : LOWER[st] || 'House of Representatives';
-}
+const { chamberName } = require('./chambers');
 function memberTitle(p) {
   if (p.kind === 'exec') return officeTitle(p);
   if (p.state === 'DC') return p.district === 'Chairman' ? 'Council Chair' : 'Councilmember';

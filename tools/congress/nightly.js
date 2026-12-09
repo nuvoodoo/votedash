@@ -90,10 +90,15 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
   run('../state/zips.js');
   // state election results: the verified per-state certified files ship with the code; re-match them to tonight's officeholders
   try { run('../state/certified/run.js'); } catch (e) { log('state elections step failed, keeping shipped results:', e.message); steps.push(['state elections', 'kept previous']); }
+  // the server reads the races from state-elections.db; it must come from the same build as state-elections.json, or the server
+  // uses the shipped pair instead
+  try { run('../state/sqlite.js', ['elections', NEXT]); } catch (e) { fs.rmSync(path.join(NEXT, 'state-elections.db'), { force: true }); log('state elections database failed, the server uses the shipped results:', e.message); steps.push(['state elections db', 'shipped']); }
   try { run('../state/money/run.js'); } catch (e) { log('state money step failed, keeping shipped file:', e.message); steps.push(['state money', 'kept previous']); }
   try { run('../state/polls.js'); } catch (e) { log('state polls step failed, keeping shipped polls:', e.message); steps.push(['state polls', 'kept previous']); }
   // state bills and roll calls: Open States' monthly dump, read in two halves to fit in memory; skipped when unchanged
   for (const part of ['1/2', '2/2']) { try { run('../state/bills.js', ['--part=' + part]); } catch (e) { log('state bills step failed, keeping current files:', e.message); steps.push(['state bills ' + part, 'kept previous']); } }
+  // the server reads them from state-bills.db: rebuild it when any state's file changed
+  try { run('../state/sqlite.js', ['bills', path.join(HOME, 'state-bills'), '--if-stale']); } catch (e) { log('state bills database failed, keeping the current one:', e.message); steps.push(['state bills db', 'kept previous']); }
   // caucus rosters come from many house.gov and caucus sites; one refusing must not cost the night
   try { run('caucuses.js', ['--refresh']); } catch (e) { log('caucuses step failed, keeping current caucuses:', e.message); steps.push(['caucuses.js', 'kept previous']); }
   // A full Congressional Record fetch (empty cache) can outlast the step timeout. The cache is

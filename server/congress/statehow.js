@@ -32,10 +32,11 @@ function page(st) {
   const exec = st === 'DC' ? 'Mayor' : 'Governor';
   const gov = g.exec.find(p => p.role === 'governor');
   // this term's bills, step by step
-  const bl = SB.has && SB.has(st) ? SB.load(st) : null;
-  const law = bl ? bl.bills.filter(b => !b.k.some(k => /resolution/.test(k))) : [];
+  const bm = SB.has(st) ? SB.meta(st) : null;
+  // bills (resolutions left out) by where they stand: [{ sk, step, n }]
+  const cs = bm ? SB.statusCounts(st) : [], sum = f => cs.filter(f).reduce((a, r) => a + r.n, 0), lawN = sum(() => true);
   const bicam = (L.chambers || []).length > 1;
-  const funnel = law.length ? [['Introduced', law.length], ...(bicam ? [['Passed a chamber', law.filter(b => b.status.step >= 2).length]] : []), [st === 'DC' ? 'Passed the Council' : 'Passed the legislature',law.filter(b => b.status.step >= 3).length], ...(bl.bills.some(b => b.status.k === 'law') ? [['Became law', law.filter(b => b.status.k === 'law').length]] : [])] : [];
+  const funnel = lawN ? [['Introduced', lawN], ...(bicam ? [['Passed a chamber', sum(r => r.step >= 2)]] : []), [st === 'DC' ? 'Passed the Council' : 'Passed the legislature', sum(r => r.step >= 3)], ...(bm.haslaw ? [['Became law', sum(r => r.sk === 'law')]] : [])] : [];
   const chambers = (L.chambers || []).map(c => {
     const n = g.leg.filter(p => p.role === c.role || (c.role === 'legislature' && p.role === 'legislature')).length;
     return `<tr><th scope="row">${esc(c.name)}</th><td class="n">${c.seats ? num(c.seats) : ''}</td><td>${esc(yrs(c.termYears))}</td><td>${esc(c.termLimit || '')}</td><td>${esc(c.leader || '')}</td><td class="n">${n ? `<a href="${base(st)}#${c.role}">${num(n)}</a>` : ''}</td></tr>`;
