@@ -10,6 +10,13 @@ const P = require('./congress/pages');
 const LV = require('./congress/live');
 const CV = require('./congress/civics');
 const BM = require('./congress/billmap');
+const SP = require('./congress/statepages');
+const STD = require('./congress/state');
+const SBP = require('./congress/statebillpages');
+const SE = require('./congress/stateelections');
+const SPO = require('./congress/statepolls');
+const SH = require('./congress/statehow');
+const SF = require('./congress/statefinance');
 
 const PORT = process.env.PORT || 8080;
 // when this server process started: a deploy or restart, reported in /api/data-status
@@ -42,14 +49,15 @@ const moved = (res, to) => { res.writeHead(301, { Location: to }); res.end(); };
 const movedFunder = slug => { const id = (slug.match(/-(c\d{8})$/) || [])[1]; return id ? D.funders.get(id.toUpperCase()) : null; };
 const movedMember = slug => { const s = slug.match(/^(.+)-([a-z]{2})$/); return s ? D.people.find(q => q.slug === s[1] && q.state === s[2].toUpperCase()) : null; };
 
-let draining = false;
+// false while the state bills database is being checked or built at start (see firstStateBills)
+let draining = false, billsReady = true;
 const server = http.createServer((req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
     let p = decodeURIComponent(url.pathname);
     if (p.length > 1 && p.endsWith('/') && !p.startsWith('/2026')) { res.writeHead(301, { Location: p.slice(0, -1) + url.search }); return res.end(); }
     if (p === '/healthz') return send(req, res, 200, Buffer.from('ok'), 'text/plain', 'no-store');
-    if (p === '/readyz') return draining ? send(req, res, 503, Buffer.from('draining'), 'text/plain', 'no-store') : send(req, res, 200, Buffer.from('ok'), 'text/plain', 'no-store');
+    if (p === '/readyz') return draining || !billsReady ? send(req, res, 503, Buffer.from('draining'), 'text/plain', 'no-store') : send(req, res, 200, Buffer.from('ok'), 'text/plain', 'no-store');
     if (p === '/api/data-status') { let last = null; try { last = JSON.parse(fs.readFileSync(path.join(process.env.CONGRESS_HOME || '/nonexistent', 'last-run.json'), 'utf8')); } catch {} return send(req, res, 200, Buffer.from(JSON.stringify({ dataDir: D.dataDir === path.join(__dirname, 'congress/data') ? 'bundled' : 'disk', built: D.meta.built, started: STARTED, running: nightlyRunning, last, live: { updated: LV.L.updated, sources: LV.L.sources } })), 'application/json', 'no-store'); }
     if (p === '/api/rebuild' && req.method === 'POST') { if (!process.env.REBUILD_TOKEN || req.headers.authorization !== 'Bearer ' + process.env.REBUILD_TOKEN) return send(req, res, 403, Buffer.from('forbidden'), 'text/plain', 'no-store'); runNightly(); return send(req, res, 202, Buffer.from('started'), 'text/plain', 'no-store'); }
     if (p === '/2026') { res.writeHead(301, { Location: '/2026/' }); return res.end(); }
@@ -105,7 +113,12 @@ const server = http.createServer((req, res) => {
       if (b && b.redirect) { res.writeHead(302, { Location: b.redirect }); return res.end(); }
       return b ? html(req, res, b) : html(req, res, P.notFound(), 404);
     }
-    if ((m = p.match(/^\/state\/([a-z]{2})$/))) { const b = P.stateP(m[1].toUpperCase()); return b ? html(req, res, b) : html(req, res, P.notFound(), 404); }
+    if (p === '/states') return html(req, res, SP.states());
+    if ((m = p.match(/^\/state\/([a-z]{2})(?:\/(committees|committee\/[\w-]+|bills|votes|tracker|elections|money\/\d+|bill\/[^/]+\/[a-z0-9-]+|vote\/[0-9a-f-]{36}|[a-z0-9-]+))?\/?$/))) {
+      const st = m[1].toUpperCase(), rest = m[2] || '';
+      const b = !rest ? SP.hub(st, P.delegation(st), SBP.hubSection(st) + SF.hubSection(st) + SPO.hubSection(st)) : rest === 'committees' ? SP.committeeList(st) : rest.startsWith('committee/') ? SP.committee(st, rest.slice(10)) : rest === 'bills' ? SBP.bills(st, url.searchParams) : rest === 'votes' ? SBP.votes(st, url.searchParams) : rest === 'tracker' ? SBP.tracker(st, url.searchParams) : rest === 'how-it-works' ? SH.page(st) : rest === 'elections' ? SE.page(st, url.searchParams) : rest === 'money' ? SF.page(st, url.searchParams) : rest.startsWith('money/') ? SF.filer(st, rest.slice(6)) : rest.startsWith('bill/') ? SBP.bill(st, ...rest.slice(5).split('/').map(decodeURIComponent)) : rest.startsWith('vote/') ? SBP.vote(st, rest.slice(5)) : SP.person(st, rest, SBP.record(STD.S.bySlug.get(st + '/' + rest)) + SE.record(STD.S.bySlug.get(st + '/' + rest)) + SF.record(STD.S.bySlug.get(st + '/' + rest)) + SPO.record(STD.S.bySlug.get(st + '/' + rest)));
+      return b ? html(req, res, b) : html(req, res, P.notFound(), 404);
+    }
     if ((m = p.match(/^\/vote\/([HS]\d+|HQ\d{4}-\d+)$/))) { const rc = D.rcByK.get(m[1]); return rc ? html(req, res, P.vote(rc)) : html(req, res, P.notFound(), 404); }
     if ((m = p.match(/^\/bill\/([a-z]+\d+)$/))) { const b = P.bill(m[1]); return b ? html(req, res, b) : html(req, res, P.notFound(), 404); }
     if ((m = p.match(/^\/f\/([\w-]+)(\/recipients)?$/)) && !D.fundersBySlug.get(m[1])) { const f = movedFunder(m[1]); return f ? moved(res, `/f/${f.slug}${m[2] || ''}${url.search}`) : html(req, res, P.notFound(), 404); }
@@ -118,7 +131,7 @@ const server = http.createServer((req, res) => {
     console.error(req.url, e);
     send(req, res, 500, Buffer.from('Server error'), 'text/plain', 'no-store');
   }
-}).listen(PORT, () => { console.log('VoteDash Congress on', PORT, 'data', D.dataDir); if (process.env.LIVE !== '0') LV.start(); if (process.env.CONGRESS_HOME) nightlyTimer(); });
+}).listen(PORT, () => { console.log('VoteDash Congress on', PORT, 'data', D.dataDir); if (process.env.LIVE !== '0') LV.start(); if (process.env.CONGRESS_HOME) { nightlyTimer(); firstStateBills(); } });
 
 // nightly rebuild at 3:30 a.m. Eastern, in a child process; reload the data when it succeeds
 let nightlyRunning = false, lastNightly = null;
@@ -128,18 +141,33 @@ function runNightly() {
   const child = fork(path.join(__dirname, '../tools/congress/nightly.js'), [], { env: { ...process.env, CONGRESS_HOME: process.env.CONGRESS_HOME }, execArgv: ['--max-old-space-size=900'] });
   child.on('exit', code => {
     nightlyRunning = false; lastNightly = new Date().toISOString();
-    if (code === 0) { try { D.reload(); LV.refresh(); console.log('nightly: reloaded data from', D.dataDir); } catch (e) { console.error('nightly reload failed', e); } }
+    if (code === 0) { try { D.reload(); STD.reload(); SE.load(); SPO.load(); SH.load(); LV.refresh(); console.log('nightly: reloaded data from', D.dataDir); } catch (e) { console.error('nightly reload failed', e); } }
     else console.error('nightly: failed with code', code);
   });
 }
+// the day of the last start is kept on the disk, so a restart during the run window does not start the run again
+const runDayFile = () => path.join(process.env.CONGRESS_HOME, 'nightly-day.txt');
 function nightlyTimer() {
   setInterval(() => {
     const et = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
     const today = et.toDateString();
-    if (et.getHours() === 3 && et.getMinutes() >= 30 && lastRunDay !== today) { lastRunDay = today; runNightly(); }
+    if (et.getHours() !== 3 || et.getMinutes() < 30) return;
+    let last = null; try { last = fs.readFileSync(runDayFile(), 'utf8').trim(); } catch {}
+    if (last === today) return;
+    try { fs.writeFileSync(runDayFile(), today); } catch (e) { console.error('nightly: cannot record the run day', e.message); return; }
+    runNightly();
   }, 60e3).unref();
 }
-let lastRunDay = null;
+// state bills are built monthly by the nightly run; on a disk that has none yet, build them now in the background,
+// then their database (state-bills.db), which is also built here when the files are newer than it
+function firstStateBills() {
+  const { fork } = require('child_process');
+  const db = () => { if (nightlyRunning) return; const c = fork(path.join(__dirname, '../tools/state/sqlite.js'), ['bills', path.join(process.env.CONGRESS_HOME, 'state-bills'), '--if-stale'], { env: process.env, execArgv: ['--max-old-space-size=600'] }); c.on('exit', code => { billsReady = true; console.log('state bills database exit', code); }); c.on('error', e => { billsReady = true; console.error('state bills database', e.message); }); };
+  // the files are there: make sure the database matches them before taking traffic
+  if (fs.existsSync(path.join(process.env.CONGRESS_HOME, 'state-bills', 'index-2of2.json'))) { billsReady = false; db(); return; }
+  const part = n => { if (nightlyRunning) return; const c = fork(path.join(__dirname, '../tools/state/bills.js'), ['--part=' + n + '/2'], { env: process.env, execArgv: ['--max-old-space-size=1000'] }); c.on('exit', code => { console.log('state bills part', n, 'exit', code); if (code === 0 && n === 1) part(2); if (code === 0 && n === 2) db(); }); };
+  setTimeout(() => part(1), 60e3).unref();
+}
 // graceful shutdown: stop taking new traffic, finish what is in flight, then exit
 process.on('SIGTERM', () => {
   if (draining) return; draining = true; console.log('SIGTERM: draining');

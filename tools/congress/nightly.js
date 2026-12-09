@@ -49,7 +49,7 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
   fs.rmSync(NEXT, { recursive: true, force: true });
   fs.cpSync(LIVE, NEXT, { recursive: true });
   // hand-curated or slow-to-build files always come from the deployed code
-  for (const f of ['record.json', 'leadership.json', 'lobbying.json', 'zips.json', 'approval.json', 'polls.json', 'postmortem.json', 'pm-races.json']) if (fs.existsSync(path.join(BUNDLED, f))) fs.copyFileSync(path.join(BUNDLED, f), path.join(NEXT, f));
+  for (const f of ['record.json', 'leadership.json', 'lobbying.json', 'zips.json', 'approval.json', 'polls.json', 'postmortem.json', 'pm-races.json', 'state-elections.json', 'state-finance.json', 'state-polls.json', 'state-how.json']) if (fs.existsSync(path.join(BUNDLED, f))) fs.copyFileSync(path.join(BUNDLED, f), path.join(NEXT, f));
 
   log('downloading');
   const gh = 'https://unitedstates.github.io/congress-legislators/';
@@ -73,6 +73,11 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
     fs.rmSync(path.join(RAW, 'billstatus', t), { recursive: true, force: true });
     unzip(zp, path.join(RAW, 'billstatus', t));
   }
+  // state officeholders: the Open States people repo (CC0) and the Census ZIP-to-state-district files
+  await download('https://codeload.github.com/openstates/people/zip/refs/heads/main', path.join(RAW, 'zip', 'openstates-people.zip'));
+  fs.rmSync(path.join(RAW, 'openstates', 'people-main'), { recursive: true, force: true });
+  unzip(path.join(RAW, 'zip', 'openstates-people.zip'), path.join(RAW, 'openstates'));
+  for (const c of ['sldu', 'sldl']) await download(`https://www2.census.gov/geo/docs/maps-data/data/rel2020/cd-sld/tab20_${c}202420_zcta520_natl.txt`, path.join(RAW, `tab20_${c}202420_zcta520_natl.txt`), { ifMissing: true });
   steps.push(['download', Math.round((Date.now() - t0) / 1000)]);
 
   run('fetch-official-votes.js');
@@ -81,6 +86,19 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
   run('build.js');
   run('bills-bulk.js');
   run('industries.js');
+  run('../state/people.js');
+  run('../state/zips.js');
+  // state election results: the verified per-state certified files ship with the code; re-match them to tonight's officeholders
+  try { run('../state/certified/run.js'); } catch (e) { log('state elections step failed, keeping shipped results:', e.message); steps.push(['state elections', 'kept previous']); }
+  // the server reads the races from state-elections.db; it must come from the same build as state-elections.json, or the server
+  // uses the shipped pair instead
+  try { run('../state/sqlite.js', ['elections', NEXT]); } catch (e) { fs.rmSync(path.join(NEXT, 'state-elections.db'), { force: true }); log('state elections database failed, the server uses the shipped results:', e.message); steps.push(['state elections db', 'shipped']); }
+  try { run('../state/money/run.js'); } catch (e) { log('state money step failed, keeping shipped file:', e.message); steps.push(['state money', 'kept previous']); }
+  try { run('../state/polls.js'); } catch (e) { log('state polls step failed, keeping shipped polls:', e.message); steps.push(['state polls', 'kept previous']); }
+  // state bills and roll calls: Open States' monthly dump, read in two halves to fit in memory; skipped when unchanged
+  for (const part of ['1/2', '2/2']) { try { run('../state/bills.js', ['--part=' + part]); } catch (e) { log('state bills step failed, keeping current files:', e.message); steps.push(['state bills ' + part, 'kept previous']); } }
+  // the server reads them from state-bills.db: rebuild it when any state's file changed
+  try { run('../state/sqlite.js', ['bills', path.join(HOME, 'state-bills'), '--if-stale']); } catch (e) { log('state bills database failed, keeping the current one:', e.message); steps.push(['state bills db', 'kept previous']); }
   // caucus rosters come from many house.gov and caucus sites; one refusing must not cost the night
   try { run('caucuses.js', ['--refresh']); } catch (e) { log('caucuses step failed, keeping current caucuses:', e.message); steps.push(['caucuses.js', 'kept previous']); }
   // A full Congressional Record fetch (empty cache) can outlast the step timeout. The cache is
@@ -93,7 +111,8 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
     ['roll calls', count(NEXT, 'rollcalls.json', j => j.rollcalls.length), count(LIVE, 'rollcalls.json', j => j.rollcalls.length), 1],
     ['bills', count(NEXT, 'bills.json', j => Object.keys(j.bills).length), count(LIVE, 'bills.json', j => Object.keys(j.bills).length), 0.98],
     ['PACs', count(NEXT, 'funders.json', j => Object.keys(j).length), count(LIVE, 'funders.json', j => Object.keys(j).length), 0.9],
-    ['speakers', count(NEXT, 'speeches.json', j => Object.keys(j.byMember).length), count(LIVE, 'speeches.json', j => Object.keys(j.byMember).length), 0.95]
+    ['speakers', count(NEXT, 'speeches.json', j => Object.keys(j.byMember).length), count(LIVE, 'speeches.json', j => Object.keys(j.byMember).length), 0.95],
+    ['state officials', count(NEXT, 'state.json', j => j.people.length), count(LIVE, 'state.json', j => j.people.length), 0.95]
   ];
   const bad = checks.filter(([, n, o, f]) => !(n > 0 && n >= Math.floor(o * f)));
   if (bad.length) throw new Error('validation failed: ' + bad.map(([k, n, o]) => `${k} ${n} vs ${o}`).join(', '));

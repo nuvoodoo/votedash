@@ -1,0 +1,309 @@
+{
+ "20160809": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "judicial.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "stsenate.txt",
+  "ushouse.txt"
+ ],
+ "20161108": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "hospital.txt",
+  "judicial.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "stsenate.txt",
+  "ushouse.txt",
+  "uspres.txt"
+ ],
+ "20170214": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20170808": [
+  "local.txt"
+ ],
+ "20171107": [
+  "SDRaceQuestions.txt",
+  "local.txt",
+  "sdrace.txt"
+ ],
+ "20180129": [
+  "LegislativeByDistrict.txt",
+  "stsenate.txt"
+ ],
+ "20180212": [
+  "LegislativeByDistrict.txt",
+  "stsenate.txt"
+ ],
+ "20180213": [
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt"
+ ],
+ "20180410": [
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt"
+ ],
+ "20180814": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "sdrace.txt",
+  "ushouse.txt",
+  "ussenate.txt"
+ ],
+ "20181106": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "hospital.txt",
+  "judicial.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt",
+  "ushouse.txt",
+  "ussenate.txt"
+ ],
+ "20190122": [
+  "stsenate.txt"
+ ],
+ "20190205": [
+  "stsenate.txt"
+ ],
+ "20190305": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20190319": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20190813": [
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "local.txt"
+ ],
+ "20191105": [
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "local.txt",
+  "sdrace.txt"
+ ],
+ "20200114": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20200121": [
+  "LegislativeByDistrict.txt",
+  "allracesbyprecinct.txt"
+ ],
+ "20200204": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20200811": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt",
+  "ushouse.txt",
+  "ussenate.txt"
+ ],
+ "20201103": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "hospital.txt",
+  "judicial.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt",
+  "ushouse.txt",
+  "uspres.txt",
+  "ussenate.txt"
+ ],
+ "20210810": [
+  "SDRaceQuestions.txt",
+  "local.txt",
+  "sdrace.txt"
+ ],
+ "20211102": [
+  "SDRaceQuestions.txt",
+  "local.txt",
+  "sdrace.txt"
+ ],
+ "20220524": [
+  "ushouse.txt"
+ ],
+ "20220809": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt",
+  "ushouse.txt"
+ ],
+ "20221108": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "hospital.txt",
+  "judicial.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt",
+  "ushouse.txt"
+ ],
+ "20230411": [
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt"
+ ],
+ "20230808": [
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "local.txt",
+  "sdrace.txt"
+ ],
+ "20231107": [
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "local.txt",
+  "sdrace.txt"
+ ],
+ "20231116": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20231205": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20240229": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20240319": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20240430": [
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt"
+ ],
+ "20240514": [
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt"
+ ],
+ "20240813": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt",
+  "ushouse.txt",
+  "ussenate.txt"
+ ],
+ "20241105": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "hospital.txt",
+  "judicial.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt",
+  "ushouse.txt",
+  "uspres.txt",
+  "ussenate.txt"
+ ],
+ "20250114": [
+  "stsenate.txt"
+ ],
+ "20250311": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20250408": [
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt"
+ ],
+ "20250415": [
+  "stsenate.txt"
+ ],
+ "20250429": [
+  "stsenate.txt"
+ ],
+ "20250513": [
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt"
+ ],
+ "20250812": [
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "local.txt",
+  "sdrace.txt"
+ ],
+ "20250826": [
+  "stsenate.txt"
+ ],
+ "20250916": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20251104": [
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt"
+ ],
+ "20251216": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20260127": [
+  "LegislativeByDistrict.txt"
+ ],
+ "20260811": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt",
+  "ushouse.txt",
+  "ussenate.txt"
+ ],
+ "20261103": [
+  "LegislativeByDistrict.txt",
+  "SDRaceQuestions.txt",
+  "allracesbyprecinct.txt",
+  "cntyRaces.txt",
+  "hospital.txt",
+  "judicial.txt",
+  "judicialdst.txt",
+  "local.txt",
+  "sdrace.txt",
+  "stsenate.txt",
+  "ushouse.txt",
+  "ussenate.txt"
+ ]
+}

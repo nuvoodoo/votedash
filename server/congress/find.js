@@ -53,7 +53,7 @@ async function byAddress(addr) {
   const next = cd ? geoidToDist(cd.GEOID) : await districtAt(m.coordinates.x, m.coordinates.y, 0);
   const now = await districtAt(m.coordinates.x, m.coordinates.y, 4);
   if (!now && !next) return { error: 'address' };
-  const r = { kind: 'address', matched: m.matchedAddress, state: (now || next)[0], now: now ? [{ st: now[0], d: now[1], share: 1 }] : [], next, split: false };
+  const r = { kind: 'address', matched: m.matchedAddress, state: (now || next)[0], now: now ? [{ st: now[0], d: now[1], share: 1 }] : [], next, split: false, pt: [m.coordinates.x, m.coordinates.y] };
   cache.set(k, r); if (cache.size > 5000) cache.delete(cache.keys().next().value);
   return r;
 }
