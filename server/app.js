@@ -145,16 +145,24 @@ function runNightly() {
     else console.error('nightly: failed with code', code);
   });
 }
-// the day of the last start is kept on the disk, so a restart during the run window does not start the run again
+// The night counts as done once a run finishes today (ok or a clean failure: both write last-run.json). Starts are
+// counted on the disk: a run cut off by a restart (the child dies with the server) is tried once more, any time from
+// 3:30 a.m. Eastern to midnight, but a run that keeps taking the server down is not retried all day.
 const runDayFile = () => path.join(process.env.CONGRESS_HOME, 'nightly-day.txt');
+const NIGHTLY_TRIES = 2;
+const etDate = d => new Date(new Date(d).toLocaleString('en-US', { timeZone: 'America/New_York' }));
 function nightlyTimer() {
   setInterval(() => {
-    const et = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
+    if (nightlyRunning) return;
+    const et = etDate(Date.now());
     const today = et.toDateString();
-    if (et.getHours() !== 3 || et.getMinutes() < 30) return;
-    let last = null; try { last = fs.readFileSync(runDayFile(), 'utf8').trim(); } catch {}
-    if (last === today) return;
-    try { fs.writeFileSync(runDayFile(), today); } catch (e) { console.error('nightly: cannot record the run day', e.message); return; }
+    if (et.getHours() * 60 + et.getMinutes() < 3 * 60 + 30) return;
+    let last = null; try { last = JSON.parse(fs.readFileSync(path.join(process.env.CONGRESS_HOME, 'last-run.json'), 'utf8')); } catch {}
+    if (last && last.finished && etDate(last.finished).toDateString() === today) return;
+    let tries = 0; try { const [day, n] = fs.readFileSync(runDayFile(), 'utf8').trim().split('|'); if (day === today) tries = Number(n) || 1; } catch {}
+    if (tries >= NIGHTLY_TRIES) return;
+    try { fs.writeFileSync(runDayFile(), today + '|' + (tries + 1)); } catch (e) { console.error('nightly: cannot record the run day', e.message); return; }
+    console.log('nightly: starting, try', tries + 1, 'of', NIGHTLY_TRIES);
     runNightly();
   }, 60e3).unref();
 }
