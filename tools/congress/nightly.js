@@ -93,7 +93,8 @@ const count = (dir, f, fn) => { try { return fn(JSON.parse(fs.readFileSync(path.
   // the server reads the races from state-elections.db; it must come from the same build as state-elections.json, or the server
   // uses the shipped pair instead
   try { run('../state/sqlite.js', ['elections', NEXT]); } catch (e) { fs.rmSync(path.join(NEXT, 'state-elections.db'), { force: true }); log('state elections database failed, the server uses the shipped results:', e.message); steps.push(['state elections db', 'shipped']); }
-  try { run('../state/money/run.js'); } catch (e) { log('state money step failed, keeping shipped file:', e.message); steps.push(['state money', 'kept previous']); }
+  // state campaign money is not rebuilt here: the server reads it from the deployed code only (statefinance.js), its inputs
+  // change only with a deploy, and the merge (tools/state/money/run.js) takes over 3 GB of memory, which ended the whole run
   try { run('../state/polls.js'); } catch (e) { log('state polls step failed, keeping shipped polls:', e.message); steps.push(['state polls', 'kept previous']); }
   // state bills and roll calls: Open States' monthly dump, read in two halves to fit in memory; skipped when unchanged
   for (const part of ['1/2', '2/2']) { try { run('../state/bills.js', ['--part=' + part]); } catch (e) { log('state bills step failed, keeping current files:', e.message); steps.push(['state bills ' + part, 'kept previous']); } }
