@@ -1,5 +1,5 @@
 'use strict';
-// Polls of races for governor, from VoteHub (api.votehub.com, CC BY 4.0): every published poll with its
+// Polls of races for governor, from VoteHub (polling.votehub.com, CC BY 4.0): every published poll with its
 // pollster, field dates, sample and the source document. Writes state-polls.json to CONGRESS_OUT (the
 // nightly run) or to server/congress/data (local build, bundled with the app).
 const fs = require('fs');
@@ -11,10 +11,14 @@ const STATES = Function('return ' + fs.readFileSync(path.join(__dirname, '../../
 const byName = Object.fromEntries(Object.entries(STATES).map(([k, v]) => [v.toLowerCase(), k]));
 
 (async () => {
-  const r = await fetch('https://api.votehub.com/polls?poll_type=governor', { headers: { 'User-Agent': 'VoteDash/1.0' }, signal: AbortSignal.timeout(60000) });
-  if (!r.ok) throw new Error('VoteHub HTTP ' + r.status);
-  const list = await r.json();
-  if (!Array.isArray(list) || !list.length) throw new Error('VoteHub returned no polls');
+  const list = [];
+  for (let total = 1; list.length < total;) { // 500 polls a page at most
+    const r = await fetch('https://polling.votehub.com/polls?poll_type=governor&limit=500&offset=' + list.length, { headers: { 'User-Agent': 'VoteDash/1.0' }, signal: AbortSignal.timeout(60000) });
+    if (!r.ok) throw new Error('VoteHub HTTP ' + r.status);
+    const j = await r.json();
+    if (!Array.isArray(j.items) || !j.items.length) throw new Error('VoteHub returned ' + list.length + ' of ' + (j.total ?? 'its') + ' polls');
+    list.push(...j.items); total = j.total;
+  }
   const races = {};
   for (const p of list) {
     const m = /^(\d{4}) (.+)$/.exec(p.subject || ''); if (!m) continue;

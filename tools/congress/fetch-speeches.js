@@ -108,6 +108,9 @@ async function fetchMods(pkgs) {
 }
 
 const unxml = s => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n)).replace(/&amp;/g, '&');
+// A string cut out of a daily issue keeps the whole issue in memory; copy it so the issue can be freed.
+// Without this every issue since January 2025 stays in memory and the step is killed at the container's limit.
+const own = s => s && Buffer.from(s).toString();
 function parseMods(pkgId) {
   const f = path.join(RAW, 'mods', pkgId + '.xml.gz');
   if (!fs.existsSync(f)) return null;
@@ -124,10 +127,10 @@ function parseMods(pkgId) {
       if (!/role="SPEAKING"/.test(m[1])) continue;
       const id = (m[1].match(/bioGuideId="([^"]+)"/) || [])[1];
       const parsed = (m[2].match(/<name type="parsed">([^<]*)/) || [])[1];
-      if (id || parsed) speakers.push({ id: id || null, parsed: parsed ? unxml(parsed).trim() : null });
+      if (id || parsed) speakers.push({ id: own(id) || null, parsed: parsed ? own(unxml(parsed).trim()) : null });
     }
     if (!g || !date) continue;
-    out.push({ pkg: pkgId, g, date, chamber: cls === 'SENATE' ? 'Senate' : 'House', title: title ? unxml(title).trim() : null, speakers });
+    out.push({ pkg: pkgId, g: own(g), date: own(date), chamber: cls === 'SENATE' ? 'Senate' : 'House', title: title ? own(unxml(title).trim()) : null, speakers });
   }
   return out;
 }
@@ -336,7 +339,7 @@ function excerptOf(s) {
     const f = htmlPath(x.pkg, x.g);
     const v = fs.existsSync(f) ? paragraphs(gzRead(f)) : null;
     parasCache.set(x.g, v);
-    if (parasCache.size > 3000) parasCache.delete(parasCache.keys().next().value);
+    if (parasCache.size > 300) parasCache.delete(parasCache.keys().next().value);
     return v;
   };
   const sameLabel = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
