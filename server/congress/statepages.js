@@ -13,12 +13,17 @@ const base = st => `/state/${st.toLowerCase()}`;
 const PT_DIR = require('path').join(__dirname, '../../public/portraits/state/s');
 const PTS = new Set((require('fs').existsSync(PT_DIR) ? require('fs').readdirSync(PT_DIR) : []).map(f => f.replace(/\.webp$/, '')));
 const spt = (p, size = 's', cls = '') => PTS.has(p.id) ? `<img class="pt ${cls}" src="/portraits/state/${size}/${p.id}.webp" alt="${esc(p.name)}" width="${size === 's' ? 120 : 360}" height="${size === 's' ? 147 : 440}" loading="lazy">` : '';
-// the State section's second nav row: all states, then the current state's own sections (only those it has)
+// the State section's second nav row: the current state with a menu of the others, then its own sections (only those it has)
+const stateList = () => Object.keys(D.STATES).filter(st => S.byState[st] || D.states[st]);
 function sub(st, on) {
-  const links = [['/states', 'All States', on === 'all'], ['/find', 'Your Legislators', false]];
+  const links = [];
+  links.pick = {
+    current: st ? [base(st), D.STATES[st], on === 'hub'] : null,
+    others: stateList().filter(o => o !== st).map(o => [base(o), D.STATES[o]]).sort((a, c) => a[1].localeCompare(c[1])),
+  };
+  links.push(['/find', 'Your Legislators', false]);
   if (!st) return links;
   const g = S.byState[st], b = base(st);
-  links.push([b, D.STATES[st], on === 'hub']);
   if (g && g.exec.length) links.push([b + '#officials', st === 'DC' ? 'Elected Officials' : 'Statewide Officials', false]);
   if (g && g.leg.length) links.push([b + '#legislature', st === 'DC' ? 'Council' : 'Legislature', false]);
   const n = SB.counts(st);
@@ -198,7 +203,7 @@ function committee(st, id) {
 
 // ---------------- states index ----------------
 function states() {
-  const rows = Object.keys(D.STATES).filter(st => S.byState[st] || D.states[st]).map(st => {
+  const rows = stateList().map(st => {
     const g = S.byState[st] || { leg: [], exec: [] }; const gov = g.exec.find(p => p.role === 'governor');
     const c = { D: 0, R: 0 }; for (const p of g.leg) if (c[p.party] != null) c[p.party]++;
     return { st, gov, n: g.leg.length, c };

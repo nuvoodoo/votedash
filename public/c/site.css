@@ -427,6 +427,23 @@ dl.facts dd.nm a{color:var(--bronze)}
 .secnav a:first-child{margin-left:-10px}
 .secnav a:hover{box-shadow:inset 0 -3px 0 var(--rule)}
 .secnav a[aria-current]{box-shadow:inset 0 -3px 0 var(--treasury);color:var(--treasury)}
+/* state picker: outside the scrolling links so its menu is not clipped */
+.secnav .wrap.has-pick{overflow:visible;position:relative}
+.sec-links{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;min-width:0}
+.sec-links::-webkit-scrollbar{display:none}
+.sec-links a:first-child{margin-left:0}
+.stpick{display:flex;flex:none;align-items:stretch;border-right:1px solid var(--rule);margin-right:6px;padding-right:4px}
+.secnav .stpick a.st-cur{margin-left:-10px;color:var(--treasury);font-weight:700}
+.stpick details{display:flex}
+.stpick summary{display:flex;align-items:center;gap:6px;min-width:32px;padding:0 8px;justify-content:center;cursor:pointer;list-style:none;color:var(--bronze);font-weight:600;font-size:15px;white-space:nowrap}
+.stpick summary::-webkit-details-marker{display:none}
+.stpick summary::after{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg)}
+.stpick details[open] summary::after{transform:translateY(2px) rotate(225deg)}
+.st-menu{position:absolute;top:100%;left:16px;z-index:20;width:min(720px,calc(100% - 32px));max-height:70vh;overflow-y:auto;background:var(--paper);border:1px solid var(--rule);box-shadow:0 10px 30px rgba(0,0,0,.18)}
+.st-menu ul{columns:2 150px;column-gap:8px;margin:0;padding:10px;list-style:none}
+.stpick li{break-inside:avoid}
+.secnav .stpick li a{display:block;margin:0;padding:8px 10px;font-weight:500;white-space:normal}
+.secnav .stpick li a:hover{box-shadow:none;background:var(--marble);color:var(--treasury)}
 @media (max-width:760px){.nav.top{order:0;width:auto;margin-left:auto}}
 .rec-k{flex-wrap:wrap;row-gap:4px}
 

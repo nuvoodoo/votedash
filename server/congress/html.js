@@ -85,6 +85,8 @@ function caucusAttr(p) {
 const NAV = [['/find', 'Your Reps'], ['/members', 'Members'], ['/committees', 'Committees'], ['/leadership', 'Leaders'], ['/schedule', 'Schedule'], ['/tracker', 'Bills'], ['/votes', 'Votes'], ['/money', 'Money'], ['/incoming', 'Incoming'], ['/how-congress-works', 'How It Works']];
 // top level: Congress or State; the second row belongs to the section (state pages pass their own as `sub`)
 const subnav = (active, sub) => (sub || NAV.map(([h, l]) => [h, l, active === h])).map(([h, l, on]) => `<a href="${h}"${on ? ' aria-current="page"' : ''}>${esc(l)}</a>`).join('');
+// state pages: the current state (links to its hub) and a menu of the others
+const statePick = ({ current, others }) => `<div class="stpick">${current ? `<a class="st-cur" href="${current[0]}"${current[2] ? ' aria-current="page"' : ''}>${esc(current[1])}</a>` : ''}<details><summary${current ? ' aria-label="Choose another state"' : ''}>${current ? '' : 'Choose a state'}</summary><div class="st-menu"><ul>${others.map(([h, l]) => `<li><a href="${h}">${esc(l)}</a></li>`).join('')}</ul></div></details></div>`;
 
 // Icons: Lucide (ISC license), inline, stroke = currentColor
 const ICONS = {
@@ -148,7 +150,7 @@ ${jsonld ? `<script type="application/ld+json">${JSON.stringify(jsonld).replace(
   <a class="logo" href="/" aria-label="VoteDash home">Vote<span>Dash</span></a>
   <nav class="nav top" aria-label="Government"><a href="/members"${isState ? '' : ' aria-current="true"'}>Congress</a><a href="/states"${isState ? ' aria-current="true"' : ''}>State</a></nav>
   <form class="qs" action="/search" role="search"><label for="qs" class="vh">Search</label><input id="qs" name="q" type="search" placeholder="Name, ZIP or bill" autocomplete="off" data-suggest><button type="submit">Search</button></form>
-</div><nav class="secnav" aria-label="${isState ? 'State' : 'Congress'}"><div class="wrap">${subnav(active, sub)}</div></nav></header>
+</div><nav class="secnav" aria-label="${isState ? 'State' : 'Congress'}">${sub && sub.pick ? `<div class="wrap has-pick">${statePick(sub.pick)}<div class="sec-links">${subnav(active, sub)}</div></div>` : `<div class="wrap">${subnav(active, sub)}</div>`}</nav></header>
 <main id="main">${body}</main>
 <footer class="foot"><div class="wrap foot-in">
   <div><a class="logo" href="/">Vote<span>Dash</span></a><p>Every member of the 119th Congress and the members-elect of the 120th: how they vote, who funds them and what is on their record. Plus the governors, statewide officials and legislators of every state.</p></div>

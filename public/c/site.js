@@ -118,6 +118,13 @@ document.addEventListener('click', function (e) {
   if (a.host && a.host !== location.host && /^https?:/.test(a.protocol)) { a.target = '_blank'; a.rel = 'noopener'; }
 }, true);
 
+// state menu closes on an outside click or Escape
+(function () {
+  var d = document.querySelector('.stpick details'); if (!d) return;
+  document.addEventListener('click', function (e) { if (!d.contains(e.target)) d.open = false; });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && d.open) { d.open = false; d.querySelector('summary').focus(); } });
+})();
+
 // segmented scope switch (post-mortem money: all races / general / primaries)
 document.querySelectorAll('[data-scope-tabs]').forEach(function (g) {
   g.addEventListener('click', function (e) {
