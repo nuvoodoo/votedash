@@ -1,0 +1,4 @@
+.git
+node_modules
+# the money importers' intermediate files: the app reads their merged copy in server/congress/data
+tools/state/money/data

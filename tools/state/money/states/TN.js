@@ -5,8 +5,14 @@
 // beginning balance, every itemized contribution (name, address, occupation, employer) and expenditure (vendor,
 // purpose), the unitemized amounts, TOTAL CONTRIBUTIONS, TOTAL RECEIPTS, TOTAL EXPENDITURES, TOTAL DISBURSEMENTS,
 // ENDING BALANCE and the in-kind totals.
-// Offices: Governor, Senate, House, and the appellate courts (Supreme Court, Court of Appeals, Court of Criminal Appeals).
+// Offices: every office in the Search Candidates form: Governor, Senate, House, the appellate courts (Supreme Court, Court of
+// Appeals, Court of Criminal Appeals) and the judicial-district offices (District Attorney, Public Defender, Circuit, Criminal,
+// Chancery and Probate Court; local: true).
 // Elections 2016 on. One filer record per candidate per election (the Registry's own grouping of reports).
+// PACs: Search Candidates & PACs, Find PACs, lists every PAC and party committee (names beginning A-Z, 0-9); each one's report list
+// names the year of every report; one filer record per PAC per report year 2016 on (office/type = Political Action Committee).
+// Referendum (single-measure) committees: published by the Registry on tn.gov as PDF reports (TN-ref.js): one record per committee
+// per year with the cover-page totals of every report.
 // Checks per report: beginning balance + TOTAL RECEIPTS - TOTAL DISBURSEMENTS = ENDING BALANCE; unitemized + itemized
 // monetary contributions = TOTAL CONTRIBUTIONS; unitemized + itemized expenditures + loan payments + obligation
 // payments = TOTAL EXPENDITURES; unitemized + itemized in-kind = TOTAL IN-KIND CONTRIBUTIONS; each report's ending
@@ -17,11 +23,16 @@ const zlib = require('zlib');
 const L = require('../lib');
 
 const ST = 'TN';
+const partyName = c => ({ D: 'Democratic', R: 'Republican', I: 'Independent' })[c] || c;
 const B = 'https://apps.tn.gov';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 const ROSTER = process.env.MONEY_ROSTER || 'C:/Users/russg/AppData/Local/Temp/claude/s/359353218246/scratchpad/money/roster';
 const DIR = path.join(L.RAW, ST);
-const OFFICES = { 2: 'Governor', 3: 'upper', 4: 'lower', 5: 'Court of Appeals', 6: 'Court of Criminal Appeals', 7: 'Supreme Court' };
+const OFFICES = { 2: 'Governor', 3: 'upper', 4: 'lower', 5: 'Court of Appeals', 6: 'Court of Criminal Appeals', 7: 'Supreme Court', 8: 'District Attorney', 9: 'Public Defender', 10: 'Circuit Court', 11: 'Criminal Court', 12: 'Chancery Court', 13: 'Probate Court' };
+// judicial-district offices filed in the same system outside the statewide, legislative and appellate offices
+const LOCAL_OFFICES = new Set(['District Attorney', 'Public Defender', 'Circuit Court', 'Criminal Court', 'Chancery Court', 'Probate Court']);
+const PAC_LABEL = 'Political Action Committee';
+const REF = require('./TN-ref');
 const FIRST_YEAR = 2016;
 const THIS_YEAR = new Date().getFullYear();
 
@@ -36,7 +47,10 @@ const mdy = s => { const m = /(\d{2})\/(\d{2})\/(\d{4})/.exec(s || ''); return m
 // parts of the other report), so every concurrent worker has a session of its own.
 const G = { ck: '' };
 function jar(r, S) { const c = r.headers.getSetCookie().map(x => x.split(';')[0]); const m = new Map(S.ck.split('; ').filter(Boolean).map(x => [x.split('=')[0], x])); for (const x of c) m.set(x.split('=')[0], x); S.ck = [...m.values()].join('; '); }
+// TN_BUDGET_MS stops a run after that many milliseconds (exit code 3); run the same command again to continue from the cache
+const BUDGET = +process.env.TN_BUDGET_MS || 0, T0 = Date.now();
 async function req(u, body, S = G) {
+  if (BUDGET && Date.now() - T0 > BUDGET) { console.log('TN: time budget for this run reached; run the same command again to continue'); process.exit(3); }
   for (let i = 0; ; i++) {
     try {
       const r = await fetch(B + u, body ? { method: 'POST', headers: { 'User-Agent': UA, Cookie: S.ck, 'Content-Type': 'application/x-www-form-urlencoded' }, body, redirect: 'manual' } : { headers: { 'User-Agent': UA, Cookie: S.ck }, redirect: 'manual' });
@@ -67,9 +81,31 @@ async function candidates(office, year) {
   if (total && out.length !== total) throw new Error(`candidate search returned ${out.length} of ${total}`);
   return out;
 }
+// PACs: the search matches names (and committee affiliation) by their first characters; every first character is searched
+async function pacList() {
+  const rows = new Map();
+  const parse = h => [...h.matchAll(/<tr class="(?:odd|even)">([\s\S]*?)<\/tr>/g)].map(m => {
+    const td = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(x => x[1]);
+    return { cid: (/replist\.htm\?id=(\d+)/.exec(td[td.length - 1] || '') || [])[1], name: clean(td[0]), contact: clean((td[1] || '').replace(/<br\s*\/?>/g, ', ')), affiliation: clean(td[2]), created: mdy(clean(td[3])), closed: mdy(clean(td[4])) };
+  }).filter(x => x.cid);
+  for (const ch of [''].concat('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.split(''))) {
+    await req('/tncamp/public/cpsearch.htm');
+    const body = new URLSearchParams({ searchType: 'pac', name: ch, officeSelection: '', districtSelection: '', electionYearSelection: '', partySelection: '', nameField: 'true', contactField: 'true', committeeField: 'true', createdField: 'true', closedField: 'true', _continue: 'Continue' }).toString();
+    const h = await req('/tncamp/public/cpsearch.htm', body);
+    const banner = (/<span class="pagebanner">([^<]+)/.exec(h) || [])[1] || '';
+    const total = /^One result/i.test(banner.trim()) ? 1 : +((/([\d,]+) results found/.exec(banner) || [])[1] || '0').replace(/,/g, '');
+    const pages = [h];
+    if (/displaying \d+ to \d+/.test(banner)) for (let pg = 2; pg <= Math.ceil(total / 50); pg++) pages.push(await req('/tncamp/public/cpresults.htm?d-1341904-p=' + pg));
+    const got = pages.flatMap(parse);
+    if (got.length !== total) throw new Error(`PAC search ${ch}: ${got.length} of ${total}`);
+    for (const x of got) if (!rows.has(x.cid)) rows.set(x.cid, x);
+  }
+  return [...rows.values()];
+}
 const cached = async (name, fn, fresh) => {
   const f = path.join(DIR, name);
-  if (!fresh && fs.existsSync(f) && fs.statSync(f).size > 0) return fs.readFileSync(f, 'utf8');
+  // a list fetched in the last 12 hours is current enough (a run continued after a time budget does not fetch it again)
+  if (fs.existsSync(f) && fs.statSync(f).size > 0 && (!fresh || Date.now() - fs.statSync(f).mtimeMs < 43200e3)) return fs.readFileSync(f, 'utf8');
   const v = await fn(); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, v); return v;
 };
 const isReport = h => /ENDING BALANCE/.test(h) && /Beginning Balance/.test(h);
@@ -129,9 +165,17 @@ function parse(h) {
   const ink = between(h, 'In-Kind Contributions are not included', 'TOTAL IN-KIND CONTRIBUTIONS');
   v.inkUnitem = value(ink, '> Unitemized') ?? value(ink, 'Unitemized');
   const money = s => amt(s);
-  v.items = rows(between(between(h, 'Monetary Contributions, Itemized', 'TOTAL CONTRIBUTIONS'), '<table', '</table>')).map(td => ({ ...party(td[0]), amount: money(td[4]) }));
-  v.inkind = rows(between(ink, '<table', '</table>')).map(td => ({ ...party(td[0]), amount: money(td[td.length - 2]) }));
-  v.paid = rows(between(between(h, 'Expenditures, Itemized', 'Loan Payments'), '<table', '</table>')).map(td => ({ ...party(td[0]), purpose: clean(td[2]), amount: money(td[4]) }));
+  // columns differ between candidate and PAC reports: each table's own headings place them
+  const itemized = seg => {
+    const t = between(seg, '<table', '</table>'), th = [...t.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)].map(x => clean(x[1]));
+    return rows(t).map(td => {
+      if (th.indexOf('Amount') < 0) throw new Error('itemized table without an Amount column: ' + th.join('|'));
+      return { ...party(td[0]), purpose: clean(td[th.indexOf('Purpose')]), amount: money(td[th.indexOf('Amount')]) };
+    });
+  };
+  v.items = itemized(between(h, 'Monetary Contributions, Itemized', 'TOTAL CONTRIBUTIONS'));
+  v.inkind = itemized(ink);
+  v.paid = itemized(between(h, 'Expenditures, Itemized', 'Loan Payments'));
   return v;
 }
 
@@ -152,11 +196,16 @@ function parse(h) {
 
   // each candidate's report list (one list per candidate id, all elections)
   const lists = new Map();
-  const ids = [...new Set(cands.map(c => c.cid))];
+  // every PAC and party committee the search lists (searched afresh each run)
+  const pacs = JSON.parse(await cached('pac/list.json', async () => JSON.stringify(await pacList()), true));
+  const pacByCid = new Map(pacs.map(p => [p.cid, p]));
+  console.log('PACs', pacs.length);
+  const ids = [...new Set(cands.map(c => c.cid).concat(pacs.map(p => p.cid)))];
   const many = async (items, fn, n = 6) => { const q = items.slice(); let k = 0; await Promise.all(Array.from({ length: n }, async () => { const S = { ck: '' }; while (q.length) { await fn(q.shift(), S); if (++k % 500 === 0) console.log(k, '/', items.length); } })); };
   await many(ids, async (id, S) => {
-    const c = cands.find(x => x.cid === id);
-    const fresh = cands.some(x => x.cid === id && x.eyear >= THIS_YEAR - 2);
+    const c = cands.find(x => x.cid === id) || pacByCid.get(id);
+    const pc = pacByCid.get(id);
+    const fresh = cands.some(x => x.cid === id && x.eyear >= THIS_YEAR - 2) || (!!pc && (!pc.closed || +pc.closed.slice(0, 4) >= THIS_YEAR - 2));
     // the report list comes 50 to a page: every page, kept as one JSON list
     const list = JSON.parse(await cached(`replist/${id}.json`, async () => {
       const all = [];
@@ -179,7 +228,15 @@ function parse(h) {
   const groups = new Map();
   for (const c of cands) { const k = c.cid + '|' + c.eyear + '|' + c.office + '|' + c.district; if (!groups.has(k)) groups.set(k, { ...c, elections: new Set([c.election]) }); else groups.get(k).elections.add(c.election); }
   const all = [...groups.values()];
-  for (const g of all) g.reports = (lists.get(g.cid) || []).filter(r => +r.election === g.eyear);
+  for (const g of all) { g.reports = (lists.get(g.cid) || []).filter(r => +r.election === g.eyear); if (LOCAL_OFFICES.has(g.office)) g.local = true; }
+  // PACs: reports carry no election; a PAC's record for a year holds the reports whose names state that year
+  let undated = 0;
+  for (const p of pacs) {
+    const byYear = new Map();
+    for (const r of lists.get(p.cid) || []) { const y = +((/(\d{4})\s*$/.exec(r.name) || [])[1] || 0); if (!y) { undated++; continue; } if (y >= FIRST_YEAR) { if (!byYear.has(y)) byYear.set(y, []); byYear.get(y).push(r); } }
+    for (const [y, reports] of byYear) all.push({ cid: p.cid, name: p.name, office: PAC_LABEL, officeName: PAC_LABEL, district: '', party: '', primary: '', general: '', eyear: y, elections: new Set([String(y)]), pac: true, reports });
+  }
+  console.log('PAC reports with no year in the name', undated);
   let need = [...new Set(all.flatMap(g => g.reports.map(r => r.id)))];
   if (process.env.MONEY_SAMPLE) { need = need.slice(0, +process.env.MONEY_SAMPLE); const s = new Set(need); for (const g of all) g.reports = g.reports.filter(r => s.has(r.id)); }
   console.log('filer records', all.length, 'reports', need.length);
@@ -216,8 +273,9 @@ function parse(h) {
     else if (reps.every(r => periodKey(r.name) != null)) { const ix = new Map(reps.map((r, i) => [r, i])); reps.sort((a, b) => periodKey(a.name) - periodKey(b.name) || ix.get(a) - ix.get(b)); }
     for (const [i, r] of reps.entries()) {
       const v = r.v, tag = tagOf(r), S = a => r2(a.reduce((s, x) => s + (x.amount || 0), 0));
-      if (v.begin == null || v.end == null || v.receipts == null || v.disb == null) { notes.push(`${g.name} ${tag}: report summary not stated`); continue; }
-      checks.push({ who, what: `${tag}: beginning balance + TOTAL RECEIPTS - TOTAL DISBURSEMENTS = ENDING BALANCE`, ours: r2(v.begin + v.receipts - v.disb), official: r2(v.end) });
+      if (v.begin == null || v.end == null) { notes.push(`${g.name} ${tag}: report summary not stated`); continue; }
+      // a report with no Receipts and Disbursements sections states its balances only
+      if (v.receipts != null && v.disb != null) checks.push({ who, what: `${tag}: beginning balance + TOTAL RECEIPTS - TOTAL DISBURSEMENTS = ENDING BALANCE`, ours: r2(v.begin + v.receipts - v.disb), official: r2(v.end) });
       if (v.contribs != null) checks.push({ who, what: `${tag}: unitemized + itemized monetary contributions = TOTAL CONTRIBUTIONS`, ours: r2((v.unitem || 0) + S(v.items)), official: r2(v.contribs) });
       if (v.expenditures != null) checks.push({ who, what: `${tag}: unitemized + itemized expenditures + loan and obligation payments = TOTAL EXPENDITURES`, ours: r2((v.expUnitem || 0) + S(v.paid) + (v.loanPay || 0) + (v.oblPay || 0)), official: r2(v.expenditures) });
       if (v.totalInkind != null) checks.push({ who, what: `${tag}: unitemized + itemized in-kind = TOTAL IN-KIND CONTRIBUTIONS`, ours: r2((v.inkUnitem || 0) + S(v.inkind)), official: r2(v.totalInkind) });
@@ -232,23 +290,51 @@ function parse(h) {
     };
     const contributors = sum(ok.flatMap(r => [...r.v.items, ...r.v.inkind]), d => [d.place, d.job]);
     const payees = sum(ok.flatMap(r => r.v.paid), d => [d.purpose]);
-    const last_ = ok[ok.length - 1], subs = ok.map(r => r.submitted).filter(Boolean).sort();
+    const last_ = reps.filter(r => r.v.end != null).pop(), subs = reps.map(r => r.submitted).filter(Boolean).sort();
     filers.push({
-      rec, name: p ? p.name : g.name, filed_as: g.name, candidate_id: g.cid, office: g.office, district, party: p ? p.party : (g.party || null), id: p ? p.id : null,
+      rec, name: p ? p.name : g.name, filed_as: g.name, candidate_id: g.cid, office: g.office, district, party: p ? partyName(p.party) : (g.party || null), id: p ? p.id : null,
       committee: g.name, cycle, from: subs[0] || null, to: subs[subs.length - 1] || null,
       primary: g.primary || null, general: g.general || null,
       raised: ok.length ? r2(ok.reduce((s, r) => s + r.v.receipts, 0)) : null, spent: ok.length ? r2(ok.reduce((s, r) => s + r.v.disb, 0)) : null,
-      cash: ok.length && last_.v.end != null ? r2(last_.v.end) : null,
+      cash: last_ ? r2(last_.v.end) : null,
       top: contributors.slice(0, 10).map(e => [e[0], e[1]]), contributors, payees,
+      ...(g.pac ? { type: PAC_LABEL } : {}), ...(g.local ? { local: true } : {}),
       src: { url: `${B}/tncamp/public/replist.htm?id=${g.cid}&owner=${encodeURIComponent(g.name)}`, label: `Tennessee Registry of Election Finance, reports for ${g.name} (${g.officeName}${district ? ' ' + district : ''}, ${cycle})` },
     });
   }
-  notes.push('from/to are the submission dates of the first and last report of the election (the report pages state no period dates).');
+  notes.push('from/to are the submission dates of the first and last report of the election or, for a PAC, of the year (the report pages state no period dates).');
+
+  // referendum (single-measure) committees: the Registry's published list and the cover page of each report (Form SS-1140)
+  const REF_LABEL = 'Referendum Committee';
+  const refs = await REF.load();
+  const norms = l => l.replace(/[-:]?\s*Amended( I+)?:?/ig, '').replace(/\(.*\)/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  for (const c of refs) {
+    const reps = c.reports.filter(r => !r.treasurer && r.sum);
+    // where a period has amended reports, the last one filed for it is the period's figures
+    const last = new Map(); for (const r of reps) last.set(norms(r.label), r);
+    const use = reps.filter(r => last.get(norms(r.label)) === r);
+    const rec = filers.length, cycle = c.year;
+    const chk = (what, ours, official) => allChecks.push({ who: c.name, what, ours: r2(ours), official: r2(official), cycle, committee: c.name, rec });
+    const tag = r => r.label;
+    for (const r of use) { const [a, b, cc, d] = r.sum; if ([a, b, cc, d].every(x => x != null)) chk(`${tag(r)}: balance on hand last report + total receipts - total disbursements = balance on hand`, a + b - cc, d); }
+    for (let i = 1; i < use.length; i++) if (use[i - 1].sum[3] != null && use[i].sum[0] != null) chk(`${use[i].label}: balance on hand of the previous report (${use[i - 1].label}) = balance on hand last report`, use[i - 1].sum[3], use[i].sum[0]);
+    const dates = use.flatMap(r => [r.from, r.to]).filter(Boolean).sort();
+    const rs = use.filter(r => r.sum[1] != null), ds = use.filter(r => r.sum[2] != null), cashR = [...use].reverse().find(r => r.sum[3] != null);
+    filers.push({
+      rec, name: c.name, filed_as: c.name, candidate_id: null, office: REF_LABEL, type: REF_LABEL, district: null, party: null, id: null,
+      committee: c.name, cycle, from: dates[0] || null, to: dates[dates.length - 1] || null,
+      raised: rs.length ? r2(rs.reduce((s, r) => s + r.sum[1], 0)) : null, spent: ds.length ? r2(ds.reduce((s, r) => s + r.sum[2], 0)) : null,
+      cash: cashR ? r2(cashR.sum[3]) : null,
+      top: [], contributors: [], payees: [],
+      src: { url: REF.HOST + REF.PAGE, label: `Tennessee Registry of Election Finance, Registered Referendum Committees (${c.year}${c.measure ? ': ' + c.measure : ''}), ${c.name}, ${c.address}` },
+    });
+  }
+  notes.push('Referendum committees: totals are the cover-page figures (balance on hand last report, total receipts, total disbursements, balance on hand) of each filed report; where a period has amended reports, the last one filed is used.');
   filers.sort((a, b) => (a.office + (a.district || '') + a.cycle + a.name).localeCompare(b.office + (b.district || '') + b.cycle + b.name));
   const out = L.write(ST, {
     authority: 'Tennessee Registry of Election Finance',
-    cycle: `elections ${FIRST_YEAR}–${THIS_YEAR + 4} (one record per candidate per election)`,
-    sources: [{ label: 'Tennessee Online Campaign Finance: candidate search, report lists and reports', url: B + '/tncamp/public/cpsearch.htm' }],
+    cycle: `elections ${FIRST_YEAR}–${THIS_YEAR + 4} (one record per candidate per election; per PAC and referendum committee per year)`,
+    sources: [{ label: 'Tennessee Online Campaign Finance: candidate and PAC search, report lists and reports', url: B + '/tncamp/public/cpsearch.htm' }, { label: 'Registered Referendum Committees and their reports', url: REF.HOST + REF.PAGE }],
     filers, checks: allChecks, notes,
   });
   console.log('filers', filers.length, 'linked', filers.filter(f => f.id).length, 'people linked', new Set(filers.filter(f => f.id).map(f => f.id)).size, '/', roster.length,

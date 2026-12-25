@@ -25,7 +25,7 @@ const ELECTIONS = [ // id: Clarity election id; el as the SoS page names it; sta
   { id: '120641', y: 2024, el: '2024 Primary Election', pri: true },
   { id: '122766', y: 2024, el: '2024 General Election' },
   { id: '126209', y: 2026, el: '2026 Primary Election', pri: true },
-  { id: '127496', y: 2026, el: '2026 General Election', status: 'unofficial' }, // header "Unofficial Results" (Nov 17, 2026)
+  { id: '127496', dir: '127496_387804', y: 2026, el: '2026 General Election' }, // header "Official Results" (Dec 14, 2026); the Nov 17 download stays in clarity/127496
 ];
 const PARTY = { REP: 'Republican', DEM: 'Democratic', MTN: 'Mountain', M: 'Mountain', LBN: 'Libertarian', LIB: 'Libertarian' };
 const EXEC = /^(GOVERNOR|SECRETARY OF STATE|AUDITOR|TREASURER|COMMISSIONER OF AGRICULTURE|ATTORNEY GENERAL)$/;
@@ -97,12 +97,13 @@ function parseSummary(file) {
   return [...m.values()];
 }
 const groupBy = (xs, f) => { const m = new Map(); for (const x of xs) { const k = f(x); m.set(k, (m.get(k) || []).concat([x])); } return m; };
-const WRITEIN = (() => { const [h, ...rs] = csv(text(path.join(DIR, 'transcribed', 'writein.csv'))); return rs.filter(r => r.length === h.length).map(r => Object.fromEntries(h.map((k, i) => [k, r[i]]))); })();
+// writein.csv: read from the page images; writein_2026g.csv: the text of the 2026 General Election document
+const WRITEIN = ['writein.csv', 'writein_2026g.csv'].flatMap(f => { const [h, ...rs] = csv(text(path.join(DIR, 'transcribed', f))); return rs.filter(r => r.length === h.length).map(r => Object.fromEntries(h.map((k, i) => [k, r[i]]))); });
 const tot = (c, area) => { let v = 0, has = false; for (const t of c.vt) for (const [a, n] of t.rows) if (a === area) { v += n; has = true; } return has ? v : null; };
 
 for (const E of ELECTIONS) {
   const { id, y, el, pri } = E, status = E.status || 'official';
-  const sd = path.join(DIR, 'clarity', id), sv = ver(sd);
+  const sd = path.join(DIR, 'clarity', E.dir || id), sv = ver(sd);
   const surl = `${CL}${id}/${sv}/reports/detailxml.zip`;
   const ssrc = { url: surl, label: `West Virginia Secretary of State, ${el} results (Clarity ENR state-level detail XML)` };
   (sources[y] ||= []).push({ label: ssrc.label + (status === 'unofficial' ? ' - unofficial' : ''), url: surl });
@@ -136,7 +137,7 @@ for (const E of ELECTIONS) {
     }
     if (!S) throw new Error(`${el} write-in contest not found: ${heading}`);
     const wsrc = { url: rs[0].doc, label: `West Virginia Secretary of State, ${el} Write-in Candidate Results (PDF)` };
-    if (!sources[y].some(s => s.url === wsrc.url)) sources[y].push({ label: wsrc.label + ' - read from the page images', url: wsrc.url });
+    if (!sources[y].some(s => s.url === wsrc.url)) sources[y].push({ label: wsrc.label + (el === '2026 General Election' ? '' : ' - read from the page images'), url: wsrc.url });
     for (const [cand, xs] of groupBy(rs, r => r.candidate)) {
       const rows = xs.filter(r => r.county !== 'Total'), total = xs.find(r => r.county === 'Total');
       const v = rows.length ? rows.reduce((a, r) => a + num(r.votes), 0) : num(total.votes);

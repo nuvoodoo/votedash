@@ -49,7 +49,7 @@ const period = f => [f.cycle ? prose(f.cycle) : '', f.from && f.to ? `${day(f.fr
 const facts = f => [['Raised', f.raised], ['Spent', f.spent], ['Cash on hand', f.cash]].filter(([, v]) => v != null);
 // a check's two sides are figures, dates or yes/no
 const side = v => typeof v === 'number' ? num(v) : /^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? day(v) : esc(v == null ? '' : String(v));
-const issues = f => f && f.issues && f.issues.length ? `<div class="tbl"><table class="mtable st-iss"><thead><tr><th>Check</th><th class="n">From the records</th><th class="n">As filed</th></tr></thead><tbody>${f.issues.map(x => `<tr><td>${prose(x.what)}</td><td class="n">${side(x.ours)}</td><td class="n">${side(x.official)}</td></tr>`).join('')}</tbody></table></div>` : '';
+const issues = f => f && f.issues && f.issues.length ? `<div class="tbl"><table class="mtable st-iss"><thead><tr><th>Check</th><th class="n">From the records</th><th class="n">As filed</th></tr></thead><tbody>${f.issues.map(x => `<tr><td>${prose(String(x.what).replace(/^\[filer \w+\]\s*/, ''))}</td><td class="n">${side(x.ours)}</td><td class="n">${side(x.official)}</td></tr>`).join('')}</tbody></table></div>` : '';
 
 // ---------------- every other field the state's disclosures carry for a filer (its detail member) ----------------
 const LABEL = {
@@ -103,7 +103,8 @@ const INK5 = [['Contributor', 'n'], ['Amount', '$'], ['Gifts', '#'], ['Location'
 const COLS = {
   inkind: { KS: [['Contributor', 'n'], ['Amount', '$'], ['Gifts', '#'], ['Address', 't'], ['Description', 't']], MA: INK5, MD: INK5, WV: INK5,
     SD: [['Contributor', 'n'], ['Amount', '$'], ['Gifts', '#'], ['Description', 't']] },
-  loans: { KS: [['Name', 'n'], ['Amount or balance', '$'], ['', 'x'], ['Location', 't'], ['Description', 't'], ['Date', 'd']],
+  loans: { GA: [['Lender', 'n'], ['Amount', '$'], ['', 'x'], ['Location', 't'], ['Type', 't'], ['Date', 'd']],
+    KS: [['Name', 'n'], ['Amount or balance', '$'], ['', 'x'], ['Location', 't'], ['Description', 't'], ['Date', 'd']],
     OH: [['Lender', 'n'], ['Amount', '$'], ['Transaction', 't'], ['Date', 'd']],
     SD: [['Name', 'n'], ['Amount', '$'], ['Type', 't'], ['Report', 't'], ['Details', 't']],
     VA: [['Lender', 'n'], ['Date', 'd'], ['Amount', '$'], ['Transaction', 't'], ['Balance', '$'], ['Location', 't'], ['Co-borrower', 't']],
@@ -116,7 +117,9 @@ const COLS = {
   reports: { NC: [['Report', 't'], ['From', 'd'], ['To', 'd'], ['Document ID', 't'], ['Amended', 't']] },
   summary: { NC: [['Report', 't'], ['Line', 't'], ['This period', '$'], ['Cycle to date', '$']] },
   images: { NC: [['Document', 't'], ['Date', 'd'], ['Image', 'u']] },
-  rows: { KS: [['Name', 'n'], ['Amount', '$'], ['Location', 't'], ['Occupation or purpose', 't'], ['Date', 'd']] },
+  other: { GA: [['Name', 'n'], ['Amount', '$'], ['', 'x'], ['Location', 't'], ['Type', 't'], ['Date', 'd']],
+    OH: [['Name', 'n'], ['Amount', '$'], ['Transaction', 't'], ['Date', 'd']] },
+  rows: { KS:[['Name', 'n'], ['Amount', '$'], ['Location', 't'], ['Occupation or purpose', 't'], ['Date', 'd']] },
 };
 // a state whose rows are not described above: money in the second column, links, dates and counts by their look
 const guess = rows => { const r0 = rows.find(r => Array.isArray(r)) || []; return r0.map((c, i) => typeof c === 'number' ? [i === 1 ? 'Amount' : '', i === 1 ? '$' : '#'] : /^https?:/.test(c || '') ? ['Link', 'u'] : /^\d{4}-\d{2}-\d{2}$/.test(c || '') ? ['Date', 'd'] : [i === 0 ? 'Name' : '', i === 0 ? 'n' : 't']); };
@@ -151,7 +154,18 @@ function detailFacts(st, f, dt) {
   return rows.length ? `<dl class="st-facts">${rows.map(([k, v]) => `<div><dt>${esc(label(k))}</dt><dd>${val(k, v)}</dd></div>`).join('')}</dl>` : '';
 }
 // the filer's own list sections
-const detailLists = (st, dt) => SECTIONS.filter(([k]) => Array.isArray(dt[k]) && dt[k].length).map(([k, h]) => `<h2>${esc(h)}</h2>${list(st, k, dt[k])}`).join('');
+// GA and OH list interest, returns and repayments with their loans: only the loans go under "Loans"
+const LOAN_TYPE = { GA: 4, OH: 2 };
+function detailLists(st, dt) {
+  let other = '';
+  if (LOAN_TYPE[st] != null && Array.isArray(dt.loans)) {
+    const isLoan = r => /loan/i.test(r[LOAN_TYPE[st]] || '') && !/payment/i.test(r[LOAN_TYPE[st]]);
+    const rest = dt.loans.filter(r => !isLoan(r));
+    if (rest.length) other = `<h2>Other transactions</h2>${rowsTable(st, 'other', rest)}`;
+    dt = { ...dt, loans: dt.loans.filter(isLoan) };
+  }
+  return SECTIONS.filter(([k]) => Array.isArray(dt[k]) && dt[k].length).map(([k, h]) => `<h2>${esc(h)}</h2>${list(st, k, dt[k])}`).join('') + other;
+}
 
 // a filer's totals, who gave (kinds), its top contributors and its discrepancies; dt = its detail member
 function summary(st, f, i, more, dt) {
@@ -209,15 +223,22 @@ function page(st, q) {
 }
 
 // one filer record: totals, every contributor and payee
-function filer(st, n) {
+function filer(st, n, q) {
   const name = D.STATES[st], f = /^\d+$/.test(n) ? filerAt(st, +n) : null; if (!name || !f) return null;
   const p = f.id && S.byId.get(f.id), who = p ? p.name : nm(f.name), dt = detail(st, f);
+  // the largest committees name hundreds of thousands of people: a thousand rows to a page
+  const paged = (all, key, anchor) => {
+    const per = 1000, pages = Math.ceil(all.length / per), pg = Math.min(Math.max(1, Math.floor(+q.get(key)) || 1), pages);
+    const to = v => { const u = new URLSearchParams(q); if (v > 1) u.set(key, v); else u.delete(key); const s = u.toString(); return `${base(st)}/money/${n}${s ? '?' + esc(s) : ''}#${anchor}`; };
+    return [all.slice((pg - 1) * per, pg * per), pages > 1 ? `<nav class="pager" aria-label="Pages">${pg > 1 ? `<a href="${to(pg - 1)}">Previous</a>` : '<span></span>'}<span>Page ${num(pg)} of ${num(pages)}</span>${pg < pages ? `<a href="${to(pg + 1)}">Next</a>` : '<span></span>'}</nav>` : ''];
+  };
+  const [cons, consNav] = paged(dt.contributors || [], 'cp', 'contributors'), [pays, paysNav] = paged(dt.payees || [], 'sp', 'spending');
   const body = `<div class="wrap"><p class="crumb"><a href="${base(st)}">${esc(name)}</a> / <a href="${base(st)}/money">Campaign money</a></p><h1>${p ? `<a href="${SP.shref(p)}">${esc(who)}</a>` : esc(who)}</h1>
   <p class="sub">${esc(officeOf(st, f))}${f.district ? ' ' + esc(f.district) : ''}${f.party ? ` · ${esc(f.party)}` : ''}</p>
   ${summary(st, f, +n, false, dt)}
   ${detailFacts(st, f, dt)}
-  ${dt.contributors ? `<h2>Contributors</h2><div class="tbl"><table class="mtable"><thead><tr><th>Contributor</th><th>Location</th><th>Employer / occupation</th><th class="n">Gifts</th><th class="n">Total</th></tr></thead><tbody>${dt.contributors.map(c => `<tr><td>${esc(nm(c[0]))}</td><td>${esc(c[3] || '')}</td><td>${esc(c[4] || '')}</td><td class="n">${c[2] != null ? num(c[2]) : ''}</td><td class="n">${money(c[1])}</td></tr>`).join('')}</tbody></table></div>` : ''}
-  ${dt.payees ? `<h2>Spending</h2><div class="tbl"><table class="mtable"><thead><tr><th>Paid to</th><th>Purpose</th><th class="n">Payments</th><th class="n">Total</th></tr></thead><tbody>${dt.payees.map(c => `<tr><td>${esc(nm(c[0]))}</td><td>${esc(c[3] || '')}</td><td class="n">${c[2] != null ? num(c[2]) : ''}</td><td class="n">${money(c[1])}</td></tr>`).join('')}</tbody></table></div>` : ''}
+  ${dt.contributors ? `<h2 id="contributors">Contributors</h2><div class="tbl"><table class="mtable"><thead><tr><th>Contributor</th><th>Location</th><th>Employer / occupation</th><th class="n">Gifts</th><th class="n">Total</th></tr></thead><tbody>${cons.map(c =>`<tr><td>${esc(nm(c[0]))}</td><td>${esc(c[3] || '')}</td><td>${esc(c[4] || '')}</td><td class="n">${c[2] != null ? num(c[2]) : ''}</td><td class="n">${money(c[1])}</td></tr>`).join('')}</tbody></table></div>${consNav}` : ''}
+  ${dt.payees ? `<h2 id="spending">Spending</h2><div class="tbl"><table class="mtable"><thead><tr><th>Paid to</th><th>Purpose</th><th class="n">Payments</th><th class="n">Total</th></tr></thead><tbody>${pays.map(c =>`<tr><td>${esc(nm(c[0]))}</td><td>${esc(c[3] || '')}</td><td class="n">${c[2] != null ? num(c[2]) : ''}</td><td class="n">${money(c[1])}</td></tr>`).join('')}</tbody></table></div>${paysNav}` : ''}
   ${detailLists(st, dt)}
   ${srcLine(st, dt.src)}</div>`;
   return layout({ title: `${who}: campaign money`, desc: `${who}'s campaign contributions and spending from ${name}'s campaign finance disclosures.`, path: `${base(st)}/money/${n}`, body, active: '/states', sub: SP.sub(st, 'money') });

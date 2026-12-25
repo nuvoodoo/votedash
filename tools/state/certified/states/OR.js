@@ -8,18 +8,20 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { RAW, unzip, csv, builder, write } = require('../lib');
+const { RAW, get, unzip, csv, builder, write } = require('../lib');
 const st = 'OR';
 const DETAIL = 'https://records.sos.state.or.us/ORSOSCMSearch/Search/SearchDetail.aspx?uri=';
 const DOCS = { 2016: '6873777', 2018: '6873825', 2020: '13735450', 2022: '13735454', 2024: '13735458' };
 // every statewide election's abstract in the SoS records system ("... Election Official Results"). The 2026 May Primary
-// record (uri 16180585) fails on the SoS server ("Cannot write to the output file ... read only"); that election comes
-// from the SoS results site below.
+// record (uri 16180585) fails on the SoS server ("Cannot write to the output file ... read only"); both 2026 abstracts
+// are read from their sos.oregon.gov copies below. results.oregonvotes.gov now redirects away: keep RAW/OR/results-site.
 const ABSTRACTS = [
   ...Object.entries(DOCS).map(([y, uri]) => ({ y, kind: 'General', uri })),
   { y: '2016', kind: 'Primary', uri: '6873801' }, { y: '2018', kind: 'Primary', uri: '6873849' }, { y: '2020', kind: 'Primary', uri: '13735448' },
   { y: '2022', kind: 'Primary', uri: '13735452' }, { y: '2024', kind: 'Primary', uri: '13735456' },
   { y: '2018', kind: 'Special', el: 'January Special', uri: '6873542' },
+  // 2026 abstracts, linked from sos.oregon.gov/elections/pages/historical-data.aspx
+  ...['General', 'Primary'].map(kind => ({ y: '2026', kind, url: `https://sos.oregon.gov/elections/Documents/statistics/2026-${kind === 'General' ? 'November-General' : 'May-Primary'}-Election-Official-Results.pdf` })),
 ];
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 
@@ -56,7 +58,7 @@ function splitTitle(p) {
 }
 // office type of each title in the abstracts
 const kindOf = t => OURS[t] || (/^US /.test(t) ? 'f' : /^Judge of /.test(t) ? 'c' : /^(District Attorney|County Judge)$/.test(t) ? 'k' : /^Measure \d+$/.test(t) ? 'b' : null);
-const FURN = /^(.*Election Abstract\s+of\s+Votes|Amended \d\d\/\d\d\/\d\d|\* Indicates Passage.*|\*\* Elected.*|\* Nominee|WI = Write In|\*\*\* The apparent winner .*|Key \|.*|\| \(.*|\(WF\) Working Families.*|.*\(WTP\) We The People|\(NAV\) Nonaffiliated \|.*)$/;
+const FURN = /^(.*Election Abstract\s+of\s+Votes|Amended \d\d\/\d\d\/\d\d|\* Indicates Passage.*|\*\* Elected.*|\* Nominee|WI = Write In|\*\*\* The apparent winner .*|Key \|.*|\(R\) Republican.*|\| \(.*|\(WF\) Working Families.*|.*\(WTP\) We The People|\(NAV\) Nonaffiliated \|.*)$/;
 // the party heading of a partisan primary contest (it may share its line with the candidates' last names)
 const PARTYLINE = /^(Democrat|Republican|Independent|Libertarian|Pacific Green|Progressive|Constitution|Working Families)(?:\s+(.*))?$/;
 const ROW = /^([A-Za-z][A-Za-z .'-]*?) ([\d,]+(?: [\d,]+)*)$/;
@@ -65,21 +67,23 @@ const SUFFIX = /^(Jr|Jr\.|Sr|Sr\.|II|III|IV)$/;
 
 function parse(f, primary) {
   const L = pdfx(f, '-raw').split(/\r?\n/).map(s => s.trim()).filter(s => s && !FURN.test(s));
+  for (let i = L.length - 2; i >= 0; i--) if (/^\d+(st|nd|rd|th)$/.test(L[i]) && L[i + 1] === 'District') L.splice(i, 2, L[i] + ' District');
   const out = []; let title = null, district = null, pos = null, jur = null, party = null, sp = false, desc = [], pre = [], phase = 'pre', cur = null;
   for (let i = 0; i < L.length; i++) {
     const s = L[i];
     if (phase !== 'pre') {
       let m = !TITLE.test(s) && s.match(ROW); // "Measure 94" is a title, not a county row
-      if (!m && /^total$/i.test(s) && /^[\d,]+( [\d,]+)*$/.test(L[i + 1] || '')) m = [null, 'Total', L[++i]];
+      if (!m && /^totals?$/i.test(s) && /^[\d,]+( [\d,]+)*$/.test(L[i + 1] || '')) m = [null, 'Total', L[++i]];
       if (m) {
         const v = m[2].split(' ').map(num);
-        if (/^total$/i.test(m[1])) { cur.total = v; if (cur.ours) out.push(cur); phase = 'pre'; pre = []; cur = null; continue; }
+        if (/^totals?$/i.test(m[1])) { cur.total = v; if (cur.ours) out.push(cur); phase = 'pre'; pre = []; cur = null; continue; }
         if (!cur.rows.length) cur.firstRow = m[1] + ' ' + m[2];
         cur.rows.push([m[1], v]); phase = 'rows'; continue;
       }
       if (phase === 'names') { cur.first += ' ' + s; continue; }
       // a district inside one county prints its single county row and no Total row
-      if (phase === 'rows' && cur.rows.length === 1) { if (cur.ours) out.push(cur); phase = 'pre'; pre = []; cur = null; i--; continue; }
+      // (the 2026 primary also prints one two-county circuit judge contest with no Total row, followed by the next heading)
+      if (phase === 'rows' && (cur.rows.length === 1 || /^\d+(st|nd|rd|th) District\b/.test(s))) { if (cur.ours) out.push(cur); phase = 'pre'; pre = []; cur = null; i--; continue; }
       if (/^County\b/.test(s)) { phase = 'names2'; continue; } // header repeated after a page break
       if (phase === 'names2') continue;
       cur.junk.push(s); continue;
@@ -257,11 +261,12 @@ function countyFigure(file, kind, title, d, names) {
   return out;
 }
 
-const b = builder(st), checks = [], sources = {}, dropped = {}, notes = [];
+const b = builder(st), checks = [], sources = {}, dropped = {}, notes = [], withMeasures = new Set();
 for (const doc of ABSTRACTS) {
   const { y, kind, uri } = doc, Y = +y, isPrimary = kind === 'Primary', el = `${y} ${doc.el || kind} Election`;
-  const f = fetchRecord(`${y}-${(doc.el || kind).replace(/ /g, '-')}-Election-Official-Results.pdf`, uri);
-  const src = { url: DETAIL + uri, label: `Oregon SoS ${el} Official Results (Abstract of Votes)` };
+  const name = `${y}-${(doc.el || kind).replace(/ /g, '-')}-Election-Official-Results.pdf`;
+  const f = doc.url ? get(st, doc.url, name) : fetchRecord(name, uri);
+  const src = { url: doc.url || DETAIL + uri, label: `Oregon SoS ${el} Official Results (Abstract of Votes)` };
   (sources[y] = sources[y] || []).push(src);
   const blocks = tableBlocks(pdfx(f, '-table').split(/\r?\n/), isPrimary); let cursor = 0;
   for (const c of parse(f, isPrimary)) {
@@ -289,8 +294,19 @@ for (const doc of ABSTRACTS) {
     if (yn && yn.length !== cols) throw new Error(`${where}: choices "${c.first}" vs ${cols} columns`);
     const cand = yn ? yn.map(name => ({ name, party: '' })) : heads.slice(0, n).map((parts, i) => {
       const lastP = parts.filter(p => !p.f).map(p => p.s), firstP = parts.filter(p => p.f).map(p => p.s);
-      // a write-in's "(WI)" can sit alone on the County line, pushing the first name up a line among the last names
-      if (lastP.length >= 2 && !firstP.join(' ').replace(/\(WI\)/g, '').trim()) firstP.unshift(lastP.pop());
+      // a party mark can sit alone on the County line: a whole name printed on one line above it (2026), or the first
+      // name pushed up a line among the last names
+      const alone = firstP.join(' ').match(/^\s*\(([A-Z]+)\)\s*$/);
+      if (alone && lastP.length === 1 && /\S \S/.test(lastP[0])) return { name: lastP[0].replace(/^\*+/, ''), party: partyName(alone[1]) };
+      // the 2026 General abstract heads each column first name on top, last name (party) below
+      if (y === '2026' && kind === 'General') {
+        const tidy = v => v.replace(/\(cont\.?\)|\*+/gi, '').replace(/- /g, '-').replace(/\s+/g, ' ').trim();
+        // partisan columns: the raw text runs "First Last (P)" per candidate, whole
+        if (segs.length === n && segs.every(s => s.first)) return { name: tidy(segs[i].first), party: segs[i].party };
+        const all = [...lastP, ...firstP].join(' '), pm = all.match(/\(([A-Z]+)\)/);
+        return { name: tidy(all.replace(/\([A-Z]+\)/g, '')), party: pm ? partyName(pm[1]) : '' };
+      }
+      if (lastP.length >= 2 && !firstP.join(' ').replace(/\([A-Z]+\)/g, '').trim()) firstP.unshift(lastP.pop());
       const last = lastP.reduce((a, p) => a.endsWith('-') ? a + p : (a ? a + ' ' : '') + p, '').replace(/^\*+/, '');
       let first, party = '';
       // a column the abstract heads with two tied write-in names ("Dan Mason (Tie) / Janee Sollman (Tie)", 2016 primary
@@ -311,11 +327,12 @@ for (const doc of ABSTRACTS) {
       r[1] = Array(cols).fill(0);
     }
     const sums = Array.from({ length: cols }, (_, i) => c.rows.reduce((a, r) => { if (r[1].length !== cols) throw new Error(`${where}: row ${r[0]} has ${r[1].length} columns`); return a + r[1][i]; }, 0));
+    if (o === 'b') withMeasures.add(el);
     const office = o === 'b' ? 'STATE MEASURE' : c.title.toUpperCase();
     // d: the district / position / measure as printed; jur: the county of a county office
     const d = o === 'b' ? `${c.title}${c.desc ? ' - ' + c.desc : ''}` : o === 'x' ? null : o === 'c' ? ([c.district && ord(c.district) + ' District', c.pos].filter(Boolean).join(', ') || null) : o === 'k' ? null : c.district;
     const jur = o === 'k' ? c.jur || c.rows[0][0] : null;
-    const names = Array.from({ length: cols }, (_, i) => misc && i === n ? 'Misc.' : cand[i].name.replace(/\s+/g, ' '));
+    const names = Array.from({ length: cols }, (_, i) => misc && i === n ? 'Misc.' : cand[i].name.replace(/\s*\(cont\.?\)/i, '').replace(/\s+/g, ' '));
     // a district inside one county: its total in that county's certified precinct report
     let fig = null, county = c.rows[0][0], cf = kind === 'General' && !c.total && (o === 'u' || o === 'l') && (COUNTY_FILES[y] || {})[county];
     if (cf) {
@@ -451,8 +468,9 @@ for (const [eid, date, type] of SITE_ELECTIONS) {
       const e = r.cands.get(name) || { party, votes: 0 }; e.votes += votes; r.cands.set(name, e);
     }
   };
-  if (!hasAbstract) {
-    for (const type2 of ['FED', 'SWPAR', 'SWNON', 'SENATE', 'HOUSE', 'MEASURE']) {
+  const types = !hasAbstract ? ['FED', 'SWPAR', 'SWNON', 'SENATE', 'HOUSE', 'MEASURE'] : yy === '2026' && !withMeasures.has(el) ? ['MEASURE'] : [];
+  if (types.length) {
+    for (const type2 of types) {
       const url = `${SITE}ResultsSW.aspx?type=${type2}&map=CTY${q}`;
       const pages = [sitePage(date, url, type2)];
       if (type2 === 'HOUSE' && /btnHouse4/.test(pages[0])) pages.push(sitePage(date, url, 'HOUSE-31-60', ['ctl00$MainContent$btnHouse4', '31 - 60']));

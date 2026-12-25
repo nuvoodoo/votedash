@@ -275,7 +275,7 @@ const stateTitles = { 2024: new Set(), 2026: new Set() }; // contest titles in t
 
 // ---------- 2026 General Election: the Secretary of State's results site (Clarity ENR) ----------
 // The official 2026 canvass (sos.iowa.gov) could not be fetched (HTTP 403 to automated clients; listed in need/IA.json), so
-// 2026 ships from the results site's own reports and is marked unofficial. Report version 387428 = current_ver.txt as read
+// 2026 ships from the results site's own reports. Report version 387428 = current_ver.txt as read
 // on 2026-12-03. detail.txt: per contest "Title ( N)", choice names, then per county Election Day / Absentee / Total for
 // each choice and a contest Total, and a "Totals:" row. summary.csv: party name and total votes per choice.
 // Checks: county sum = the Totals: row; Election Day + Absentee = Total (Totals: row); choices = the Totals: Total;
@@ -289,6 +289,8 @@ const stateTitles = { 2024: new Set(), 2026: new Set() }; // contest titles in t
   const S = new Map(); // "title|choice" -> { party, votes }
   for (const r of sum.slice(1)) if (r.length > 4) S.set(sq(r[1]).replace(/\s*\(Vote For \d+\)$/, '') + '|' + sq(r[2]), { party: r[3], votes: num(r[4]) });
   const unk26 = [];
+  // the status is the header the results site prints for this report version ("Official Results"), as for the elections in ELX
+  const status = /"header"\s*:\s*"(<div>)?Official Results/.test(text(local(ST, `vd_IA_2026_127077_${V}_electionsettings.json`))) ? 'official' : 'unofficial';
   for (let i = 0; i < det.length; i++) {
     const tm = det[i].trim().match(/^(.*?)\s*\(\s*(\d+)\s*\)$/); if (!tm) continue;
     const title = sq(tm[1]), mag = +tm[2];
@@ -321,13 +323,12 @@ const stateTitles = { 2024: new Set(), 2026: new Set() }; // contest titles in t
       const party = (S.get(title + '|' + nm) || {}).party || '', wi = /^Write-?in$/i.test(nm);
       if (k.ticket) {
         const [top, mate] = nm.split(/\s*\/\s*|\s+and\s+/);
-        b.add({ y, el: '2026 General Election', status: 'unofficial', o: k.o, office: k.office, d: k.d, mag, name: wi ? nm : top, party, votes: sums[c], writein: wi, src });
-        if (k.ticket === 'gov') b.add({ y, el: '2026 General Election', status: 'unofficial', o: 'x', office: 'LIEUTENANT GOVERNOR', d: null, name: wi ? nm : mate, party, votes: sums[c], writein: wi, src });
-      } else b.add({ y, el: '2026 General Election', status: 'unofficial', o: k.o, office: k.office, d: k.d, jur: k.jur, mag: k.o === 'b' || k.o === 'c' ? 1 : mag, name: nm, party, votes: sums[c], writein: wi, src });
+        b.add({ y, el: '2026 General Election', status, o: k.o, office: k.office, d: k.d, mag, name: wi ? nm : top, party, votes: sums[c], writein: wi, src });
+        if (k.ticket === 'gov') b.add({ y, el: '2026 General Election', status, o: 'x', office: 'LIEUTENANT GOVERNOR', d: null, name: wi ? nm : mate, party, votes: sums[c], writein: wi, src });
+      } else b.add({ y, el: '2026 General Election', status, o: k.o, office: k.office, d: k.d, jur: k.jur, mag: k.o === 'b' || k.o === 'c' ? 1 : mag, name: nm, party, votes: sums[c], writein: wi, src });
     });
   }
   if (unk26.length) console.log('2026 unclassified:', unk26.join(' | '));
-  notes.push({ y, text: 'The 2026 figures come from the Secretary of State\'s election results site (report version 387428); the official 2026 canvass was not in hand, so 2026 contests are marked unofficial.' });
 }
 
 // ---------- 2024 and 2026 county, township and other local contests: the county pages of the state results site ----------

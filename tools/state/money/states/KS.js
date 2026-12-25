@@ -255,8 +255,8 @@ function parseC(h) {
 if (require.main === module && !process.argv[2]) build();
 
 function build() {
-  const ROSTER = process.env.MONEY_ROSTER || path.join(process.env.TEMP || '', 'claude/s/359353218246/scratchpad/money/roster/KS.json');
-  const roster = fs.existsSync(ROSTER) ? JSON.parse(fs.readFileSync(ROSTER, 'utf8')) : [];
+  const roster = require('../../../../server/congress/data/state.json').people.filter(p => p.state === ST)
+    .map(p => ({ id: p.id, name: p.name, party: p.party, district: p.district, office: p.kind === 'leg' ? p.role : p.office }));
   // transcriptions of the scanned (paper) filings: RAW/KS/transcribed/{pdf id}.json, one per PDF (cover-page Summary lines read from the rendered scan)
   const TRD = path.join(DIR, 'transcribed'), trans = {};
   for (const f of fs.existsSync(TRD) && !process.env.KS_NOTRANS ? fs.readdirSync(TRD).filter(f => f.endsWith('.json')) : []) { const j = JSON.parse(fs.readFileSync(path.join(TRD, f), 'utf8')); trans[j.id] = j; }
@@ -466,7 +466,7 @@ function build() {
     const read = rs.filter(r => r.read);
     const unread = rs.filter(r => !r.read && !r.other);
     const f = {
-      name, office, district: g.district, party: id ? link[0].party : null, committee: null, id, cycle: g.c.label,
+      name, office, district: g.district, party: id ? { R: 'Republican', D: 'Democratic', I: 'Independent' }[link[0].party] || link[0].party : null, committee: null, id, cycle: g.c.label,
       from: read.length ? read.map(r => r.from).sort()[0] : null, to: read.length ? read.map(r => r.to).sort().slice(-1)[0] : null,
       raised: null, spent: null, cash: null, top: [], contributors: [],
       rec: 'KS' + (recN++),

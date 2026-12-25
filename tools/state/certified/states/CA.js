@@ -9,16 +9,12 @@
 // - Legislative and congressional special elections: the "Final Official Election Results" canvass workbook linked from
 //   each special election's page (sos.ca.gov/elections/prior-elections/special-elections). County rows are summed and
 //   checked against the canvass's "Total Votes Cast" row.
-// - 2026 General Election (November 3, 2026): not certified yet (the SOV is due Dec 11, 2026), so the Secretary of
-//   State's own live results service (api.sos.ca.gov/returns, the feed behind electionresults.sos.ca.gov) ships with
-//   status 'unofficial'; statewide offices are checked against the sum of that service's county results.
 // Primaries: since Prop. 14 (2010) every contest except President is a top-two "voter-nominated" primary with all
 // candidates on one ballot, so those contests carry primary 'nonpartisan'; the presidential primary is by party.
 // The SOV files contain no judicial contests.
 const { get, text, csv, xlsx, num, builder, write } = require('../lib');
 const ST = 'CA';
 const SOS = 'https://www.sos.ca.gov/elections/prior-elections/';
-const API = 'https://api.sos.ca.gov/returns/';
 // the state's election pages; el = the election's name as the SOS index lists it
 const ELECTIONS = [
   ['presidential-primary-election-june-7-2016', 'Presidential Primary Election - June 7, 2016', true],
@@ -34,6 +30,7 @@ const ELECTIONS = [
   ['general-election-nov-5-2024', 'General Election - November 5, 2024'],
   ['statewide-special-nov-4-2025', 'Statewide Special Election - November 4, 2025'],
   ['primary-election-june-2-2026', 'Primary Election - June 2, 2026', true],
+  ['general-election-november-3-2026', 'General Election - November 3, 2026'],
 ];
 const EXEC = ['Governor', 'Lieutenant Governor', 'Secretary of State', 'Controller', 'Treasurer', 'Attorney General', 'Insurance Commissioner', 'Superintendent of Public Instruction'];
 const PARTY = { DEM: 'Democratic', REP: 'Republican', AI: 'American Independent', AIP: 'American Independent', GRN: 'Green', LIB: 'Libertarian', PF: 'Peace and Freedom', 'P&F': 'Peace and Freedom', NPP: 'No Party Preference', NON: 'Nonpartisan' };
@@ -84,10 +81,13 @@ function contestOf(name, e) {
 const measureSums = new Map(); // el|measure -> contest
 const measureCounty = new Map(); // el|measure|county -> export figures
 const shifted = new Set();
+// measure titles from the Secretary of State's election results service, for an export that carries none
+const measureTitles = new Map(JSON.parse(text(get(ST, 'https://api.sos.ca.gov/returns/ballot-measures', 'api2026_ballot-measures.json')))['ballot-measures']
+  .map(m => [`General Election - November 3, 2026|${mnorm(`Proposition ${+m.Number}`)}`, m.Name]));
 for (const [slug, el, primary] of ELECTIONS) {
   const page = `${SOS}statewide-election-results/${slug}/statement-vote`;
   const y = +el.match(/(\d{4})$/)[1], e = { y, el, primary, recall: /Recall/.test(el) };
-  const links = [...new Set([...text(get(ST, page, `page_${slug}.html`)).matchAll(/href="(https:\/\/elections\.cdn\.sos\.ca\.gov\/sov\/[^"]+\.(?:xlsx?|csv))"/g)].map(m => m[1]))];
+  const links = [...new Set([...text(get(ST, page, `page_${slug}.html`)).matchAll(/href="(https:\/\/elections\.cdn\.sos\.ca\.gov\/(?:sov|statewide-elections)\/[^"]+\.(?:xlsx?|csv))"/g)].map(m => m[1]))];
   const exportsC = links.filter(u => /\/csv-[^/]*(candidates|nominated)/.test(u)), exportsM = links.filter(u => /\/csv-[^/]*(measure|question)/.test(u));
   const stated = new Map(); // "State Totals" rows of the exports: contest key -> Map(name -> votes)
   const dups = new Map();
@@ -104,7 +104,7 @@ for (const [slug, el, primary] of ELECTIONS) {
       const name = fix(String(r[N]).trim()), wi = String(r[W]).trim().toUpperCase() === 'Y', county = String(r[CN]).trim();
       if (k === 'dup') { if (county === 'State Totals') { if (!dups.has(cn)) dups.set(cn, []); dups.get(cn).push(`${name} ${num(r[V]).toLocaleString('en-US')}`); } continue; }
       if (county === 'State Totals') { const key = ckey(k); if (!stated.has(key)) stated.set(key, { k, m: new Map() }); const sm = stated.get(key).m; sm.set(nm(name), (sm.get(nm(name)) || 0) + num(r[V])); continue; }
-      add(k, name, String(r[P]).trim(), r[V], wi, s);
+      add(k, name, String(r[P]).trim().replace(/^Non-Partisan$/i, 'Nonpartisan'), r[V], wi, s);
     }
   }
   for (const { k, m } of stated.values()) for (const [n, v] of m) check(k, `${n} (export "State Totals" row)`, (sums.get(ckey(k)) || new Map()).get(n) ?? null, v);
@@ -118,8 +118,10 @@ for (const [slug, el, primary] of ELECTIONS) {
     const CN = ix(/COUNTYNAME/), MN = ix(/MEASURENAME|CONTESTNAME/), MT = ix(/MEASURETITLE/), YES = ix(/^YES/), NO = ix(/^NO/);
     const stat = new Map();
     for (const r of rows.slice(1)) {
-      const mn = String(r[MN]).trim(); if (!mn) continue;
-      const title = MT >= 0 ? String(r[MT]).trim() : '';
+      // the 2026 general export pads numbers ("Proposition 01") and repeats the number as the title
+      const mn = String(r[MN]).trim().replace(/^Proposition 0+/, 'Proposition '); if (!mn) continue;
+      let title = MT >= 0 ? String(r[MT]).trim() : '';
+      if (mnorm(title) === mnorm(mn)) title = measureTitles.get(`${el}|${mnorm(mn)}`) || '';
       const k = /^Shall/.test(mn) ? { y, el, o: 'b', office: 'RECALL OF GOVERNOR', d: mn } : { y, el, o: 'b', office: 'STATE BALLOT MEASURE', d: title ? `${mn} - ${title}` : mn };
       if (String(r[CN]).trim() === 'State Totals') { stat.set(mn, { k, YES: num(r[YES]), NO: num(r[NO]) }); continue; }
       add(k, 'YES', '', r[YES], false, s); add(k, 'NO', '', r[NO], false, s);
@@ -260,36 +262,4 @@ for (const url of [...canvassFiles].sort()) {
   }
 }
 
-// ---- 2026 General Election: Secretary of State live results (unofficial until the Dec 11, 2026 SOV) -------------------
-{
-  const y = 2026, el = 'General Election - November 3, 2026';
-  const COUNTIES = ['Alameda', 'Alpine', 'Amador', 'Butte', 'Calaveras', 'Colusa', 'Contra Costa', 'Del Norte', 'El Dorado', 'Fresno', 'Glenn', 'Humboldt', 'Imperial', 'Inyo', 'Kern', 'Kings', 'Lake', 'Lassen', 'Los Angeles', 'Madera', 'Marin', 'Mariposa', 'Mendocino', 'Merced', 'Modoc', 'Mono', 'Monterey', 'Napa', 'Nevada', 'Orange', 'Placer', 'Plumas', 'Riverside', 'Sacramento', 'San Benito', 'San Bernardino', 'San Diego', 'San Francisco', 'San Joaquin', 'San Luis Obispo', 'San Mateo', 'Santa Barbara', 'Santa Clara', 'Santa Cruz', 'Shasta', 'Sierra', 'Siskiyou', 'Solano', 'Sonoma', 'Stanislaus', 'Sutter', 'Tehama', 'Trinity', 'Tulare', 'Tuolumne', 'Ventura', 'Yolo', 'Yuba'];
-  // a district with no contest this year answers with an HTTP error
-  const fetch = path => { let f; try { f = get(ST, API + path, `api2026_${path.replace(/\//g, '_')}.json`); } catch { return null; } const t = text(f).trim(); return t ? JSON.parse(t) : null; };
-  const race = (path, k) => {
-    const j = fetch(path); if (!j || !j.candidates || !j.candidates.length) return null;
-    const s = src(y, `California Secretary of State, election results service (unofficial, ${j.ReportingTime}): ${j.raceTitle}`, API + path);
-    for (const c of j.candidates) add(k, c.Name, party(c.Party), c.Votes, false, s);
-    return j;
-  };
-  const base = { y, el, status: 'unofficial' };
-  const STATEWIDE = { governor: 'GOVERNOR', 'lieutenant-governor': 'LIEUTENANT GOVERNOR', 'secretary-of-state': 'SECRETARY OF STATE', controller: 'CONTROLLER', treasurer: 'TREASURER', 'attorney-general': 'ATTORNEY GENERAL', 'insurance-commissioner': 'INSURANCE COMMISSIONER', 'superintendent-of-public-instruction': 'SUPERINTENDENT OF PUBLIC INSTRUCTION' };
-  for (const [p, office] of Object.entries(STATEWIDE)) {
-    const k = { ...base, o: 'x', office }, j = race(p, k); if (!j) continue;
-    const tot = new Map();
-    for (const c of COUNTIES) { const cj = fetch(`${p}/county/${c.toLowerCase().replace(/ /g, '-')}`); for (const x of (cj && cj[0] ? cj[0].candidates : [])) tot.set(nm(x.Name), (tot.get(nm(x.Name)) || 0) + num(x.Votes)); }
-    for (const c of j.candidates) check(k, `${c.Name} (sum of the service's 58 county results vs its statewide result)`, tot.get(nm(c.Name)) ?? null, num(c.Votes));
-  }
-  for (let d = 1; d <= 4; d++) race(`board-of-equalization/district/${d}`, { ...base, o: 'x', office: 'BOARD OF EQUALIZATION', d: String(d) });
-  for (let d = 1; d <= 52; d++) race(`us-rep/district/${d}`, { ...base, o: 'f', office: 'U.S. HOUSE', d: String(d) });
-  for (let d = 1; d <= 40; d++) race(`state-senate/district/${d}`, { ...base, o: 'u', office: 'STATE SENATE', d: String(d) });
-  for (let d = 1; d <= 80; d++) race(`state-assembly/district/${d}`, { ...base, o: 'l', office: 'STATE ASSEMBLY', d: String(d) });
-  const bm = fetch('ballot-measures');
-  if (bm) {
-    const s = src(y, `California Secretary of State, election results service (unofficial, ${bm.ReportingTime}): ${bm.raceTitle}`, API + 'ballot-measures');
-    for (const m of bm['ballot-measures']) { const k = { ...base, o: 'b', office: 'STATE BALLOT MEASURE', d: `Proposition ${+m.Number} - ${m.Name}` }; add(k, 'YES', '', m.yesVotes, false, s); add(k, 'NO', '', m.noVotes, false, s); }
-  }
-  notes.push({ y, text: `${el}: not yet certified (the Secretary of State's Statement of Vote is due December 11, 2026); results are the Secretary of State's own unofficial returns as published by its election results service.` });
-}
-
-write(ST, { authority: 'California Secretary of State (Statement of Vote; special election official canvasses; election results service)', sources, contests: b.contests(), checks, notes });
+write(ST, { authority: 'California Secretary of State (Statement of Vote; special election official canvasses)', sources, contests: b.contests(), checks, notes });

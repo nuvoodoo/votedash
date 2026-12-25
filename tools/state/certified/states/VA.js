@@ -110,7 +110,7 @@ const ENR = 'https://enr.elections.virginia.gov';
 // status: the Department's results page lists each election under "Unofficial Results" or "Official Results"
 const RESPAGE = 'https://www.elections.virginia.gov/results/';
 const resHtml = text(get(ST, RESPAGE, 'results-page.html'));
-const unoffBlock = (resHtml.split(/<h3[^>]*>\s*Unofficial Results\s*<\/h3>/)[1] || '').split(/<h3[^>]*>\s*Official Results/)[0];
+const unoffBlock = (resHtml.split(/<h[23][^>]*>\s*Unofficial Results\s*<\/h[23]>/)[1] || '').split(/<h[23][^>]*>\s*Official Results/)[0];
 const UNOFFICIAL = new Set([...unoffBlock.matchAll(/enr\.elections\.virginia\.gov\/results\/public\/virginia\/(?:elections\/)?([^"/?#]+)/gi)].map(m => m[1].toLowerCase()));
 const enrStatus = new Map(); // date|election name -> status
 const jur = curlJson(`${ENR}/results/public/api/jurisdictions/Virginia`, 'enr/jurisdiction.json');
@@ -322,7 +322,7 @@ for (const p of P) {
 }
 if (db.some(d => d.date === '2026-04-21')) notes.push({ y: 2026, text: 'The April 21, 2026 special election results are unofficial: the Department of Elections reports that the Supreme Court of Virginia voided the redistricting referendum on May 8, 2026 and that the State Board of Elections will take no further action, so the results remain unofficial.' });
 if (P.some(p => p.src === 'enr' && p.date === '2023-08-29')) notes.push({ y: 2023, text: 'The August 29, 2023 House District 6 special election is not in the Elections Database; it is taken from the Department of Elections results site export.' });
-if (P.some(p => p.src === 'enr' && p.date === '2026-11-03')) notes.push({ y: 2026, text: 'November 3, 2026 General and Special Elections: results from the Department of Elections results site, which lists them as unofficial.' });
+if (P.some(p => p.src === 'enr' && p.date === '2026-11-03' && p.status === 'unofficial')) notes.push({ y: 2026, text: 'November 3, 2026 General and Special Elections: results from the Department of Elections results site, which lists them as unofficial.' });
 
 if (process.env.VA_DEBUG) fs.writeFileSync(process.env.VA_DEBUG, JSON.stringify({ unP: P.filter(p => !p.db.length).map(p => ({ src: p.src, el: p.el, date: p.date, title: p.title, dt: p.dt, dn: p.dn, fam: p.fam, locs: [...p.locs], cand: p.cand.map(e => e.name + ':' + e.v), w: p.w })), unDB: db.filter(d => !pOf.has(d.id)).map(d => ({ id: d.id, date: d.date, off: d.office ? d.office.name : 'BQ', fam: d.fam, div: d.div, cand: d.candidates.map(x => x.displayName + ':' + x.nVotes) })) }, null, 1));
 console.log(`precinct-file contests ${P.length}: matched ${P.filter(p => p.db.length).length}, ambiguous ${nAmb}, shipped from the precinct file ${nPOnly}; database contests ${db.length}, with a precinct-file match ${pOf.size}`);

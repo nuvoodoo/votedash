@@ -15,10 +15,11 @@ const { S, chamberName } = ST;
 
 const E = { states: {}, byPerson: {}, db: null };
 // state-elections.json and state-elections.db (built from its state-elections/ folder by tools/state/sqlite.js) come from the
-// same place, the data disk first: the officeholder matches in the json are positions in that build's race lists
+// same place, whichever was built later (the data disk's nightly copy, or the one shipped with a newer deploy): the
+// officeholder matches in the json are positions in that build's race lists
 function load() {
-  const f = [path.join(D.dataDir, 'state-elections.json'), path.join(__dirname, 'data', 'state-elections.json')].find(x => fs.existsSync(x) && fs.existsSync(path.join(path.dirname(x), 'state-elections.db')));
-  const j = f ? JSON.parse(fs.readFileSync(f, 'utf8')) : {};
+  const [f, j = {}] = [path.join(D.dataDir, 'state-elections.json'), path.join(__dirname, 'data', 'state-elections.json')].filter(x => fs.existsSync(x) && fs.existsSync(path.join(path.dirname(x), 'state-elections.db')))
+    .map(x => [x, JSON.parse(fs.readFileSync(x, 'utf8'))]).sort((a, b) => String(b[1].built).localeCompare(String(a[1].built)))[0] || [];
   E.states = j.states || {}; E.byPerson = j.byPerson || {};
   E.db = f ? path.join(path.dirname(f), 'state-elections.db') : null;
 }
@@ -40,7 +41,9 @@ const chip = p => { const l = PL(p); return l ? `<span class="pc p${l === 'G' ||
 const titleCase = n => String(n).toLowerCase().replace(/(^|[\s\-'"(/])([a-z])/g, (m, a, b) => a + b.toUpperCase()).replace(/\bMc([a-z])/g, (m, a) => 'Mc' + a.toUpperCase()).replace(/\b(Ii|Iii|Iv|Jr|Sr)\b/g, s => /^I/.test(s) ? s.toUpperCase() : s).replace(/\b(Of|And|The|For|To|In|At)\b/g, w => w.toLowerCase()).replace(/^./, c => c.toUpperCase());
 const pct = (v, t) => t ? (v / t * 100).toFixed(1) + '%' : '';
 const num = n => Number(n).toLocaleString('en-US');
-const chamberOf = (st, o) => chamberName(st, o === 'u' ? 'upper' : o === 'l' ? 'lower' : 'legislature');
+// a discrepancy's side is a figure, a list of figures as published, or absent
+const figure = v => typeof v === 'number' ? num(v) : v == null || v === 'missing' ? 'none' : esc(v);
+const chamberOf =(st, o) => chamberName(st, o === 'u' ? 'upper' : o === 'l' ? 'lower' : 'legislature');
 const raceOffice = (st, r) => ['u', 'l', 'j'].includes(r.o) ? chamberOf(st, r.o) : titleCase(r.office);
 const ordn = n => n + (/1[123]$/.test(n) ? 'th' : { 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th');
 const distWord = d => !d ? '' : /^\d+$/.test(d) ? `District ${d}` : titleCase(d).replace(/^(\d+) /, (m, n) => ordn(+n) + ' ');
@@ -59,7 +62,7 @@ function record(p) {
   return `<section class="sec" id="elections"><h2>Elections</h2>
   <div class="tbl"><table class="st-el"><thead><tr><th>Election</th><th>Office</th><th>Result</th><th class="n">Votes</th><th class="n">Share</th><th>Opponents</th></tr></thead><tbody>${rows.map(([r, i, ci]) => {
     const me = r.c[ci], others = r.c.filter((_, k) => k !== ci), decided = r.c.some(c => c[3]);
-    return `<tr><td><a href="${base(st)}/elections?year=${r.y}&amp;el=${encodeURIComponent(elName(r))}#${r.o}-${encodeURIComponent(r.d || 'x')}">${esc(elName(r))}</a>${tags(r)}</td><td>${esc(raceOffice(st, r))}${r.d ? `, ${esc(distWord(r.d))}` : ''}</td><td>${decided ? `<em class="res ${me[3] ? 'ok' : 'no'}">${me[3] ? 'Won' : 'Lost'}</em>` : ''}</td><td class="n">${num(me[2])}</td><td class="n">${pct(me[2], r.tot)}</td><td>${others.length ? others.slice(0, 3).map(c => `${chip(c[1])} ${esc(titleCase(c[0]))} <small>${pct(c[2], r.tot)}</small>`).join(', ') : '<span class="muted">Unopposed</span>'}</td></tr>`;
+    return `<tr><td><a href="${base(st)}/elections?year=${r.y}&amp;el=${encodeURIComponent(elName(r))}#${r.o}-${encodeURIComponent(r.d || 'x')}">${esc(elName(r))}</a>${tags(r)}</td><td>${esc(raceOffice(st, r))}${r.d ? `, ${esc(distWord(r.d))}` : ''}</td><td>${decided ? `<em class="res ${me[3] ? 'ok' : 'no'}">${me[3] ? 'Won' : 'Lost'}</em>` : ''}</td><td class="n">${num(me[2])}</td><td class="n">${pct(me[2], r.tot)}</td><td>${others.length ? others.slice(0, 3).map(c => `${chip(c[1])} ${esc(titleCase(c[0]))} <small>${pct(c[2], r.tot)}</small>`).join(', ') : r.w ? '' : '<span class="muted">Unopposed</span>'}</td></tr>`;
   }).join('')}</tbody></table></div></section>`;
 }
 
@@ -69,7 +72,8 @@ function page(st, q) {
   const years = Q.all(E.db, 'SELECT DISTINCT y FROM races WHERE st = ?', st).map(r => r.y).sort((a, b) => b - a); if (!years.length) return null;
   const y = years.includes(+q.get('year')) ? +q.get('year') : years[0];
   const els = Q.all(E.db, 'SELECT DISTINCT el FROM races WHERE st = ? AND y = ?', st, y).map(r => r.el).sort();
-  const el = els.includes(q.get('el')) ? q.get('el') : (els.find(e => /general/i.test(e)) || els[0]);
+  // with several general elections in a year (a school board's, say), the one with the most contests opens
+  const el = els.includes(q.get('el')) ? q.get('el') : (Q.all(E.db, 'SELECT el, COUNT(*) n FROM races WHERE st = ? AND y = ? GROUP BY el ORDER BY n DESC, el', st, y).map(r => r.el).sort((a, b) => /primary|runoff/i.test(a) - /primary|runoff/i.test(b)).find(e => /general/i.test(e)) || els[0]);
   const rows = Q.all(E.db, 'SELECT i, j FROM races WHERE st = ? AND y = ? AND el = ? ORDER BY i', st, y, el).map(r => [raceOf(r), r.i]);
   const R = { who: whoIn(st) };
   const qs = (k, v) => { const u = new URLSearchParams(q); if (v == null) u.delete(k); else u.set(k, v); if (k === 'year') u.delete('el'); const s = u.toString(); return `${base(st)}/elections${s ? '?' + s : ''}`; };
@@ -78,7 +82,7 @@ function page(st, q) {
     const decided = r.c.some(c => c[3]);
     const first = decided ? r.c.filter(c => c[3]) : r.c.slice(0, r.o === 'b' ? r.c.length : 1), rest = r.c.filter(c => !first.includes(c));
     const label = r.o === 'b' ? titleCase(r.d || r.office) : ['u', 'l', 'j'].includes(r.o) ? distWord(r.d) : `${titleCase(r.office)}${r.d ? ', ' + distWord(r.d) : ''}`;
-    return `<tr id="${r.o}-${encodeURIComponent(r.d || 'x')}"><td>${esc(label)}${tags(r)}</td><td>${first.map(c => cand(r, i, c)).join('<br>')}</td><td>${rest.length ? rest.map(c => cand(r, i, c)).join('<br>') : r.o === 'b' ? '' : '<span class="muted">Unopposed</span>'}</td><td class="n">${r.w ? num(r.w) : ''}</td><td class="n">${r.c.length > 1 && !r.mag && !r.rcv && r.o !== 'b' ? (margin(r) * 100).toFixed(1) : ''}</td></tr>`;
+    return `<tr id="${r.o}-${encodeURIComponent(r.d || 'x')}"><td>${esc(label)}${tags(r)}</td><td>${first.map(c => cand(r, i, c)).join('<br>')}</td><td>${rest.length ? rest.map(c => cand(r, i, c)).join('<br>') : r.o === 'b' || r.w ? '' : '<span class="muted">Unopposed</span>'}</td><td class="n">${r.w ? num(r.w) : ''}</td><td class="n">${r.c.length > 1 && !r.mag && !r.rcv && r.o !== 'b' ? (margin(r) * 100).toFixed(1) : ''}</td></tr>`;
   };
   const table = (rs, o) => `<div class="tbl"><table class="st-el"><thead><tr><th>${o === 'b' ? 'Question' : 'Seat'}</th><th>${o === 'b' ? 'Choices' : rs.some(([r]) => r.c.some(c => c[3])) ? 'Won' : 'Leading'}</th><th>${o === 'b' ? '' : 'Others'}</th><th class="n">Write-ins</th><th class="n">${o === 'b' ? '' : 'Margin'}</th></tr></thead><tbody>${rs.map(raceRow).join('')}</tbody></table></div>`;
   const section = ([o, title]) => {
@@ -89,14 +93,15 @@ function page(st, q) {
       return `<h2 id="sec-k">${esc(h)}</h2>${[...by].sort((a, b) => a[0].localeCompare(b[0])).map(([j, xs]) => `<h3>${esc(titleCase(j))}</h3>${table(xs, o)}`).join('')}`; }
     return `<h2 id="sec-${o}">${esc(h)}</h2>${table(rs, o)}`;
   };
-  const iss = (meta.issues || {})[y] || [];
+  // the figures that disagree, once each; importers' own notes stay out of the page
+  const iss = [...new Map(((meta.issues || {})[y] || []).filter(x => !x.text).map(x => [`${x.what}|${x.ours}|${x.official}`, x])).values()];
   const src = (meta.years || {})[y] || [];
   const body = `<div class="wrap"><p class="crumb"><a href="${base(st)}">${esc(name)}</a></p><h1>${esc(name)} elections, ${y}</h1>
   <div class="filters"><div class="seg sm" role="group" aria-label="Year">${years.map(v => `<a href="${qs('year', String(v))}" aria-pressed="${v === y}">${v}</a>`).join('')}</div>
   ${els.length > 1 ? `<div class="seg sm" role="group" aria-label="Election">${els.map(e => `<a href="${qs('el', e)}" aria-pressed="${e === el}">${esc(e)}</a>`).join('')}</div>` : ''}</div>
   ${rows.some(([r]) => r.st === 'unofficial') ? `<p class="sub">${esc(meta.authority)} labels these results unofficial.</p>` : ''}
   ${SECTIONS.map(section).join('')}
-  ${iss.length ? `<h2 id="discrepancies">Where the official figures disagree</h2><ul class="st-iss">${iss.map(x => `<li>${x.text ? esc(x.text) : `${esc(x.what)}: the state's detailed results add up to ${num(x.ours)}; its stated total is ${num(x.official)}.`}</li>`).join('')}</ul>` : ''}
+  ${iss.length ? `<h2 id="discrepancies">Where the official figures disagree</h2><ul class="st-iss">${iss.map(x => `<li>${esc(x.what)}: the state's detailed results add up to ${figure(x.ours)}; its stated total is ${figure(x.official)}.</li>`).join('')}</ul>` : ''}
   ${src.length ? `<p class="sub">Official results from ${esc(meta.authority)}: ${src.map(x => `<a href="${esc(x.url)}" rel="noopener">${esc(x.label)}</a>`).join(', ')}.</p>` : ''}</div>`;
   return layout({ title: `${name} elections, ${y}`, desc: `${name} ${y} election results from the state's official files: statewide offices, the legislature, judicial, local races and ballot questions, with vote counts and shares.`, path: `${base(st)}/elections`, body, active: '/states', sub: SP.sub(st, 'elections') });
 }

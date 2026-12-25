@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // Kentucky: State Board of Elections (elect.ky.gov). Everything the Board publishes for 2016-2026 ships:
 //   - the certified statewide results PDFs of every general and primary (county rows per contest and a stated
 //     "Total Votes" row): federal, statewide executive (odd years; Governor and Lieutenant Governor run as a joint
@@ -7,8 +7,8 @@
 //   - the special-election certifications on the Board's Special Elections page and year pages;
 //   - the scanned certifications (2018 general and primary, 2019 general and primary, 2022 general, several
 //     specials), read page by page into RAW/KY/transcribed/*.csv (with the PDF page of every figure);
-//   - 2026 general: no statewide certification posted yet, so the county precinct recaps the Board posts
-//     (labeled "Official Results" by each county, run on different dates) ship as each county labels them.
+//   - 2026 general: the statewide certification (in the list above) for the state-level contests; county, city, school
+//     and other local contests from the county precinct files, which the Board has not certified (unofficial).
 // Text PDFs are read by word position (PyMuPDF via python), because candidate names are printed as right-aligned
 // column headings (sometimes rotated) that plain text extraction scrambles.
 // Checks: every candidate's county sum against the stated "Total Votes" of the same document.
@@ -221,6 +221,7 @@ const CERT = [
   [2016, 'General', `${E}/results/2010-2019/Documents/2016%20General%20Election%20Results.pdf`, 'Official 2016 General Election Results'],
   [2020, 'General', `${E}/results/2020-2029/Documents/2020%20General%20Election%20Results.pdf`, 'Official 2020 General Election Results (certified)'],
   [2024, 'General', `${E}/results/2020-2029/Documents/2024%20General%20Election%20Certification%20as%20Amended%20on%20December%209th%202024.pdf`, '2024 General Election Certification as Amended on December 9th 2024'],
+  [2026, 'General', `${E}/results/2020-2029/Documents/2026%20General%20Certification%20of%20Vote%20Totals%20Final.pdf`, '2026 General Certification of Vote Totals Final'],
   [2023, 'General', `${E}/results/2020-2029/Documents/Certification%20of%20Election%20Results%20for%202023%20General%20Election%20Final.pdf`, 'Certification of Election Results for 2023 General Election Final'],
   [2016, 'Primary', `${E}/results/2010-2019/Documents/2016%20primary%20election%20results.pdf`, 'Official 2016 Primary Election Results'],
   [2020, 'Primary', `${E}/results/2020-2029/Documents/2020%20Primary%20Election%20Results.pdf`, 'Official 2020 Primary Election Results (certified)'],
@@ -374,7 +375,8 @@ for (const [k, rs] of byDoc) {
 }
 
 // ---------- 4. 2026 general (November 3, 2026): the Board's statewide results file and every county's results file ----------
-// No statewide certification is posted yet, so these ship as unofficial. The Board posts, per county, a precinct results CSV
+// State-level contests the Board's certification carries (section 1) ship from it; a statewide-file contest it lacks ships
+// from that file as unofficial, as do the local contests. The Board posts, per county, a precinct results CSV
 // (General/{COUNTY}/{County}_2026g_summary.csv) and a precinct recap PDF (GeneralRecaps/{County}.pdf, printed "Official
 // Results" by the county's election software), and one statewide CSV (General/STATEWIDE/KY_2026g_summary.csv). Breathitt and
 // Rowan have no county file or recap posted (404), so the county files sum to less than the statewide file in every contest
@@ -471,13 +473,19 @@ function local26(name, county) {
       if (!byC.has(contest)) byC.set(contest, new Map()); const cm = byC.get(contest); const k2 = choice + '|' + party; cm.set(k2, (cm.get(k2) || 0) + v);
     }
   }
+  // contests already added from the certification (section 1), by level, office and the numbers in district / jurisdiction
+  // (the one 2026 amendment is titled by its number in the statewide file and by its question in the certification)
+  const ckey = c => [c.o, String(c.office).toUpperCase(), c.o === 'b' ? '' : String(c.d || '').match(/\d+/g) + '|' + String(c.jur || '').match(/\d+/g)].join('|');
+  const certified = new Set(b.contests().filter(c => c.y === 2026 && c.el === '2026 General Election').map(ckey)), fromFile = new Set();
+  if (b.contests().filter(c => c.el === '2026 General Election' && c.o === 'b').length > 1 || sRows.filter(r => /^CONSTITUTIONAL AMENDMENT/.test(r[1])).length > 2) throw new Error('more than one 2026 amendment: match them by question');
   // statewide contests (the Circuit Clerk, a county office, ships per county below)
   const shipState = new Set();
   for (const r of sRows) {
     const [, contest, choice, party, total] = r, id = id26(contest);
     if (!id) { if (!/^CIRCUIT CLERK/.test(contest)) throw new Error('unclassified statewide contest ' + contest); }
+    else if (shipState.add(contest), certified.has(ckey(id))) continue;
     else {
-      shipState.add(contest);
+      fromFile.add(contest.replace(/"/g, ''));
       const sp26 = ['JUDGE of the COURT of APPEALS 3rd Appellate District 2nd Division', 'JUDGE of the COURT of APPEALS 5th Appellate District 1st Division', 'CIRCUIT JUDGE 50th Judicial Circuit 1st Division', 'CIRCUIT JUDGE 6th Judicial Circuit 1st Division', 'CIRCUIT JUDGE Family Court 8th Judicial Circuit 3rd Division', "COMMONWEALTH'S ATTORNEY 1st Judicial Circuit", "COMMONWEALTH'S ATTORNEY 4th Judicial Circuit"].includes(id.title.replace(/"/g, '')); // titles printed "(Unexpired Term)" in the county recap PDFs
       const wi = isWi(choice);
       b.add({ y: 2026, el: '2026 General Election', status: 'unofficial', o: id.o, office: id.office, d: id.d || null, jur: id.jur || null, sp: sp26, mag: id.mag, name: choice, party: wi ? '' : (id.o === 'b' ? '' : PARTY26[party] || party), votes: total, writein: wi, src: sSrc });
@@ -503,8 +511,9 @@ function local26(name, county) {
     }
   }
   if (odd26.size) throw new Error('unclassified county contests: ' + [...odd26].slice(0, 20).join(' ;; '));
-  notes.push({ y: 2026, text: 'The Board has posted no county results file or recap sheet for Breathitt or Rowan County; the statewide results file includes them, so each statewide row is checked against the sum of the 118 county files posted.' });
-  notes.push({ y: 2026, text: 'The county recap sheets are printed "Official Results" by each county; the Board has posted no statewide certification of the 2026 general election, so these results ship as unofficial.' });
+  notes.push({ y: 2026, text: 'The Board has posted no county results file or recap sheet for Breathitt or Rowan County; the statewide results file includes them. Its Circuit Clerk rows, which ship from the county files, are checked against the sum of the 118 county files posted.' });
+  notes.push({ y: 2026, text: 'The county recap sheets are printed "Official Results" by each county; the Board\'s statewide certification of the 2026 general election carries the state-level contests only, so county, city, school-district and other local results ship as unofficial.' });
+  console.log('2026 general: certified contests', certified.size, '; still from the statewide file', [...fromFile]);
 }
 // ---------- 5. county, city, school-district and every other local contest, 2016-2024 and the 2026 primary ----------
 // The Board posts, for every election, one results file per county (2016-2020: summary.zip holding summary.csv with county

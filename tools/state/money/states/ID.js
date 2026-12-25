@@ -36,8 +36,12 @@ function csvLenient(s) {
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     // inside a quoted field, a quote closes it only before a delimiter (some descriptions hold bare, undoubled quotes)
-    if (q) { if (ch === '"') { if (s[i + 1] === '"') { f += '"'; i++; } else if (i + 1 >= s.length || /[,\r\n]/.test(s[i + 1])) q = false; else f += ch; } else f += ch; continue; }
-    if (ch === '"' && start) { q = true; start = false; continue; }
+    if (q) { if (ch === '"') { if (s[i + 1] === '"' && i + 2 < s.length && !/[,\r\n]/.test(s[i + 2])) { f += '"'; i++; } else if (i + 1 >= s.length || /[,\r\n]/.test(s[i + 1])) q = false; else f += ch; } else f += ch; continue; }
+    // a field that starts with a quote but never closes before the next record is unquoted text (`"Liberal Tears" gift basket`)
+    if (ch === '"' && start) {
+      const re = /"(?=,|\r?\n|$)|\r?\n\d+,(?:"[^\r\n]*?"|[^,\r\n]*),(?:"[^\r\n]*?"|[^,\r\n]*),[^,\r\n]*,\d+,/g; re.lastIndex = i + 1; const m = re.exec(s);
+      if (!m || m[0] === '"') { q = true; start = false; continue; }
+    }
     if (ch === ',') { row.push(f); f = ''; start = true; continue; }
     if (ch === '\r') continue;
     if (ch === '\n') { row.push(f); rows.push(row); row = []; f = ''; start = true; continue; }
@@ -64,7 +68,12 @@ function exportRows(type, year) {
   const free = ['Contributor Address City', 'Payee Address City', 'Contributor Address Line 1', 'Payee Address Line 1', 'Purpose', 'Transaction Description'].map(I).filter(i => i >= 0);
   const valid = r => DATE.test(r[I('Transaction Date')]) && MONEY.test(r[I('Transaction Amount')]) && /^[NY]$/.test(r[I('Amended')]) && (!r[I('Report Filed Date')] || DATE.test(r[I('Report Filed Date')]));
   for (let i = 1; i < rows.length; i++) {
-    const r = rows[i]; if (r.length <= h.length) continue; const x = r.length - h.length;
+    let r = rows[i]; if (r.length === h.length) continue;
+    // the export turns a mis-encoded apostrophe's first byte into a delimiter (`D,\u00c4\u00f4Agostino`): rejoin the two halves
+    for (let k = r.length - 1; k > 0 && r.length > h.length; k--) if (r[k].startsWith('\u00c4\u00f4')) r.splice(k - 1, 2, r[k - 1] + '\u2019' + r[k].slice(2));
+    // an address opened with a quote that only closes after the ZIP holds line 1, line 2, city, state and ZIP: split it
+    for (let k = 0; k < r.length && r.length < h.length; k++) { const m = /^(.*,.*),([A-Z]{2}),="(\d[\d-]*)$/.exec(r[k]); if (m) r.splice(k, 1, ...m[1].split(','), m[2], `="${m[3]}"`); }
+    rows[i] = r; if (r.length <= h.length) continue; const x = r.length - h.length;
     const fits = free.map(k => [...r.slice(0, k), r.slice(k, k + x + 1).join(','), ...r.slice(k + x + 1)]).filter(valid);
     if (fits.length === 1) rows[i] = fits[0];
   }

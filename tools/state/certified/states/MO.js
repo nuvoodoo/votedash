@@ -11,10 +11,13 @@
 // Recounts: the 2020 HD 21 and 2022 HD 17 recount certifications supersede the canvass (see recount() below).
 // Every contest of every Grand Totals file is imported (federal, statewide, legislative, judicial incl. retention, ballot
 // measures), and every other election on the SoS results index: primaries, presidential preference primaries and the
-// special elections it lists (OTHER below). The 2026 general election is on enr.sos.mo.gov, behind a Cloudflare challenge.
+// special elections it lists (OTHER below). The 2026 general election comes from its county PDF ("OFFICIAL RESULTS"; the index
+// posts no Grand Totals file for it), which carries every contest: see the 2026 block below.
 const fs = require('fs');
 const { execFileSync } = require('child_process');
-const { get, local, text, csv, builder, write } = require('../lib');
+const path = require('path');
+const { RAW, get, local, text, csv, builder, write } = require('../lib');
+const missing = []; // listed files not yet collected
 const st = 'MO';
 const B = 'https://www.sos.mo.gov/CMSImages/ElectionResultsStatistics/';
 const GT = { 2016: '2016GeneralElection.pdf', 2018: '2018GeneralElection.pdf', 2020: 'November3_2020GeneralElection.pdf', 2022: '2022GeneralElection.pdf', 2024: '2024GeneralElection.pdf' };
@@ -22,7 +25,7 @@ const CO = { 2016: 'ActualResults-November82016-GeneralElection.pdf', 2018: 'Act
 const EXEC = { 'GOVERNOR': 'GOVERNOR', 'LT. GOVERNOR': 'LIEUTENANT GOVERNOR', 'LIEUTENANT GOVERNOR': 'LIEUTENANT GOVERNOR', 'SECRETARY OF STATE': 'SECRETARY OF STATE', 'TREASURER': 'STATE TREASURER', 'STATE TREASURER': 'STATE TREASURER', 'ATTORNEY GENERAL': 'ATTORNEY GENERAL', 'STATE AUDITOR': 'STATE AUDITOR' };
 
 // xpdf pdftotext modes (lib.pdf only offers -layout, which scrambles these files)
-const pdfx = (f, mode) => execFileSync('pdftotext', [mode, f, '-'], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+const pdfx = (f, mode) => execFileSync('pdftotext', [mode, '-enc', 'UTF-8', f, '-'], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).replace(/\u00ad/g, '-');
 const n = s => Number(String(s).replace(/,/g, ''));
 // a contest is flagged special only where an official document says so: the 2016 SD 4 special-election PDF is headed
 // "State of Missouri - Special - State Senate District 4"
@@ -102,8 +105,8 @@ function emit(doc, c, src) {
   const it = c.items;
   if (it.some(i => i.t === 'yes')) { // measure
     const yes = it.find(i => i.t === 'yes'), no = it.find(i => i.t === 'no'), tot = it.find(i => i.t === 'total');
-    add({ ...base, name: 'YES', votes: yes.votes }); add({ ...base, name: 'NO', votes: no.votes });
-    checks.push({ what: `${where}: YES + NO vs Total Votes`, ours: yes.votes + (no ? no.votes : 0), official: tot ? tot.votes : 'missing' });
+    const ys = add({ ...base, name: 'YES', votes: yes.votes }), ns = add({ ...base, name: 'NO', votes: no.votes });
+    checks.push({ what: `${where}: YES + NO vs Total Votes`, ours: ys + ns, official: tot ? tot.votes : 'missing' });
     return;
   }
   if (it.some(i => i.t === 'ryes')) { // retention: judge, Yes, No, Total, repeated
@@ -172,21 +175,23 @@ const b = builder(st), checks = [], sources = {}, notes = [];
 // The 2018 certifications (HD 14 general, HD 102 Republican and Democratic primaries) are linked from the index's
 // "Recount - State Representative, District 14 / 102" pages (default.aspx?PageID=9536 / 9479). Column `election` =
 // general | primary, as each certification is headed.
-const RECOUNT_DOCS = { 2018: ['RecountCertification-HD14.pdf', 'RecountCertifications-HD102.pdf'], 2020: ['StateRepresentative21RecountCertification.pdf'], 2022: ['2022HD17RecountCertification.pdf'] };
+const RECOUNT_DOCS = { 2018: ['RecountCertification-HD14.pdf', 'RecountCertifications-HD102.pdf'], 2020: ['StateRepresentative21RecountCertification.pdf'], 2022: ['2022HD17RecountCertification.pdf'], 2014: ['2014Amendment1Recount/RecountCertification.pdf'], 2026: ['2026HD69Recount/RecountCertification.pdf'] };
 for (const y in RECOUNT_DOCS) for (const f of RECOUNT_DOCS[y]) get(st, B + f);
 const recount = new Map(csv(text(local(st, 'transcribed/recounts.csv'))).slice(1).filter(r => r.length > 7)
   .map(r => [`${r[0]}|${r[7]}|${r[4]}|${r[5].toUpperCase()}`, { votes: Number(r[6]), doc: r[1], page: r[2] }]));
 const canvassed = new Map();
 const add = a => {
   const kind = /^Primary Election/.test(a.el || '') ? 'primary' : /^General Election/.test(a.el || '') ? 'general' : '';
-  const rc = a.o === 'l' && !a.writein && recount.get(`${a.y}|${kind}|${a.d}|${String(a.name).replace(/\s+/g, ' ').trim().toUpperCase()}`);
+  const rc = (a.o === 'l' || a.o === 'b') && !a.writein && recount.get(`${a.y}|${kind}|${a.d}|${String(a.name).replace(/\s+/g, ' ').trim().toUpperCase()}`);
   if (rc) rc.used = true;
   if (rc) {
+    const what = a.o === 'b' ? a.d : `State Representative District ${a.d}`;
     canvassed.set(`${a.y}|${a.d}|${a.name}`, a.votes);
-    notes.push({ y: a.y, text: `State Representative District ${a.d}: ${a.name} ${rc.votes.toLocaleString('en-US')} per the recount certification (${rc.doc}, p. ${rc.page}), which supersedes the canvass figure of ${a.votes.toLocaleString('en-US')} in ${a.src.label}. Read from the scanned ${rc.doc}.` });
-    a = { ...a, votes: rc.votes, src: { url: B + rc.doc, label: `Missouri SoS ${a.y} State Representative ${a.d} Recount Certification (scanned; transcribed)` } };
+    notes.push({ y: a.y, text: `${what}: ${a.name} ${rc.votes.toLocaleString('en-US')} per the recount certification (${rc.doc}, p. ${rc.page}), which supersedes the canvass figure of ${a.votes.toLocaleString('en-US')} in ${a.src.label}. Read from the scanned ${rc.doc}.` });
+    a = { ...a, votes: rc.votes, src: { url: B + rc.doc, label: `Missouri SoS ${a.y} ${a.o === 'b' ? a.d : 'State Representative ' + a.d} Recount Certification (scanned; transcribed)` } };
   }
   b.add(a);
+  return a.votes;
 };
 for (const [y, docs] of Object.entries(RECOUNT_DOCS)) for (const doc of docs) (sources[y] = sources[y] || []).push({ url: B + doc, label: `Missouri SoS ${y} recount certification, ${doc} (scanned; figures transcribed from the image)` });
 
@@ -341,5 +346,180 @@ for (const doc of OTHER) {
   for (const c of gtParse(get(st, url))) emit(doc, c, src);
 }
 
+// ---- 2026 general: the county PDF is the only 2026 general file on the results index and carries every contest.
+// Page = "Office  Party..." / "District N  Name...  Total" (partisan) or "Nonpartisan Judge" / court / "Name YES NO Total"
+// (retention) or "... Amendment" / "Amendment 3 YES NO Total", then county rows and a "Total" row.
+// Checks: county rows summed = Total row per column, and the Total row's columns summed = its Total column.
+{
+  const y = 2026, el = 'General Election - November 3, 2026', url = B + 'ActualResults-November32026.pdf';
+  const src = { url, label: 'Missouri SoS 2026 General Election, Official Results by County' };
+  // name lines whose column gaps are a single space: the printed names, split
+  const SPLIT = { 'U.S. REPRESENTATIVE|3': ['Bob Onder', 'Bethany E Mann', 'Jim Higgins', 'Theo Brown Sr'], 'U.S. REPRESENTATIVE|5': ['Rick Brattin', 'Emanuel Cleaver, II', 'Randall (Randy) Langkraehr'], 'STATE REPRESENTATIVE|3': ['P. Jeremy Mosley', 'Corey Luebbering'] };
+  const lines = pdfx(get(st, url), '-table').split(/\r?\n/).map(s => s.trim()).filter(s => s && !/^(Missouri Office of Secretary of State|OFFICIAL RESULTS|General Election - )/.test(s));
+  const contests = new Map(); let head = [], cur = null;
+  for (const s of lines) {
+    const r = s.match(/^(\D.*?)\s+(\d+(?:\s+\d+)*)$/);
+    if (r && !/^(Amendment|Proposition|District|Circuit|Associate)\b/.test(r[1])) {
+      if (head.length) { const k = head.join('|').replace(/\s+/g, ' '); cur = contests.get(k); if (!cur) contests.set(k, cur = { head, sums: null, total: null }); head = []; }
+      const v = r[2].split(/\s+/).map(Number);
+      if (r[1] === 'Total') { cur.total = v; continue; }
+      if (cur.sums && cur.sums.length !== v.length) throw new Error(`2026 ${cur.head.join(' ')}: ${r[1]} has ${v.length} columns, expected ${cur.sums.length}`);
+      cur.sums = (cur.sums || v.map(() => 0)).map((x, i) => x + v[i]);
+      continue;
+    }
+    head.push(s);
+  }
+  for (const c of contests.values()) {
+    const h = c.head.map(s => s.replace(/\s+/g, ' '));
+    let o, office, d = null, names, parties;
+    if (/YES NO Total$/.test(h[h.length - 1])) {
+      parties = ['', '']; names = ['YES', 'NO'];
+      const item = h[h.length - 1].replace(/ YES NO Total$/, '');
+      if (h[0] === 'Nonpartisan Judge') {
+        o = 'c';
+        const court = h[1].replace(/^Missouri Court of Appeals, /, 'Court of Appeals - '), i = court.indexOf(' - ');
+        office = i < 0 ? court : court.slice(0, i);
+        d = (i < 0 ? '' : court.slice(i + 3).replace(/ Division /, ' - Div ') + ': ') + item;
+      } else if (/^Amendment \d+$/.test(item)) { o = 'b'; office = 'Constitutional Amendment'; d = 'Constitutional ' + item; }
+      else if (/^Proposition /.test(item)) { o = 'b'; office = 'Proposition'; d = item; }
+      else throw new Error('2026 unclassified measure ' + h.join(' / '));
+    } else {
+      const pm = c.head[0].match(/\b(Republican|Democratic|Libertarian|Green|Constitution|Independent|Write-In|Better)\b.*$/);
+      if (!pm) throw new Error('2026 no parties in ' + h.join(' / '));
+      parties = pm[0].split(/\s+/);
+      const title = c.head[0].slice(0, pm.index).trim().replace(/\s+/g, ' ');
+      let line = c.head.slice(1).join(' ').replace(/\s+Total$/, '');
+      const pre = line.match(/^(?:District\s+(\d+)|(Circuit\s+\d+(?:\s+Division\s+\d+)?))\s+/);
+      if (pre) { d = pre[1] || pre[2].replace(/\s+/g, ' '); line = line.slice(pre[0].length); }
+      if (title === 'Auditor') { o = 'x'; office = 'STATE AUDITOR'; }
+      else if (title === 'U.S. Representative') { o = 'f'; office = 'U.S. REPRESENTATIVE'; }
+      else if (title === 'State Senator' || title === 'State Representative') { o = title === 'State Senator' ? 'u' : 'l'; office = title.toUpperCase(); }
+      else if (title === 'Circuit Judge' || title === 'Associate Circuit Judge') { o = 'c'; office = title; }
+      else throw new Error('2026 unclassified office ' + title);
+      names = SPLIT[office + '|' + d] || (parties.length === 1 ? [line.replace(/\s+/g, ' ')] : line.split(/\s{2,}/));
+    }
+    const label = `${y} ${el} ${office}${d ? ' ' + d : ''}`;
+    if (names.length !== parties.length || !c.total || c.total.length !== names.length + 1) throw new Error(`${label}: ${names.length} names, ${parties.length} parties, ${c.total && c.total.length} columns: ${c.head.join(' / ')}`);
+    names.forEach((name, i) => {
+      add({ y, el, o, office, d, name, party: parties[i], votes: c.total[i], writein: /^write-in$/i.test(parties[i]), src });
+      checks.push({ what: `${label} ${name}: county rows summed vs Total row`, ours: c.sums[i], official: c.total[i] });
+    });
+    checks.push({ what: `${label}: Total row columns summed vs Total column`, ours: c.total.slice(0, -1).reduce((a, x) => a + x, 0), official: c.total[names.length] });
+  }
+  sources[y] = [src, ...(sources[y] || [])];
+}
+
+// ---- 2012 and 2014 statewide elections (Grand Totals layout, same parser as above)
+for (const doc of [
+  { y: 2012, el: 'Primary Election - August 7, 2012', f: '2012PrimaryElection.pdf', primary: true },
+  { y: 2012, el: 'General Election - November 6, 2012', f: '2012GeneralElection.pdf' },
+  { y: 2014, el: 'Primary Election - August 5, 2014', f: '2014PrimaryElection.pdf', primary: true },
+  { y: 2014, el: 'General Election - November 4, 2014', f: '2014GeneralElection.pdf' },
+]) {
+  const url = B + doc.f, src = { url, label: `Missouri SoS ${doc.el}, Official Election Returns` };
+  (sources[doc.y] = sources[doc.y] || []).push(src);
+  doc.status = 'official';
+  for (const c of gtParse(get(st, url))) {
+    const u = c.office.match(/^(.*), unexpired$/i);
+    emit(u ? { ...doc, sp: true } : doc, u ? { ...c, office: u[1] } : c, src);
+  }
+}
+
+// ---- 1996-2011 "All Results" files (results index, "Additional Election Results") and the 2012-2015 one-contest files:
+// "Office  Precincts Reporting n of m" headings, "Last, First  DEM  1,234  5.6%" rows, "Total Votes n" per contest.
+const CODE = { DEM: 'Democratic', REP: 'Republican', LIB: 'Libertarian', GRN: 'Green', CST: 'Constitution', IND: 'Independent', NP: 'Nonpartisan' };
+const person = (name, ticket) => {
+  const p = name.replace(/\s+/g, ' ').trim().split(/\s*,\s*/);
+  if (p.length < 2 || (ticket && p.every(x => x.includes(' ')))) return p.join(', ');
+  if (/^(Jr\.?|Sr\.?|II|III|IV)$/i.test(p[1]) && p.length > 2) return `${p.slice(2).join(' ')} ${p[0]}, ${p[1]}`;
+  return `${p.slice(1).join(' ')} ${p[0]}`;
+};
+function allResults(f) {
+  const L = execFileSync('pdftotext', ['-table', '-enc', 'UTF-8', f, '-'], { encoding: 'utf8', maxBuffer: 1 << 30, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+    .replace(/\u00ad/g, '-').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const head = L.slice(0, 12).join(' ').replace(/\s+/g, ' ');
+  const date = head.match(/(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day, (\w+) 0?(\d+), (\d{4})/);
+  if (!date) throw new Error('MO: no election date in ' + f);
+  const out = []; let cur = null, pending = false, started = false;
+  for (const s of L) {
+    const w = s.replace(/\s+/g, ' ')
+      .replace(/^T ?o ?t ?a ?l ?V ?o ?t ?e ?s/, 'Total Votes').replace(/P ?r ?e ?c ?i ?n ?c ?t ?s ?R ?e ?p ?o ?r ?t ?i ?n ?g/, 'Precincts Reporting');
+    if (/^Office\s*\/?\s*Candidate Name/.test(w)) { started = true; continue; }
+    if (!started || /^(https?:\/\/|\* ?Election [Rr]esults|All Results$|Page \d+|(Un)?[Oo]fficial Election Returns$)/.test(w)) continue;
+    let m = w.match(/^Total Votes ([\d,]+)$/);
+    if (m) { if (!cur) throw new Error(`MO ${f}: total before a heading`); cur.total = n(m[1]); cur = null; continue; }
+    m = w.match(/^(.*?) ?(?:\b([A-Z]{2,4}\d{0,2}) )?([\d,]+) (\d*\.\d+|\d+)%$/);
+    if (m && !cur && out.length) out.push(cur = { office: out[out.length - 1].office, rows: [], total: null }); // several judges under one heading
+    if (m && cur) { pending = false; cur.rows.push({ name: m[1].trim(), code: m[2] || '', votes: n(m[3]) }); continue; }
+    const pr = w.match(/^(.*?) ?Precincts Reporting ?(.*)$/);
+    const text = pr ? pr[1] : pending ? w.replace(/ ?\d+$/, '') : w;
+    if (!cur || cur.rows.length) out.push(cur = { office: '', rows: [], total: null });
+    cur.office = `${cur.office} ${text}`.trim();
+    pending = pr ? !/\d+ of \d+/.test(pr[2]) : false;
+  }
+  return { el: `${date[1]} ${+date[2]}, ${date[3]}`, y: +date[3], unofficial: /Unofficial Election Returns/.test(head), contests: out.map(c => ({ ...c, office: c.office.replace(/\s+/g, ' ').trim() })) };
+}
+function heading(h) {
+  let t = h.replace(/ ?- ?/g, ' - ').replace(/\s+/g, ' ').trim(), sp = false, m;
+  if (/,? ?\(?unexpired( term)?\)?$/i.test(t)) { sp = true; t = t.replace(/,? ?-? ?\(?unexpired( term)?\)?$/i, ''); }
+  if (/^Unexpired Term /i.test(t)) { sp = true; t = t.replace(/^Unexpired Term /i, ''); }
+  t = t.replace(/\bU\. ?S\. Rep\. /, 'U.S. Representative ');
+  if (/^Constitutional Convention$/i.test(t)) return { o: 'b', office: t, d: t, sp };
+  t = t.replace(/^Nonpartisan Judges? - /, '').replace(/\bAssoc\./, 'Associate').replace(/- No\. ?(\d+)/, '- Circuit $1').replace(/Circuit No\. ?(\d+)/, 'Circuit $1').replace(/^(Missouri )?Court of Appeals/i, 'Court of Appeals');
+  if (/^U\. ?S\. President/i.test(t)) return { o: 'f', office: 'U.S. PRESIDENT', d: null, sp };
+  if ((m = t.match(/^(Associate Circuit Judge|Circuit Judge) (?:- )?(Circuit .*)$/i))) return { o: 'c', office: m[1], d: m[2].replace(/ (Div(ision)?\.?) /, ' - Div '), sp };
+  if ((m = t.match(/^(?:Missouri )?Supreme Court\b.*$/i))) return { o: 'c', office: 'Missouri Supreme Court', d: null, sp };
+  return { ...classify(t), sp };
+}
+{
+  const PREV = 'https://www.sos.mo.gov/elections/resultsandstats/previousElections';
+  const page = text(get(st, PREV, 'previousElections.html')) + text(get(st, 'https://www.sos.mo.gov/elections/results', 'results.html'));
+  const files = [...new Set([...page.matchAll(/ElectionResultsStatistics\/+((?:AllRaces|AllResults|SpecialElection(?:April2_2013|June4_2013|August5_2014|November3_2015))[^"\/]*\.pdf)/gi)].map(x => x[1]))];
+  for (const name of files) {
+    const url = B + name, file = path.join(RAW, st, name);
+    if (!fs.existsSync(file)) { missing.push(url); continue; }
+    if (/^SpecialElection/.test(name)) { // 2013-2015 one-contest files: most use the Grand Totals layout
+      const gt = gtParse(file);
+      if (gt.length) {
+        const d = name.match(/(April|June|August|November)(\d+)_(\d{4})/), el = `Special Election - ${d[1]} ${d[2]}, ${d[3]}`;
+        const src = { url, label: `Missouri SoS ${el}, Official Election Returns` };
+        (sources[d[3]] = sources[d[3]] || []).push(src);
+        for (const c of gt) emit({ y: +d[3], el, status: 'official', sp: true }, { ...c, office: c.office.replace(/,? unexpired.*$/i, ''), bad: c.bad.replace(/ \[\*Election Result[^\]]*\]/g, '') }, src);
+        continue;
+      }
+    }
+    const r = allResults(file);
+    if (!r.contests.length) { missing.push(url + ' (no contests read)'); continue; }
+    const kind = /Presidential/.test(name) ? 'Presidential Preference Primary' : /Primary/.test(name) ? 'Primary Election' : /General/.test(name) ? 'General Election' : 'Special Election';
+    const el = `${kind} - ${r.el}`, src = { url, label: `Missouri SoS ${el}, ${r.unofficial ? 'Unofficial' : 'Official'} Election Returns` };
+    (sources[r.y] = sources[r.y] || []).push(src);
+    for (const c of r.contests) {
+      let k; const where = `${r.y} ${el} ${c.office}`;
+      try { k = heading(c.office); } catch (e) { if (!process.env.MO_DEBUG) throw e; console.log('UNK', name, c.office, '|', c.rows.map(x => x.name).join(';').slice(0, 80)); continue; }
+      const base = { y: r.y, el, status: r.unofficial ? 'unofficial' : 'official', o: k.o, office: k.office, d: k.d, sp: kind === 'Special Election' || k.sp, src };
+      const retention = k.o === 'c' && c.rows.some(x => x.name === 'No');
+      let judge = '', yn = 0;
+      for (const row of c.rows) {
+        if (retention) {
+          const mm = row.name.match(/^(.+?) Yes$/);
+          if (mm) { judge = person(mm[1]); add({ ...base, d: (k.d ? k.d + ': ' : '') + judge, name: 'YES', votes: row.votes }); yn = row.votes; }
+          else if (row.name === 'No' && judge) { add({ ...base, d: (k.d ? k.d + ': ' : '') + judge, name: 'NO', votes: row.votes }); yn += row.votes; }
+          else throw new Error(`${where}: unexpected retention row ${row.name}`);
+          continue;
+        }
+        if (k.o === 'b') { // the first row may carry the measure's short title before "Yes"
+          const a = row.name.match(/(?:^| )(Yes|No)$/i); if (!a) throw new Error(`${where}: unexpected measure row ${row.name}`);
+          add({ ...base, name: a[1].toUpperCase(), votes: row.votes }); continue;
+        }
+        const party = CODE[row.code] || row.code, writein = /^WI\d*$/.test(row.code);
+        add({ ...base, primary: /Primary/.test(kind) ? party : null, name: person(row.name, k.office === 'U.S. PRESIDENT'), party: writein ? '' : party, votes: row.votes, writein });
+      }
+      const sum = retention ? yn : c.rows.reduce((a, x) => a + x.votes, 0);
+      checks.push({ what: `${where}${retention ? ' ' + judge : ''}: rows summed vs Total Votes`, ours: sum, official: c.total ?? 'missing' });
+    }
+  }
+}
+
 for (const [k, r] of recount) if (!r.used) throw new Error('recount row matched no candidate: ' + k);
 write(st, { authority: 'Missouri Secretary of State, Elections Division (returns certified by the Board of State Canvassers)', sources, contests: b.contests(), checks, notes });
+if (missing.length) console.log('MO not collected:', missing.join('\n'));

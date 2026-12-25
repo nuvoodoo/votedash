@@ -128,9 +128,9 @@ const label = (b, j) => { const d = b.cols[j]; if (d.k === 'mod') { let o = j - 
 
 const b = builder(st), checks = [], sources = {}, mag2018 = {}, notes = [], need = {};
 const EL = y => `${y} General Election`;
-// the 2026 page: "Tallies accurately reflect the returns of votes reported by clerks but are subject to change if clerks
-// submit amendments" (results not final)
-const STATUS = y => y === 2026 ? 'unofficial' : 'official';
+// a results page that says its tallies are "subject to change if clerks submit amendments" is not final; the SOS page
+// carries no such wording for a finished year
+const STATUS = y => /subject to change if clerks/i.test(fs.readFileSync(cached(`${y}-page.html`), 'utf8')) ? 'unofficial' : 'official';
 const add = (y, o) => b.add({ y, el: EL(y), status: STATUS(y), ...o });
 const cell = v => { const s = sp(v); return !s || DASH.test(s) ? 0 : num(NOTE.test(s) ? s.match(/^-?[\d,]+/)[0] : s); };
 const KIND = n => /ballots-cast|names?-on-checklist/i.test(n) ? null : /recount-results-sheet/i.test(n) ? 'audit' : /presidential-write-ins/i.test(n) ? 'pwi'
@@ -269,7 +269,7 @@ function questions(y, files) {
           const L = run[0] - 1;
           let county = null;
           for (let k = Math.max(0, i - 3); k <= i && !county; k++) { for (const jj of [L, ...Array.from({ length: run[0] }, (_, x) => x)]) { const cc = countyOf(rows[k][jj]); if (cc) { county = cc; break; } } }
-          const cols = run.map(j => { let q = null; for (let k = j; k >= run[0] && !q; k--) if (/Question No/i.test(qr[k] || '')) q = qr[k]; if (!q) throw new Error(`${y} ${name} [${sheet}] row ${i + 1}: no question over column ${j + 1}`); return { j, q: q.replace(/\s+/g, ' '), choice: c[j].toUpperCase() }; });
+          const cols = run.map(j => { let q = null; for (let k = j; k >= L && !q; k--) if (/Question No/i.test(qr[k] || '')) q = qr[k]; if (!q) throw new Error(`${y} ${name} [${sheet}] row ${i + 1}: no question over column ${j + 1}`); return { j, q: q.replace(/\s+/g, ' '), choice: c[j].toUpperCase() }; });
           const s = { name, sheet, src, row: i, L, county, cols, rows: [], totals: null }; segsAll.push(s); return s;
         });
         return;
@@ -293,8 +293,12 @@ function questions(y, files) {
   if (S) for (const r of S.rows) for (const x of S.cols) { if (!countyOf(r.label)) throw new Error(`${y} questions summary row ${r.label}`); if (/^(YES|NO)$/.test(x.choice)) add(y, { o: 'b', office: Q, d: x.q, name: x.choice, votes: cell(r.v[x.j]), src: S.src }); }
   for (const s of cos) {
     if (!s.county) throw new Error(`${y} ${s.name} [${s.sheet}] row ${s.row + 1}: no county`);
-    if (S) { const row = S.rows.find(r => countyOf(r.label) === s.county); for (const x of s.cols) { const sx = S.cols.find(z => z.q === x.q && z.choice === x.choice); if (sx) checks.push({ what: `${y} ${s.name} [${s.sheet}] ${s.county} ${x.q} ${x.choice}: sum of towns vs summary county row`, ours: tot(s, x), official: cell(row.v[sx.j]) }); } }
-    else for (const r of s.rows) for (const x of s.cols) if (/^(YES|NO)$/.test(x.choice)) add(y, { o: 'b', office: Q, jur: jurOf(s.county), d: x.q, name: x.choice, votes: cell(r.v[x.j]), src: s.src });
+    // a question the summary file carries is checked against its county row; one it does not carry ships by county
+    for (const x of s.cols) {
+      const sx = S && S.cols.find(z => z.q === x.q && z.choice === x.choice);
+      if (sx) { const row = S.rows.find(r => countyOf(r.label) === s.county); checks.push({ what: `${y} ${s.name} [${s.sheet}] ${s.county} ${x.q} ${x.choice}: sum of towns vs summary county row`, ours: tot(s, x), official: cell(row.v[sx.j]) }); }
+      else if (/^(YES|NO)$/.test(x.choice)) for (const r of s.rows) add(y, { o: 'b', office: Q, jur: jurOf(s.county), d: x.q, name: x.choice, votes: cell(r.v[x.j]), src: s.src });
+    }
   }
   if (!S && cos.length) notes.push(`${y} questions: no statewide summary cached; shipped by county for ${[...new Set(cos.map(s => s.county))].join(', ')}`);
 }

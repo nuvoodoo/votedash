@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // Utah: the state's own election results site (electionresults.utah.gov, run for the Lieutenant Governor's Office of
 // Elections) publishes, for the 2023-2026 elections, every contest of every county: statewide, legislative, State Board
 // of Education, judicial retention, county offices, school boards, municipal offices and local ballot questions.
@@ -17,8 +17,8 @@ const BASE = 'https://electionresults.utah.gov/results/public/api/elections/';
 const ELECTIONS = [
   { id: 'general11052024', y: 2024, el: '2024 General Election' },
   { id: 'primary06252024', y: 2024, el: '2024 Primary Election', isPrimary: true },
-  { id: 'general11032026', y: 2026, el: '2026 General Election' },
-  { id: 'Primary06232026', y: 2026, el: '2026 Primary Election', isPrimary: true },
+  { id: 'general11032026', dir: 'general11032026_dec24', y: 2026, el: '2026 General Election' },
+  { id: 'Primary06232026', dir: 'Primary06232026_dec24', y: 2026, el: '2026 Primary Election', isPrimary: true },
   { id: 'general11042025', y: 2025, el: '2025 Municipal General Election' },
   { id: 'primary08122025', y: 2025, el: '2025 Municipal Primary Election', isPrimary: true },
   { id: '2023-Nov-General', y: 2023, el: '2023 Second Congressional District Special General Election', sp: true, elLocal: '2023 General Election' },
@@ -75,9 +75,9 @@ module.exports = function addApi({ b, checks, sources, notes, contests }) {
   };
   const stats = {}, unnamed = new Set();
   for (const e of ELECTIONS) {
-    const st = load(e.id, 'utah'); if (!st) throw new Error('missing statewide api file ' + e.id);
+    const st = load(e.dir || e.id, 'utah'); if (!st) throw new Error('missing statewide api file ' + e.id);
     const status = st.election.isOfficialResults ? 'official' : 'unofficial';
-    const counties = fs.readdirSync(path.join(RAW, ST, 'api', e.id)).filter(f => f !== 'utah.json').map(f => f.replace(/\.json$/, '')).sort();
+    const counties = fs.readdirSync(path.join(RAW, ST, 'api', e.dir || e.id)).filter(f => f !== 'utah.json').map(f => f.replace(/\.json$/, '')).sort();
     const stat = stats[e.el] = { added: 0, county: 0, skipped: 0, status };
     const optsOf = it => (it.summaryResults && it.summaryResults.ballotOptions) || [];
     const addItem = (it, k, src, extra = {}) => {
@@ -117,7 +117,7 @@ module.exports = function addApi({ b, checks, sources, notes, contests }) {
     // county files: county offices, school boards, municipal and other local races and questions
     const recs = [];
     for (const c of counties) {
-      const d = load(e.id, c); if (!d) continue;
+      const d = load(e.dir || e.id, c); if (!d) continue;
       for (const it of d.ballotItems) {
         if (!optsOf(it).length) continue;
         const k = classify(it.name[0].text, it.contestType, e.isPrimary);
@@ -170,7 +170,7 @@ module.exports = function addApi({ b, checks, sources, notes, contests }) {
       stat.county++;
     }
     // counties the results site has no contests for
-    const empty = counties.filter(c => !load(e.id, c)).map(countyName);
+    const empty = counties.filter(c => !load(e.dir || e.id, c)).map(countyName);
     if (empty.length) notes.push({ y: e.y, text: `${e.el}: the state results site lists no contests for ${empty.join(', ')}${empty.length > 1 ? '' : ''}.` });
     if (status === 'unofficial') notes.push({ y: e.y, text: `${e.el}: contests taken from the state results site (electionresults.utah.gov), which labels these results unofficial.` });
   }

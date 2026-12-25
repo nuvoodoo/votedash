@@ -60,7 +60,10 @@ const GEN = {
   },
   2026: {
     county: ['2026-11-24/Canvass/State_Composite_Abstract_Report-County-redacted_NCH62_DA21_w.pdf', '2026-county.pdf', '2026 General Election - State Composite Abstract, Results by County (2026-11-24)'],
-    contest: [['2026-11-24/Canvass/State_Composite_Abstract_Report-Contest-redacted_NCH62_DA21_w.pdf', '2026-contest.pdf', '2026 General Election - Certified Results by Contest (2026-11-24)']],
+    // NC House 62 and District Attorney 21, left out of the 11-24 abstracts, certified in the 12-04 supplemental canvass
+    supCounty: ['2026-12-04/Supplemental%20Canvass/Suppl_State_Composite_Abstract_Report-County-NCH62_DA21.pdf', '2026-supp-county.pdf', '2026 General Election - Supplemental Canvass, Results by County (2026-12-04)'],
+    contest: [['2026-11-24/Canvass/State_Composite_Abstract_Report-Contest-redacted_NCH62_DA21_w.pdf', '2026-contest.pdf', '2026 General Election - Certified Results by Contest (2026-11-24)'],
+      ['2026-12-04/Supplemental%20Canvass/Suppl_State_Composite_Abstract_Report-Contest-NCH62_DA21.pdf', '2026-supp-contest.pdf', '2026 General Election - Supplemental Canvass, Results by Contest (2026-12-04)']],
   },
 };
 // every election date 2016-2026 on the State Board's results site (er.ncsbe.gov enr/elections.txt)
@@ -135,7 +138,9 @@ function pctRows(ds) {
   return { url, rows: out };
 }
 const erName = s => sp(s).replace(/\s*\(VOTE FOR \d+\)$/, '').replace(/\s+-\s+(DEM|REP|LIB|GRE|CST|UNA)$/, ' ($1)');
-const erGet = (ymd, f) => JSON.parse(text(get(st, `${ER}${ymd}/data/${f}`, `enr/${ymd}/${f}`)).replace(/^ï»¿/, '').trim() || '[]'); // an election with no multi-county contest has an empty statewide file
+// 20261103 was first fetched while the site labeled it UNOFFICIAL; the files under its OFFICIAL label are kept apart
+const ER_DIR = { 20261103: '20261103_official' };
+const erGet = (ymd, f) => JSON.parse(text(get(st, `${ER}${ymd}/data/${f}`, `enr/${ER_DIR[ymd] || ymd}/${f}`)).replace(/^ï»¿/, '').trim() || '[]'); // an election with no multi-county contest has an empty statewide file
 // the results site's own rows (2024-05-14): county contests from results_{cid}.txt, multi-county contests from results_0.txt
 function erRows(ymd, counties) {
   const out = [];
@@ -186,6 +191,7 @@ for (const ds of DATES) {
   }
 
   // the certified abstracts of a general election: data by county, stated totals by contest
+  const absSrc = new Map(); // contests whose county figures come from a supplemental canvass
   const absData = new Map(), blank = new Set(), stated = new Map(), absNums = new Map(), supLocal = new Map();
   let csrc = null;
   if (G) {
@@ -216,6 +222,18 @@ for (const ds of DATES) {
         const m = absData.get(k) || absData.set(k, new Map()).get(k), e = m.get(r.choice) || { party: r.party, votes: 0 };
         e.votes += r.total; m.set(r.choice, e);
       }
+      if (G.supCounty) {
+        const src = { url: BM + G.supCounty[0], label: G.supCounty[2] };
+        sources[y].unshift(src);
+        const m2 = new Map();
+        for (const r of abstract(get(st, BM + G.supCounty[0], G.supCounty[1]), parties)) {
+          const k = canon(r.contest);
+          if (!sNames.has(k) || r.total == null) continue;
+          const m = m2.get(k) || m2.set(k, new Map()).get(k), e = m.get(r.choice) || { party: r.party, votes: 0 };
+          e.votes += r.total; m.set(r.choice, e);
+        }
+        for (const [k, m] of m2) { absData.set(k, m); blank.delete(k); absSrc.set(k, src); }
+      }
       for (const c of blank) absData.delete(c);
     } else {
       // 2016: the amended canvass by contest is the figure; its vote-method columns are checked against its totals
@@ -241,11 +259,13 @@ for (const ds of DATES) {
     const base = { y, el, ...cls, runoff, jur, mag: c.vf };
     if (absData.has(ck)) {
       const m = absData.get(ck);
-      for (const [ch, e] of m) b.add({ ...base, name: ch, party: e.party, votes: e.votes, writein: isWritein(ch), src: csrc });
+      for (const [ch, e] of m) b.add({ ...base, name: ch, party: e.party, votes: e.votes, writein: isWritein(ch), src: absSrc.get(ck) || csrc });
       tally.abs++;
       if (G.county) {
         const o = stated.get(ck);
         if (!o) { notes.push({ y, text: `${c.name}: the certified contest abstract prints no figures for this contest; the figures shown are the sum of the counties (county abstract)` }); continue; }
+        // the 12-04 supplemental contest report prints District Attorney 21's rows with the party and no name
+        for (const [ch, e] of m) if (!o.has(ch) && o.has(e.party)) { o.set(ch, o.get(e.party)); o.delete(e.party); }
         for (const ch of new Set([...m.keys(), ...o.keys()])) checks.push({ what: `${y} ${c.name} ${ch}: sum of counties (county abstract) vs certified contest total`, ours: m.has(ch) ? m.get(ch).votes : null, official: o.has(ch) ? (o.get(ch) ?? 0) : null });
       } else {
         // 2016: candidate figures where the precinct file disagrees with the amended canvass

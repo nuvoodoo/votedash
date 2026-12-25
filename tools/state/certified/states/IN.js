@@ -14,6 +14,9 @@ const ENR = 'https://enr.indianavoters.in.gov/';
 const ELECTIONS = ['2016Primary', '2016General', '2017General', '2018Primary', '2018General', '2019Primary', '2019General', '2020Primary',
   '2020General', '2022Primary', '2022General', '2023Primary', '2023General', '2024Primary', '2024General', '2026Primary', '2026General'];
 const arr = x => (x == null ? [] : [].concat(x));
+// the current election's files are re-published in place: each dated set is kept (the 2026 General files last written
+// 2026-12-11 sit beside the earlier download)
+const SET = { '2026General': '2026General_20261211' };
 const json = (url, name) => JSON.parse(text(get(ST, url, name)));
 const isWI = c => /\(W\/I\)/i.test(c.NAME_ON_BALLOT);
 // names are cased differently between the summary and the county rows ("HAL SLAGER" / "Hal Slager"): compare and add upper-cased
@@ -43,18 +46,18 @@ const b = builder(ST), checks = [], sources = {}, notes = [], dupes = [], status
 for (const e of ELECTIONS) {
   const y = +e.slice(0, 4), primary = /Primary/.test(e);
   const base = e === '2026General' ? ENR + 'site/data/' : ENR + `archive/${e}/data/`;
-  const settings = json(base + 'settings.json', `${e}_settings.json`).Root, v = settings.VersionType;
+  const settings = json(base + 'settings.json', `${SET[e] || e}_settings.json`).Root, v = settings.VersionType;
   const status = settings.Certified === 'F' ? 'unofficial' : 'official'; // 2016's settings carry no Certified flag
   const el = `${y} ${primary ? 'Primary' : 'General'} Election`;
   statusByEl[el] = status;
   const PARTY = Object.fromEntries(arr(settings.PolParties && settings.PolParties.PolParty).map(p => [p.POLITICALPARTYID, p.PARTY_NAME]));
-  const cats = json(base + `statewideElectionsC_${v}.json`, `${e}_statewideElectionsC_${v}.json`).Root.List
+  const cats = json(base + `statewideElectionsC_${v}.json`, `${SET[e] || e}_statewideElectionsC_${v}.json`).Root.List
     .flatMap(h => arr((h.Items || {}).Item).map(i => ({ ...i, heading: h.Heading })));
   for (const cat of cats) {
     const url = base + `OffCatC_${cat.OFFICECATEGORYID}_${v}.json`;
     const src = { url, label: `Indiana Election Division ENR, ${el}${status === 'unofficial' ? ' (not certified)' : ''}: ${cat.OFFICE_CATEGORY_NAME}` };
     (sources[y] = sources[y] || []).push({ label: src.label, url });
-    const root = json(url, `${e}_OffCatC_${cat.OFFICECATEGORYID}_${v}.json`).Root;
+    const root = json(url, `${SET[e] || e}_OffCatC_${cat.OFFICECATEGORYID}_${v}.json`).Root;
     const jurOf = new Map(), seenRace = new Set();
     const ours = new Map(); // `${OFFICEID}|${name on ballot}` -> summed county votes
     for (const reg of arr(root.OfficeCategory.Regions.Region)) {
@@ -284,6 +287,42 @@ for (const e of ELECTIONS) {
   for (const [office, d, name, votes] of [['MAYOR', null, 'DAN WRIGHT', 25], ['TOWN MARSHAL', null, 'BRITT BURGMEIER', 26], ['CLERK-TREASURER', null, 'MARIETTA JEAN ROCKEY', 26], ['TOWN COUNCIL', '1', 'JOHN POST', 23], ['TOWN COUNCIL', '2', 'DANNY STARK', 24]])
     b.add({ y: 2017, el: '2017 March 6 Special Election', o: 'k', office, d, jur: 'Town of Vernon, Jennings County', mag: 1, name, party: 'Citizens Party', votes, src: vsrc });
   notes.push({ y: 2017, text: 'March 6, 2017 Town of Vernon Charter Election (Jennings County): the Election Division\'s PDF lists Town Council District 3 as "[no candidate filed]" with N/A votes' });
+}
+
+// ---- 2026 General Election ballot questions and judicial retention: the current ENR's referendum files, one per county
+// (site/data/JurR_{FIPS}.json; the Referendums page files above carry none of this election). A question the same in several
+// counties is one contest, its counties summed; each county's sum is checked against the county total in statewideElectionsR.
+{
+  const dir = path.join(RAW, ST, 'general2026_referendums_20261211'), base = ENR + 'site/data/';
+  const read = f => JSON.parse(text(path.join(dir, f))).Root;
+  const el = '2026 General Election', status = statusByEl[el];
+  const src = { url: base + 'statewideElectionsR_A.json', label: `Indiana Election Division ENR, ${el} referendum results${status === 'unofficial' ? ' (not certified)' : ''}` };
+  sources[2026].push({ label: src.label, url: src.url });
+  const Q = new Map();
+  for (const county of arr(read('statewideElectionsR_A.json').Regions.Region)) {
+    let yes = 0, no = 0;
+    for (const reg of arr(read(`JurR_${county.FIPS}_A.json`).Region.Reporting_Regions.Regions)) for (const r of arr((reg.Referendums || {}).Referendum)) {
+      const type = r.REFERENDUM_TYPE_NAME, question = String(r.REFERENDUM_TEXT).replace(/\s+/g, ' ').trim();
+      const k = type + '|' + r.REFERENDUM_TITLE + '|' + question;
+      const q = Q.get(k) || Q.set(k, { type, title: r.REFERENDUM_TITLE, question, y: 0, n: 0, counties: new Set() }).get(k);
+      q.y += +r.POSITIVE_RESULTS; q.n += +r.NEGATIVE_RESULTS; q.counties.add(county.JURISDICTION_NAME);
+      yes += +r.POSITIVE_RESULTS; no += +r.NEGATIVE_RESULTS;
+    }
+    const s = county.Referendums || {};
+    checks.push({ what: `2026 ${el} ${county.JURISDICTION_NAME} County referendums, yes: the county file vs the statewide referendum file`, ours: yes, official: +(s.ALL_POSITIVE_RESULTS || 0) });
+    checks.push({ what: `2026 ${el} ${county.JURISDICTION_NAME} County referendums, no: the county file vs the statewide referendum file`, ours: no, official: +(s.ALL_NEGATIVE_RESULTS || 0) });
+  }
+  for (const q of Q.values()) {
+    const counties = [...q.counties].join(', '), appeals = /Court Of Appeals/i.test(q.type);
+    const [o, office, jur] = /Constitutional Amendment/i.test(q.type) ? ['b', 'CONSTITUTIONAL AMENDMENT', null]
+      : appeals ? ['c', 'COURT OF APPEALS JUDGE RETENTION', String({ First: 1, Second: 2, Third: 3, Fourth: 4, Fifth: 5 }[(/(\w+) District/.exec(q.title) || [])[1]] || counties)]
+      : /Tax Court/i.test(q.type) ? ['c', 'TAX COURT JUDGE RETENTION', null]
+      : /Retention/i.test(q.type) ? ['c', 'LOCAL JUDGE RETENTION', counties]
+      : ['b', 'LOCAL PUBLIC QUESTION', counties];
+    const a = { y: 2026, el, status, o, office, d: q.question, jur, mag: 1, party: '', src };
+    b.add({ ...a, name: 'YES', votes: q.y }); b.add({ ...a, name: 'NO', votes: q.n });
+  }
+  console.log('2026 general referendum contests:', Q.size);
 }
 
 for (const d of new Set(dupes)) { const [y, text] = d.split('|'); notes.push({ y: +y, text }); }

@@ -106,10 +106,14 @@ const county = new Map(); // jurisdictionId -> { short, name }
   }
 }
 
+// elections the state has certified since they were first downloaded: fetched again under new cache names
+// (the older raw files are kept)
+const REFRESH = { '12012026GeneralElectionRunoff': '_dec24' };
 // contests per election, before recounts are applied: id -> [{ k, cand: [[name, party, v]], src }]
 const byEl = new Map(), elInfo = new Map();
 for (const E of elections) {
-  const id = E.publicElectionId, m = META(id), y = +E.electionDate.slice(0, 4);
+  const id = E.publicElectionId, cid = id + (REFRESH[id] || ''), y = +E.electionDate.slice(0, 4);
+  const m = json(get(ST, API + 'elections/Georgia/' + id, 'meta/' + cid + '.json'));
   let name = (E.name.find(n => n.languageId === 'en') || E.name[0]).text.replace(/[\u2013\u2014]/g, '-').replace(/\s+/g, ' ').trim();
   const dateText = (E.dateText.find(n => n.languageId === 'en') || E.dateText[0]).text.trim();
   if (!/\b\d{4}\b/.test(name)) name = `${dateText} - ${name}`;
@@ -122,7 +126,7 @@ for (const E of elections) {
   (sources[y] ||= []).push({ label: src.label, url }, { label: `Georgia Secretary of State results site, ${name}`, url: SITE + id });
   const list = [];
   byEl.set(id, list);
-  const wb = xlsx(get(ST, url, 'tv/' + id + '.xlsx'));
+  const wb = xlsx(get(ST, url, 'tv/' + cid + '.xlsx'));
   const stateOffices = new Set(), stateSigs = new Set(), stateCands = new Set();
   const candSig = c => [...c.cand.values()].map(e => cname(e.name).toUpperCase()).sort().join('|');
   const take = (c, k, jurName, srcOf, where) => {
@@ -140,14 +144,14 @@ for (const E of elections) {
   }
 
   // county workbooks: contests the state workbook does not carry
-  const locF = tryGet(API + 'elections/Georgia/' + id + '/localities', `county/${id}/_localities.json`);
+  const locF = tryGet(API + 'elections/Georgia/' + id + '/localities', `county/${cid}/_localities.json`);
   let nc = 0;
   if (locF) for (const L of json(locF)) {
     const C = county.get(String(L.jurisdictionId).toLowerCase()); if (!C) continue;
-    const cf = tryGet(API + 'elections/' + C.short + '/' + id, `county/${id}/${C.short}.json`); if (!cf) continue;
+    const cf = tryGet(API + 'elections/' + C.short + '/' + id, `county/${cid}/${C.short}.json`); if (!cf) continue;
     const cm = json(cf), cr = report(cm); if (!cr) continue;
     const curl = CDN + cm.jurisdictionId + '/' + encodeURIComponent(cr.blobName);
-    const xf = tryGet(curl, `county/${id}/${C.short}.xlsx`); if (!xf) { need.push({ election: name, county: C.name, url: curl, why: 'download failed' }); continue; }
+    const xf = tryGet(curl, `county/${cid}/${C.short}.xlsx`); if (!xf) { need.push({ election: name, county: C.name, url: curl, why: 'download failed' }); continue; }
     const csrc = { url: curl, label: `Georgia Secretary of State results site, ${C.name}, ${name}, ${status} results (Total Votes workbook)` };
     let any = false;
     for (const c of readWorkbook(xlsx(xf))) {
