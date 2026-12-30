@@ -285,16 +285,22 @@ function openingChamber(ch) {
 }
 
 // ---------------- committee assignments ----------------
+// [[kind:id|words]] to a link; words stay plain text when the site has no such page
+const LINK = {
+  m: id => D.bySlug.has(id) && H.href(D.bySlug.get(id)), c: id => D.meta.committees[id.toUpperCase()] && `/committee/${id}`,
+  t: id => term(id) && url.term(id), o: id => office(id) && url.office(id), s: id => step(id) && url.step(id), p: id => '/' + id
+};
+const rich = s => s.replace(/\[\[(\w):([^|\]]+)\|([^\]]+)\]\]/g, (_, k, id, words) => { const h = LINK[k](id); return h ? `<a href="${h}">${words}</a>` : words; });
 function committees() {
   // a leader's name links to their page when the site has one
   const who = x => (x ? `${D.bySlug.has(x[2]) ? `<a href="${H.href(D.bySlug.get(x[2]))}">${esc(x[0])}</a>` : esc(x[0])} (${x[1]})` : '');
-  const table = (heads, rows) => `<div class="tbl"><table class="hw-cm"><thead><tr>${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([code, name, does, ...rest]) => `<tr><td><a href="/committee/${code}">${esc(name)}</a></td><td>${esc(does)}</td>${rest.map((c, i) => `<td data-l="${heads[i + 2]}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  const table = (heads, rows) => `<div class="tbl"><table class="hw-cm"><thead><tr>${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([code, name, does, ...rest]) => `<tr><td><a href="/committee/${code}">${esc(name)}</a></td><td>${rich(esc(does))}</td>${rest.map((c, i) => `<td data-l="${heads[i + 2]}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
   const body = `<div class="wrap">${crumb([])}<h1>How committee assignments work</h1>
-  <p class="lede">Each party decides which of its members sit on which committees. Party leaders and a nominating panel draw up the list, the party\u2019s members approve it, and the full House or Senate makes it official with a resolution. When Democrats take control of both chambers in January 2027, the committee gavels move to their side.</p>
+  <p class="lede">Each party decides which of its members sit on which committees. <a href="/leadership">Party leaders</a> and a nominating panel draw up the list, the party\u2019s members approve it, and the full House or Senate makes it official with a resolution. When Democrats take control of both chambers in January 2027, the committee gavels move to their side.</p>
   <nav class="stage-nav" aria-label="On this page">${[['house-seats', 'House appointments'], ['senate-seats', 'Senate appointments'], ['chairs', 'Chairs'], ['limits', 'Limits'], ['losing', 'Losing a seat'], ['house-committees', 'House committees'], ['senate-committees', 'Senate committees'], ['joint-committees', 'Joint committees']].map(([k, l]) => `<a href="#${k}">${l}</a>`).join('')}</nav>
-  <h2 class="hw-h">How a House seat is filled</h2>${flow(CC.HOUSE_FLOW)}
-  <h2>How a Senate seat is filled</h2>${flow(CC.SENATE_FLOW)}
-  <div class="hw-split"><div class="hw-art">${CC.intro({ t: T(), n: num, link: url })}</div><aside>${fig('committee')}<p class="hw-aside"><b>Every committee</b> has a page with its members, subcommittees, upcoming hearings and the industries that fund its members. <a href="/committees">All committees</a></p></aside></div>
+  <h2 class="hw-h">How a House seat is filled</h2>${rich(flow(CC.HOUSE_FLOW))}
+  <h2>How a Senate seat is filled</h2>${rich(flow(CC.SENATE_FLOW))}
+  <div class="hw-split"><div class="hw-art">${rich(CC.intro({ t: T(), n: num }))}</div><aside>${fig('committee')}<p class="hw-aside"><b>Every committee</b> has a page with its members, subcommittees, upcoming hearings and the industries that fund its members. <a href="/committees">All committees</a></p></aside></div>
   <h2 class="hw-h" id="house-committees">What each House committee does</h2>
   <p>The House has 20 standing committees and a permanent Intelligence Committee. The leaders listed are the parties\u2019 choices for the 120th Congress.</p>
   ${table(['Committee', 'What it handles', 'Chair', 'Top Republican'], CC.HOUSE.map(r => [...r.slice(0, 3), who(r[3]), who(r[4])]))}
@@ -303,7 +309,7 @@ function committees() {
   ${table(['Committee', 'What it handles', 'Chair', 'Class'], CC.SENATE.map(r => [...r.slice(0, 3), who(r[3]), r[4]]))}
   <h2 class="hw-h" id="joint-committees">The joint committees</h2>
   <p>Four permanent committees have members from both chambers. They study, advise and oversee, and leave the writing of bills to the others.</p>
-  ${table(['Committee', 'What it handles', 'Members'], CC.JOINT)}
+  ${table(['Committee', 'What it handles', 'Members'], CC.JOINT.map(r => [...r.slice(0, 3), rich(r[3])]))}
   ${sources(CC.SOURCES)}</div>`;
   return page({ cur: 'committees', title: 'How committee assignments work in the House and Senate', desc: 'Who appoints members of Congress to committees, how chairs are chosen, how many committees a member can join, and what every House, Senate and joint committee does.', p: `${BASE}/committees`, body });
 }
