@@ -26,7 +26,22 @@ const SRC = {
   succ: ['3 U.S.C. 19, presidential succession', 'https://www.law.cornell.edu/uscode/text/3/19'],
   hparl: ['2 U.S.C. 287a, House Parliamentarian', 'https://www.law.cornell.edu/uscode/text/2/287a'],
   aoc: ['2 U.S.C. 1801a, Architect of the Capitol', 'https://www.law.cornell.edu/uscode/text/2/1801a'],
-  enroll: ['1 U.S.C. 106 and 107, enrolled bills', 'https://www.law.cornell.edu/uscode/text/1/107']
+  enroll: ['1 U.S.C. 106 and 107, enrolled bills', 'https://www.law.cornell.edu/uscode/text/1/107'],
+  cmh: ['CRS, House committee assignment procedures', 'https://www.everycrsreport.com/reports/R46786.html'],
+  cms: ['CRS, Senate committee assignment procedures', 'https://www.everycrsreport.com/reports/R46806.html'],
+  dchairs: ['Senate Democrats, committee chairs for the 120th Congress', 'https://www.democrats.senate.gov/newsroom/press-releases/leader-schumer-announces-committee-chairmanships-for-the-120th-congress'],
+  dassign: ['Senate Democrats, committee assignments for the 120th Congress', 'https://www.democrats.senate.gov/newsroom/press-releases/leader-schumer-unveils-democratic-committee-assignments-for-the-120th-congress-as-senate-democratic-majority-prepares-to-hit-the-ground-running'],
+  rsteer: ['House Republicans, Steering Committee for the 120th Congress', 'https://www.gop.gov/steering-committee-120th/'],
+  srconf: ['Senate Republican Conference rules', 'https://www.republican.senate.gov/wp-content/uploads/2025/05/119NewRulesTemp.pdf'],
+  dsteer: ['Hakeem Jeffries, Steering and Policy co-chairs', 'https://democraticleader.house.gov/media/press-releases/speaker-designate-jeffries-announces-co-chairs-steering-policy-committee'],
+  dlimits: ['Susie Lee, House Democratic committee term limits', 'https://susielee.house.gov/media/press-releases/icymi-huge-step-toward-generational-change-significant-break-tradition-major'],
+  dvotes: ['Fox News, Democratic term limit votes', 'https://www.foxnews.com/politics/congressional-democrats-approve-term-limits-committee-leadership-status-quo-not-working.amp'],
+  hchairs: ['DemList, House chair elections', 'https://www.demlist.com/demdaily-the-peoples-house-leaders-of-the-120th-congress/'],
+  track120: ['Foundry Public Affairs, 120th Congress tracker', 'https://foundrypublicaffairs.com/resources/120th-congress/'],
+  rc25: ['Clerk of the House, roll call 25, 2021', 'https://clerk.house.gov/Votes/202125'],
+  rc379: ['Clerk of the House, roll call 379, 2021', 'https://clerk.house.gov/Votes/2021379'],
+  omar: ['NPR, House vote on Ilhan Omar, 2023', 'https://www.npr.org/2023/02/02/1153472237/ilhan-omar-foreign-affairs-committee-vote-republicans-remove'],
+  hpsci: ['NPR, Intelligence Committee appointments, 2023', 'https://www.npr.org/2023/01/25/1151335616/mccarthy-democrats-schiff-swalwell-intelligence-committee-assignments']
 };
 
 // Photographs, all public domain. cap: caption. by: credit line. Files live in public/c/hcw/{id}.webp and {id}-s.webp.

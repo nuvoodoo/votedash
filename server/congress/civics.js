@@ -9,9 +9,10 @@ const { esc, date, layout, personLink } = H;
 const BM = require('./billmap');
 const BV = require('./billviz');
 const { SRC, IMG, STEPS, TERMS, OFFICES } = require('./civics-data');
+const CC = require('./civics-committees');
 
 const BASE = '/how-congress-works';
-const NAV = [['', 'Overview'], ['bills', 'How a bill becomes law'], ['new-congress', 'A new Congress'], ['officers', 'Officers and officials'], ['rules', 'Rules and terms']];
+const NAV = [['', 'Overview'], ['bills', 'How a bill becomes law'], ['new-congress', 'A new Congress'], ['committees', 'Committees'], ['officers', 'Officers and officials'], ['rules', 'Rules and terms']];
 const num = BM.num;
 const PUBC = path.join(__dirname, '../../public/c');
 const ver = f => { try { return fs.statSync(path.join(PUBC, f)).mtimeMs.toString(36).replace('.', ''); } catch { return '1'; } };
@@ -49,7 +50,7 @@ const thumb = id => (hasImg(id) ? `<img class="hw-thumb" src="/c/hcw/${id}-s.web
 
 // ---------- shared page furniture ----------
 const INDEX = () => [
-  ...NAV.slice(1).map(([k, l]) => [l, 'Guide', `${BASE}/${k}`, '']),
+  ...NAV.slice(1).map(([k, l]) => (k === 'committees' ? ['Committee assignments', 'Guide', `${BASE}/${k}`, 'Who appoints members, how chairs are chosen, what each committee handles'] : [l, 'Guide', `${BASE}/${k}`, ''])),
   ['Opening day in the House', 'Guide', `${BASE}/new-congress/house`, 'Quorum call, election of the Speaker, oath, officers, rules'],
   ['Opening day in the Senate', 'Guide', `${BASE}/new-congress/senate`, 'Oath, quorum, President pro tempore, committees'],
   ...STEPS.map((s, i) => [`Step ${i + 1}: ${s.name}`, 'Bill step', url.step(s.id), s.short]),
@@ -159,7 +160,7 @@ function hub() {
     <ul class="hw-funnel">${bars.map(([l, n]) => `<li><span>${l}</span><i style="width:${Math.max(0.6, n / t.all * 100).toFixed(2)}%"></i><b>${num(n)}</b></li>`).join('')}</ul>
     <p class="hw-all"><a class="btn" href="${BASE}/bills">Open the bill map</a></p></div>
     <div>${rail('')}</div></section>` : ''}
-  ${topic('new-congress', 'house', 'How a new Congress organizes', 'Every two years the House starts from nothing. The Senate carries on.', [[`${BASE}/new-congress/house`, 'Opening day in the House', 'Quorum, Speaker, oath, officers, rules'], [`${BASE}/new-congress/senate`, 'Opening day in the Senate', 'Oath, quorum, officers, committees'], [`${BASE}/new-congress#before`, 'Before opening day', 'Leadership elections and the lame duck']], 'The whole timeline')}
+  ${topic('new-congress', 'house', 'How a new Congress organizes', 'Every two years the House starts from nothing. The Senate carries on.', [[`${BASE}/new-congress/house`, 'Opening day in the House', 'Quorum, Speaker, oath, officers, rules'], [`${BASE}/new-congress/senate`, 'Opening day in the Senate', 'Oath, quorum, officers, committees'], [`${BASE}/committees`, 'Committee assignments', 'Who appoints members and what each committee does'], [`${BASE}/new-congress#before`, 'Before opening day', 'Leadership elections and the lame duck']], 'The whole timeline')}
   ${topic('officers', 'parliamentarian', 'Officers and officials', 'The people who run both chambers without casting a vote.', ['speaker', 'senate-parliamentarian', 'clerk', 'president-pro-tempore'].map(office).map(o => [url.office(o.id), o.name, o.short]), `All ${ALL_OFFICES.length} posts`)}
   ${topic('rules', 'senate', 'Rules and terms', 'The procedures that decide whether a bill ever gets a vote.', TERMS.map(g => [`${BASE}/rules#${g.id}`, g.group, `${g.list.length} terms`]), `All ${ALL_TERMS.length} terms`)}
   </div>`;
@@ -234,7 +235,7 @@ function openingDay() {
     ['The Senate and the President are told', 'speech', 'Resolutions inform the Senate that the House has a quorum and a Speaker, and send a committee to tell the President that Congress has assembled.', live(join([...res(/inform the Senate that a quorum/i, { day: true }), ...res(/notify the President of the assembly/i, { day: true }), ...res(/inform the President of the election of the Speaker/i, { day: true })].map(blink)))],
     ['The rules are adopted', 'list', 'The House adopts its rules anew at the start of every Congress, in a single resolution that carries over the previous rules with the majority\u2019s changes. Changes to how a Speaker can be removed, how bills reach the floor and how committees work are all decided in this one vote.',
       (rulesR.length ? `<div class="hw-chart"><h3>The votes on ${BV.label(rules)}</h3>${rulesR.map(r => voteBar(r)).join('')}</div>` : '') + live(rules ? `${blink(rules)}, the rules of the 119th Congress.` : ''), [], ['previous-question', 'motion-to-vacate', 'special-rule']],
-    ['Housekeeping and committees', 'calendar', 'A resolution fixes the hour the House meets each day, and the Speaker announces floor policies for the Congress. Committee seats are filled by further resolutions, on lists each party has drawn up, starting the same day and continuing for weeks.',
+    ['Housekeeping and committees', 'calendar', 'A resolution fixes the hour the House meets each day, and the Speaker announces floor policies for the Congress. Committee seats are filled by further resolutions, on lists each party has drawn up, starting the same day and continuing for weeks. <a href="/how-congress-works/committees">How assignments are made</a>.',
       live([join(res(/Fixing the daily hour of meeting/i, { day: true }).map(blink)), cmteH.length ? `${num(cmteH.length)} resolutions electing members to committees, the first ${blink(cmteH[0])}` : ''].filter(Boolean).join('; '))]
   ];
   const senate = [
@@ -245,7 +246,7 @@ function openingDay() {
     ['President pro tempore and officers, when they change', 'briefcase', 'The Senate does not re-elect its officers every two years. It elects a new President pro tempore, Secretary of the Senate, Sergeant at Arms or party secretary only when an office falls vacant or the majority changes hands.',
       live([ppt.length ? `President pro tempore, ${join(ppt.map(blink))}` : '', offs.length ? `officers, ${join(offs.map(blink))}` : ''].filter(Boolean).join('; ')), ['president-pro-tempore', 'secretary-of-the-senate', 'senate-saa']],
     ['Hour of meeting and standing orders', 'clock', 'A resolution fixes the hour the Senate meets each day. By unanimous consent the Senate adopts its standing orders for the Congress and sets the date when bills may first be introduced.', live(join(res(/fixing the hour of daily meeting/i, { day: true, type: 'sres' }).map(blink))), [], ['unanimous-consent']],
-    ['Committees are filled', 'users', 'Each party settles its own committee assignments. The Senate then adopts resolutions naming the majority\u2019s members and the minority\u2019s, usually later in January.', live(cmteS.length ? `${join(cmteS.slice(0, 2).map(blink))}, adopted ${date(allBills()[cmteS[0]].stageDate, { month: 'long', day: 'numeric', year: 'numeric' })}.` : '')]
+    ['Committees are filled', 'users', 'Each party settles its own committee assignments. The Senate then adopts resolutions naming the majority\u2019s members and the minority\u2019s, usually later in January. <a href="/how-congress-works/committees">How assignments are made</a>.', live(cmteS.length ? `${join(cmteS.slice(0, 2).map(blink))}, adopted ${date(allBills()[cmteS[0]].stageDate, { month: 'long', day: 'numeric', year: 'numeric' })}.` : '')]
   ];
   return { house, senate, when };
 }
@@ -281,6 +282,30 @@ function openingChamber(ch) {
   ${sources([h ? 'day1h' : 'day1s', h ? 'speaker' : 'sr', 'cons'])}
   <nav class="hw-pager"><a href="${BASE}/new-congress"><small>Back to</small><b>A new Congress</b></a><a class="nx" href="${BASE}/new-congress/${h ? 'senate' : 'house'}"><small>Next</small><b>Opening day in the ${h ? 'Senate' : 'House'}</b></a></nav></div>`;
   return page({ cur: 'new-congress', title: h ? 'Opening day in the House' : 'Opening day in the Senate', desc: h ? 'The first day of a new House, step by step: the quorum call, the election of the Speaker, the oath, officers and the rules, with the votes of the 119th Congress.' : 'The first day of a new Senate, step by step: the oath, the quorum call, the President pro tempore, officers and committees, with the resolutions of the 119th Congress.', p: `${BASE}/new-congress/${ch}`, body });
+}
+
+// ---------------- committee assignments ----------------
+function committees() {
+  // a leader's name links to their page when the site has one
+  const who = x => (x ? `${D.bySlug.has(x[2]) ? `<a href="${H.href(D.bySlug.get(x[2]))}">${esc(x[0])}</a>` : esc(x[0])} (${x[1]})` : '');
+  const table = (heads, rows) => `<div class="tbl"><table class="hw-cm"><thead><tr>${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([code, name, does, ...rest]) => `<tr><td><a href="/committee/${code}">${esc(name)}</a></td><td>${esc(does)}</td>${rest.map((c, i) => `<td data-l="${heads[i + 2]}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  const body = `<div class="wrap">${crumb([])}<h1>How committee assignments work</h1>
+  <p class="lede">Each party decides which of its members sit on which committees. Party leaders and a nominating panel draw up the list, the party\u2019s members approve it, and the full House or Senate makes it official with a resolution. When Democrats take control of both chambers in January 2027, the committee gavels move to their side.</p>
+  <nav class="stage-nav" aria-label="On this page">${[['house-seats', 'House appointments'], ['senate-seats', 'Senate appointments'], ['chairs', 'Chairs'], ['limits', 'Limits'], ['losing', 'Losing a seat'], ['house-committees', 'House committees'], ['senate-committees', 'Senate committees'], ['joint-committees', 'Joint committees']].map(([k, l]) => `<a href="#${k}">${l}</a>`).join('')}</nav>
+  <h2 class="hw-h">How a House seat is filled</h2>${flow(CC.HOUSE_FLOW)}
+  <h2>How a Senate seat is filled</h2>${flow(CC.SENATE_FLOW)}
+  <div class="hw-split"><div class="hw-art">${CC.intro({ t: T(), n: num, link: url })}</div><aside>${fig('committee')}<p class="hw-aside"><b>Every committee</b> has a page with its members, subcommittees, upcoming hearings and the industries that fund its members. <a href="/committees">All committees</a></p></aside></div>
+  <h2 class="hw-h" id="house-committees">What each House committee does</h2>
+  <p>The House has 20 standing committees and a permanent Intelligence Committee. The leaders listed are the parties\u2019 choices for the 120th Congress.</p>
+  ${table(['Committee', 'What it handles', 'Chair', 'Top Republican'], CC.HOUSE.map(r => [...r.slice(0, 3), who(r[3]), who(r[4])]))}
+  <h2 class="hw-h" id="senate-committees">What each Senate committee does</h2>
+  <p>The Senate has 16 standing committees and four others. The chairs listed are for the 120th Congress, announced December 16, 2026.</p>
+  ${table(['Committee', 'What it handles', 'Chair', 'Class'], CC.SENATE.map(r => [...r.slice(0, 3), who(r[3]), r[4]]))}
+  <h2 class="hw-h" id="joint-committees">The joint committees</h2>
+  <p>Four permanent committees have members from both chambers. They study, advise and oversee, and leave the writing of bills to the others.</p>
+  ${table(['Committee', 'What it handles', 'Members'], CC.JOINT)}
+  ${sources(CC.SOURCES)}</div>`;
+  return page({ cur: 'committees', title: 'How committee assignments work in the House and Senate', desc: 'Who appoints members of Congress to committees, how chairs are chosen, how many committees a member can join, and what every House, Senate and joint committee does.', p: `${BASE}/committees`, body });
 }
 
 // ---------------- officers and officials ----------------
@@ -350,6 +375,7 @@ function route(sub) {
   if (sub === 'bills') return bills();
   if (sub === 'new-congress') return newCongress();
   if (sub === 'new-congress/house' || sub === 'new-congress/senate') return openingChamber(sub.slice(13));
+  if (sub === 'committees') return committees();
   if (sub === 'officers') return officers();
   if (sub === 'rules') return rulesIndex();
   const m = /^(bills|officers|rules)\/([a-z-]+)$/.exec(sub);

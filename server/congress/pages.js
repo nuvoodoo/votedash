@@ -1434,7 +1434,7 @@ function committees() {
     const next = meet.find(m => m.committees.some(x => x.code.replace(/00$/, '') === id));
     return `<li><a href="/committee/${cmSlug(id)}"><b>${esc(cmShort(c.name))}</b><small>${ms.length} members${chair ? `. Chair: ${esc(chair.p.name)} (${chair.p.party})` : ''}${rank ? `. Ranking member: ${esc(rank.p.name)} (${rank.p.party})` : ''}</small>${next ? `<small class="nx">Meets ${esc(new Date(next.date).toLocaleDateString('en-US', { ...ET, weekday: 'short', month: 'short', day: 'numeric' }))}</small>` : ''}</a></li>`;
   };
-  const body = `<div class="wrap"><h1>Committees</h1><p class="lede">Most of the work on a bill happens in committee: hearings, amendments and the vote to send it to the floor. Open a committee for its members, subcommittees, upcoming hearings and the industries that fund its members.</p>
+  const body = `<div class="wrap"><h1>Committees</h1><p class="lede">Most of the work on a bill happens in committee: hearings, amendments and the vote to send it to the floor. Open a committee for its members, subcommittees, upcoming hearings and the industries that fund its members. <a href="/how-congress-works/committees">How assignments work</a>.</p>
   <div class="two"><div><h2>House</h2><ul class="cmlist">${group('house').map(row).join('')}</ul></div><div><h2>Senate</h2><ul class="cmlist">${group('senate').map(row).join('')}</ul>
   ${group('joint').length ? `<h2>Joint</h2><ul class="cmlist">${group('joint').map(row).join('')}</ul>` : ''}</div></div></div>`;
   return layout({ title: 'Congressional committees', desc: 'Every House, Senate and joint committee: members, leaders, subcommittees, hearings and the money behind its members.', path: '/committees', body, active: '/committees' });
@@ -1646,7 +1646,7 @@ function llms() {
 - [Members of Congress](${SITE}/members): all ${D.people.length} current members and members-elect. Each has a profile at /m/{slug} and tab pages at /m/{slug}/{tab}, tabs: elections, polling, votes, money, bills, speeches, record, connections.
 - [Find your representatives](${SITE}/find): by ZIP code or address.
 - [Roll call votes](${SITE}/votes): every House and Senate roll call in the 119th Congress, at /vote/{id}.
-- [How Congress works](${SITE}/how-congress-works): a map of where every bill of the 119th Congress stands (/how-congress-works/bills) with a page per step (/how-congress-works/bills/{step}), opening day in each chamber (/how-congress-works/new-congress/house, /senate), one page per office (/how-congress-works/officers/{id}) and one per rule or term (/how-congress-works/rules/{id}).
+- [How Congress works](${SITE}/how-congress-works): a map of where every bill of the 119th Congress stands (/how-congress-works/bills) with a page per step (/how-congress-works/bills/{step}), opening day in each chamber (/how-congress-works/new-congress/house, /senate), how committee assignments work and what each committee handles (/how-congress-works/committees), one page per office (/how-congress-works/officers/{id}) and one per rule or term (/how-congress-works/rules/{id}).
 - [Bills](${SITE}/tracker): every bill in the 119th Congress at /bill/{type}{number}, by stage at /tracker/{stage}.
 - [Issues](${SITE}/issues): bills and votes by policy area, at /issue/{slug}.
 - [Money](${SITE}/money): PACs at /f/{slug}, industries at /industry/{id}; contributions, outside spending and 2026 win rates.
